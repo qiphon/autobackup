@@ -1,0 +1,1 @@
+-keep class com.qiphon.autobackup.permissions.PermissionsPlugin { *; }

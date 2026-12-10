@@ -26,6 +26,10 @@ Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK
 
 使用流程对应百度开放平台 OAuth 授权码模式。接口及参数见[百度官方 OAuth 客户端](https://github.com/baidu-netdisk/mcp/blob/main/src/baidu-netdisk/openapi_client/api/auth_api.py)和[百度开发者中心的网盘接入说明](https://developer.baidu.com/question/detail.html?id=177)。请使用自己的百度网盘应用凭据，自行保管 Secret Key，避免将密钥、授权回调网址和令牌提交到仓库。
 
+### 手机备份权限
+
+启动页的「备份权限」可随时展开，选择「稍后」仍可完成百度账号授权。点「允许访问」会调用系统相册授权；如果系统已禁止再次弹窗，会直接打开 AutoBackup 的系统设置。只允许部分照片或视频时，页面会标明授权范围。点「后台运行 → 打开设置」可进入 AutoBackup 的应用设置检查电池或后台刷新选项，返回应用后会重新读取状态。后台备份何时执行仍由任务队列与操作系统调度决定，目前尚未接入自动备份队列。
+
 ### GitHub Actions 全平台构建
 
 `AutoBackup CI` 在推送和 Pull Request 时自动执行，也可在 GitHub Actions 手动触发。每个平台独立运行，构建完成后在该次运行的 **Artifacts** 下载产物。

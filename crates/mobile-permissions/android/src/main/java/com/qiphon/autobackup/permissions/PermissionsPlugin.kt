@@ -1,0 +1,93 @@
+package com.qiphon.autobackup.permissions
+
+import android.Manifest.permission
+import android.app.Activity
+import android.app.ActivityManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+
+@TauriPlugin(permissions = [
+    Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
+    Permission(alias = "media", strings = [permission.READ_MEDIA_IMAGES, permission.READ_MEDIA_VIDEO]),
+    Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
+])
+class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    private val preferences by lazy { host.getSharedPreferences("backup-permissions", Activity.MODE_PRIVATE) }
+    private fun granted(name: String) = host.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
+
+    private fun mediaStatus(): String {
+        if (Build.VERSION.SDK_INT < 33) {
+            if (granted(permission.READ_EXTERNAL_STORAGE)) return "granted"
+        } else {
+            val images = granted(permission.READ_MEDIA_IMAGES)
+            val videos = granted(permission.READ_MEDIA_VIDEO)
+            if (images && videos) return "granted"
+            if (images || videos || (Build.VERSION.SDK_INT >= 34 &&
+                    granted(permission.READ_MEDIA_VISUAL_USER_SELECTED))) return "limited"
+        }
+        return if (preferences.getBoolean("requested_media", false)) "denied" else "prompt"
+    }
+
+    @Command
+    fun status(invoke: Invoke) {
+        val manager = host.getSystemService(ActivityManager::class.java)
+        val restricted = Build.VERSION.SDK_INT >= 28 && manager.isBackgroundRestricted
+        invoke.resolve(JSObject().apply {
+            put("media", mediaStatus())
+            put("background", if (restricted) "restricted" else "system_managed")
+        })
+    }
+
+    @Command
+    fun requestMedia(invoke: Invoke) {
+        host.runOnUiThread {
+            val current = mediaStatus()
+            if (current == "granted") {
+                status(invoke)
+                return@runOnUiThread
+            }
+            val permissions = if (Build.VERSION.SDK_INT >= 33) {
+                arrayOf(permission.READ_MEDIA_IMAGES, permission.READ_MEDIA_VIDEO)
+            } else {
+                arrayOf(permission.READ_EXTERNAL_STORAGE)
+            }
+            if (current == "denied" && permissions.none(host::shouldShowRequestPermissionRationale)) {
+                openSettings(invoke)
+                return@runOnUiThread
+            }
+            preferences.edit().putBoolean("requested_media", true).apply()
+            val aliases = when {
+                Build.VERSION.SDK_INT >= 34 -> arrayOf("media", "selection")
+                Build.VERSION.SDK_INT >= 33 -> arrayOf("media")
+                else -> arrayOf("legacy")
+            }
+            requestPermissionForAliases(aliases, invoke, "mediaResult")
+        }
+    }
+
+    @PermissionCallback
+    fun mediaResult(invoke: Invoke) = status(invoke)
+
+    @Command
+    fun openSettings(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                host.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", host.packageName, null)))
+                status(invoke)
+            } catch (_: android.content.ActivityNotFoundException) {
+                invoke.reject("系统无法打开应用设置")
+            }
+        }
+    }
+}

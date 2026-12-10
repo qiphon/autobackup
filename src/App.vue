@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import BackupPermissions from "./BackupPermissions.vue";
 import { onMounted, ref } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
@@ -189,6 +190,7 @@ onMounted(() => run(async () => {
           <LockKeyhole :size="15" aria-hidden="true" />
           凭据仅保留在本次应用会话中
         </p>
+        <BackupPermissions />
       </section>
     </main>
   </div>
