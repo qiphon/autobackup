@@ -2,7 +2,7 @@
 
 ## Android 工程与百度协议联调
 
-本仓库已有 Tauri 2、Vue 3 和 Android Studio 工程。Android 标识为 `com.qiphon.autobackup`，当前工程配置为 Android 7.0（API 24）起。手机应用当前提供启动界面，百度协议实现位于独立的 Rust crate，下一步接入登录界面、凭据存储、MediaStore 和后台队列。
+本仓库已有 Tauri 2、Vue 3 和 Android Studio 工程。Android 标识为 `com.qiphon.autobackup`，当前工程配置为 Android 7.0（API 24）起。应用启动页已接入百度网盘授权。百度协议实现位于独立的 Rust crate，下一步接入凭据持久化、MediaStore 和后台队列。
 
 开发环境使用 Node.js 24、Rust stable、JDK 21、Android SDK API 37 和 NDK 27.2.12479018。生成的 Android 工程已随仓库提交。
 
@@ -15,6 +15,16 @@ npm run tauri android build -- --debug --apk --target aarch64
 ```
 
 Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK 版本时，通过 `NDK_HOME` 指定本项目使用的版本。Debug APK 会写入 `src-tauri/gen/android/app/build/outputs/apk/`。
+
+### 配置和连接百度网盘
+
+1. 在[百度网盘开放平台](https://pan.baidu.com/union)注册开发者并创建应用。确认该应用已有网盘访问权限，在控制台查看 **App Key** 和 **Secret Key**。授权请求使用 App Key 作为 `client_id`，换取令牌时使用 Secret Key 作为 `client_secret`。
+2. 在该应用的 **安全设置 → OAuth 授权回调地址** 登记一个你控制的 HTTPS 网址，例如自有域名上的静态回调页。按平台要求配置安全域名。回调页只需显示授权完成提示，保留地址栏中的查询参数，避免加载会记录完整 URL 的第三方统计。填写到 AutoBackup 的网址与控制台保持完全一致，包括路径和结尾斜杠。遇到 `redirect_uri_mismatch` 时检查配置及其生效时间，参见[百度官方说明](https://help.baidu.com/question?class=0&id=1002104&prod_id=257)。
+3. 打开 AutoBackup，填写 **App Key**、**Secret Key** 和 **OAuth 回调地址**，点击 **打开百度授权**。应用通过系统浏览器打开百度授权页，请求 `basic,netdisk` 权限。百度账号密码只在百度官方页面输入。
+4. 授权后，在浏览器复制地址栏的**完整回调网址**，包括 `code` 和 `state`。返回 AutoBackup 粘贴网址，点击 **完成授权**。应用核对回调地址和本次请求的随机 `state`，再调用百度 token 接口换取令牌。授权请求有效期为 10 分钟。拒绝授权、授权码失效或已使用时，取消后重新发起。
+5. 界面显示 **百度网盘已授权** 即可确认令牌交换完成。**断开连接**会清除本次本地会话。当前密钥和令牌只保留在进程内存，应用进程结束后需要重新授权。相册读取、后台队列和跨进程续期仍待接入。
+
+使用流程对应百度开放平台 OAuth 授权码模式。接口及参数见[百度官方 OAuth 客户端](https://github.com/baidu-netdisk/mcp/blob/main/src/baidu-netdisk/openapi_client/api/auth_api.py)和[百度开发者中心的网盘接入说明](https://developer.baidu.com/question/detail.html?id=177)。请使用自己的百度网盘应用凭据，自行保管 Secret Key，避免将密钥、授权回调网址和令牌提交到仓库。
 
 ### GitHub Actions 全平台构建
 
