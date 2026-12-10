@@ -288,3 +288,217 @@ fn rejects_unsafe_path_and_empty_input_before_network() {
     ));
     network.assert();
 }
+
+#[test]
+fn resumes_after_restart_using_server_missing_parts() {
+    use baidu_netdisk::UploadCheckpoint;
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[0,2]}"#,
+    );
+    let first = part(
+        &mut server,
+        "0",
+        "abc",
+        r#"{"md5":"900150983cd24fb0d6963f7d28e17f72"}"#,
+    );
+    let fault = part(&mut server, "2", "g", r#"{"error_code":31024}"#);
+    let mut saved = Vec::new();
+    let result = client(&server).upload_resumable(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |state| {
+            saved = serde_json::to_vec(state).unwrap();
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert!(!saved.is_empty());
+    for request in [prepared, first, fault] {
+        request.assert();
+    }
+    server.reset();
+
+    let checkpoint: UploadCheckpoint = serde_json::from_slice(&saved).unwrap();
+    let resumed = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("precreate"))
+        .match_body(Matcher::Regex("uploadid=session%2B1".into()))
+        .with_body(r#"{"errno":0,"uploadid":"session+1","block_list":[2]}"#)
+        .create();
+    let last = part(
+        &mut server,
+        "2",
+        "g",
+        r#"{"md5":"b2f5ff47436671b6e533d8dc3614845d"}"#,
+    );
+    let finalized = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .with_body(format!(
+            r#"{{"errno":0,"fs_id":42,"path":"{PATH}","size":7}}"#
+        ))
+        .create();
+    let file = client(&server)
+        .upload_resumable(
+            TOKEN,
+            PATH,
+            &mut Cursor::new(b"abcdefg"),
+            3,
+            Some(&checkpoint),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(file.fs_id, 42);
+    for request in [resumed, last, finalized] {
+        request.assert();
+    }
+    // Even an unchanged size cannot make a changed original safe to resume.
+    let result = client(&server).upload_resumable(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcDefg"),
+        3,
+        Some(&checkpoint),
+        |_| Ok(()),
+    );
+    assert!(matches!(result, Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn confirms_remote_file_when_create_response_was_lost() {
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[]}"#,
+    );
+    let lost = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .with_status(504)
+        .create();
+    let mut checkpoint = None;
+    let result = client(&server).upload_resumable(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |state| {
+            checkpoint = Some(state.clone());
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::Http(504))));
+    prepared.assert();
+    lost.assert();
+    server.reset();
+
+    let list = server.mock("GET", "/rest/2.0/xpan/file")
+        .match_query(form(&[("method", "list"), ("access_token", TOKEN), ("dir", "/apps/AutoBackup"), ("start", "0"), ("limit", "100")]))
+        .with_body(format!(r#"{{"errno":0,"list":[{{"fs_id":42,"path":"{PATH}","size":7,"isdir":0,"md5":"7ac66c0f148de9519b8bd264312c4d64"}}]}}"#))
+        .create();
+    let duplicate = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(Matcher::Any)
+        .expect(0)
+        .create();
+    let file = client(&server)
+        .upload_resumable(
+            TOKEN,
+            PATH,
+            &mut Cursor::new(b"abcdefg"),
+            3,
+            checkpoint.as_ref(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(file.fs_id, 42);
+    list.assert();
+    duplicate.assert();
+}
+
+#[test]
+fn cannot_send_parts_if_checkpoint_write_fails() {
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[0]}"#,
+    );
+    let network = server
+        .mock("POST", "/rest/2.0/pcs/superfile2")
+        .match_query(Matcher::Any)
+        .expect(0)
+        .create();
+    let result = client(&server).upload_resumable(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |_| Err(std::io::Error::other("disk unavailable")),
+    );
+    assert!(matches!(result, Err(Error::CheckpointIo(_))));
+    prepared.assert();
+    network.assert();
+}
+
+#[test]
+fn expired_session_uses_new_server_session() {
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[0]}"#,
+    );
+    let mut checkpoint = None;
+    let _ = client(&server).upload_resumable(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |state| {
+            checkpoint = Some(state.clone());
+            Err(std::io::Error::other("test interruption"))
+        },
+    );
+    prepared.assert();
+    server.reset();
+
+    let expired = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("precreate"))
+        .match_body(Matcher::Regex("uploadid=session%2B1".into()))
+        .with_body(r#"{"errno":2,"errmsg":"uploadid expired"}"#)
+        .create();
+    let restarted = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"replacement","block_list":[]}"#,
+    );
+    let finalized = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .match_body(Matcher::Regex("uploadid=replacement".into()))
+        .with_body(format!(
+            r#"{{"errno":0,"fs_id":42,"path":"{PATH}","size":7}}"#
+        ))
+        .create();
+    let file = client(&server)
+        .upload_resumable(
+            TOKEN,
+            PATH,
+            &mut Cursor::new(b"abcdefg"),
+            3,
+            checkpoint.as_ref(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(file.fs_id, 42);
+    for request in [expired, restarted, finalized] {
+        request.assert();
+    }
+}

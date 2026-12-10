@@ -3,7 +3,7 @@ mod oauth;
 mod upload;
 
 pub use oauth::{OAuthApp, Tokens};
-pub use upload::RemoteFile;
+pub use upload::{RemoteFile, UploadCheckpoint};
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
@@ -30,6 +30,10 @@ pub enum Error {
     Api { operation: &'static str, code: i64 },
     #[error("unexpected Baidu response: {0}")]
     Protocol(&'static str),
+    #[error("Baidu upload session expired")]
+    UploadSessionExpired,
+    #[error("could not persist the upload checkpoint: {0}")]
+    CheckpointIo(#[source] std::io::Error),
     #[error("could not read local file: {0}")]
     InputIo(#[from] std::io::Error),
 }
@@ -96,6 +100,20 @@ fn netdisk_response(request: RequestBuilder, operation: &'static str) -> Result<
     if let Ok(value) = &parsed {
         for field in ["errno", "error_code"] {
             if let Some(code) = value[field].as_i64().filter(|code| *code != 0) {
+                if matches!(operation, "precreate" | "superfile2")
+                    && ["errmsg", "error_msg", "error_description", "error"]
+                        .iter()
+                        .filter_map(|field| value[*field].as_str())
+                        .any(|message| {
+                            let message = message.to_ascii_lowercase();
+                            message.contains("uploadid")
+                                && ["expired", "invalid", "not found", "过期", "无效", "不存在"]
+                                    .iter()
+                                    .any(|reason| message.contains(reason))
+                        })
+                {
+                    return Err(Error::UploadSessionExpired);
+                }
                 return Err(Error::Api { operation, code });
             }
         }

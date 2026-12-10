@@ -1,6 +1,6 @@
 use crate::{BaiduClient, Error, decode, endpoint, netdisk_response};
 use reqwest::blocking::multipart::{Form, Part};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     io::{Read, Seek, SeekFrom},
@@ -15,6 +15,31 @@ pub struct RemoteFile {
     pub fs_id: u64,
     pub path: String,
     pub size: u64,
+}
+
+/// Persist per account and destination. Contains file metadata and a session ID,
+/// but no access token. Keep it until the completed file ID is committed locally.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct UploadCheckpoint {
+    path: String,
+    size: u64,
+    part_size: usize,
+    content_md5: String,
+    upload_id: String,
+    finalizing: bool,
+}
+
+#[derive(Deserialize)]
+struct ListedFile {
+    #[serde(flatten)]
+    file: RemoteFile,
+    md5: Option<String>,
+    isdir: u8,
+}
+
+#[derive(Deserialize)]
+struct FilePage {
+    list: Vec<ListedFile>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +65,21 @@ impl BaiduClient {
         path: &str,
         source: &mut (impl Read + Seek),
         part_size: usize,
+    ) -> Result<RemoteFile, Error> {
+        self.upload_resumable(access_token, path, source, part_size, None, |_| Ok(()))
+    }
+
+    /// Save a checkpoint durably before returning success from the callback.
+    /// On retry, supply the saved checkpoint and an access token for the same account.
+    /// Only one worker may actively upload to a given account and destination.
+    pub fn upload_resumable(
+        &self,
+        access_token: &str,
+        path: &str,
+        source: &mut (impl Read + Seek),
+        part_size: usize,
+        checkpoint: Option<&UploadCheckpoint>,
+        mut save: impl FnMut(&UploadCheckpoint) -> std::io::Result<()>,
     ) -> Result<RemoteFile, Error> {
         if access_token.is_empty() {
             return Err(Error::InvalidInput("access token"));
@@ -68,29 +108,60 @@ impl BaiduClient {
         let mut buffer = vec![0; (part_size as u64).min(size) as usize];
         let mut checksums = Vec::new();
         let mut remaining = size;
+        let mut content_hash = md5::Context::new();
         while remaining > 0 {
             let len = remaining.min(buffer.len() as u64) as usize;
             source.read_exact(&mut buffer[..len])?;
             checksums.push(checksum(&buffer[..len]));
+            content_hash.consume(&buffer[..len]);
             remaining -= len as u64;
+        }
+
+        drop(buffer);
+        let content_md5 = format!("{:x}", content_hash.finalize());
+        if let Some(saved) = checkpoint {
+            if saved.path != path
+                || saved.size != size
+                || saved.part_size != part_size
+                || saved.content_md5 != content_md5
+                || saved.upload_id.is_empty()
+            {
+                return Err(Error::InvalidInput("checkpoint does not match the file"));
+            }
+            if saved.finalizing
+                && let Some(file) =
+                    self.confirm_pending_create(access_token, path, size, &content_md5)?
+            {
+                return Ok(file);
+            }
         }
 
         let block_list = serde_json::to_string(&checksums).expect("serializable checksums");
         let size_string = size.to_string();
-        let prepared = netdisk_response(
-            self.http
-                .post(endpoint(&self.netdisk, FILE_API)?)
-                .query(&[("method", "precreate"), ("access_token", access_token)])
-                .form(&[
-                    ("path", path),
-                    ("size", &size_string),
-                    ("isdir", "0"),
-                    ("autoinit", "1"),
-                    ("rtype", "0"),
-                    ("block_list", &block_list),
-                ]),
-            "precreate",
-        )?;
+        let precreate = |upload_id: Option<&str>| {
+            let mut fields = vec![
+                ("path", path),
+                ("size", size_string.as_str()),
+                ("isdir", "0"),
+                ("autoinit", "1"),
+                ("rtype", "0"),
+                ("block_list", block_list.as_str()),
+            ];
+            if let Some(upload_id) = upload_id {
+                fields.push(("uploadid", upload_id));
+            }
+            netdisk_response(
+                self.http
+                    .post(endpoint(&self.netdisk, FILE_API)?)
+                    .query(&[("method", "precreate"), ("access_token", access_token)])
+                    .form(&fields),
+                "precreate",
+            )
+        };
+        let prepared = match precreate(checkpoint.map(|saved| saved.upload_id.as_str())) {
+            Err(Error::UploadSessionExpired) if checkpoint.is_some() => precreate(None)?,
+            result => result?,
+        };
         let response: Prepared = decode(prepared.clone(), "precreate")?;
         if response.return_type == 2 && response.uploadid.is_empty() {
             return confirm_file(decode(prepared, "precreate file metadata")?, path, size);
@@ -106,7 +177,15 @@ impl BaiduClient {
             return Err(Error::Protocol("precreate part indexes or upload ID"));
         }
 
-        drop(buffer);
+        let mut state = UploadCheckpoint {
+            path: path.to_owned(),
+            size,
+            part_size,
+            content_md5,
+            upload_id: response.uploadid,
+            finalizing: false,
+        };
+        save(&state).map_err(Error::CheckpointIo)?;
         for index in parts {
             let offset = index as u64 * part_size as u64;
             source.seek(SeekFrom::Start(offset))?;
@@ -126,7 +205,7 @@ impl BaiduClient {
                             ("access_token", access_token),
                             ("type", "tmpfile"),
                             ("path", path),
-                            ("uploadid", &response.uploadid),
+                            ("uploadid", &state.upload_id),
                             ("partseq", &index.to_string()),
                         ])
                         .multipart(Form::new().part("file", Part::bytes(bytes).file_name("part"))),
@@ -139,6 +218,8 @@ impl BaiduClient {
             }
         }
 
+        state.finalizing = true;
+        save(&state).map_err(Error::CheckpointIo)?;
         let created = netdisk_response(
             self.http
                 .post(endpoint(&self.netdisk, FILE_API)?)
@@ -148,12 +229,56 @@ impl BaiduClient {
                     ("size", &size_string),
                     ("isdir", "0"),
                     ("rtype", "0"),
-                    ("uploadid", &response.uploadid),
+                    ("uploadid", &state.upload_id),
                     ("block_list", &block_list),
                 ]),
             "create",
         )?;
         confirm_file(decode(created, "create")?, path, size)
+    }
+
+    fn confirm_pending_create(
+        &self,
+        access_token: &str,
+        path: &str,
+        size: u64,
+        content_md5: &str,
+    ) -> Result<Option<RemoteFile>, Error> {
+        const PAGE_SIZE: usize = 100;
+        let (dir, _) = path.rsplit_once('/').expect("validated absolute file path");
+        let mut start = 0;
+        loop {
+            let page: FilePage = decode(
+                netdisk_response(
+                    self.http.get(endpoint(&self.netdisk, FILE_API)?).query(&[
+                        ("method", "list"),
+                        ("access_token", access_token),
+                        ("dir", dir),
+                        ("start", &start.to_string()),
+                        ("limit", &PAGE_SIZE.to_string()),
+                    ]),
+                    "list",
+                )?,
+                "list",
+            )?;
+            let page_len = page.list.len();
+            if let Some(entry) = page.list.into_iter().find(|entry| entry.file.path == path) {
+                if entry.isdir != 0
+                    || !entry
+                        .md5
+                        .is_some_and(|md5| md5.eq_ignore_ascii_case(content_md5))
+                {
+                    return Err(Error::Protocol(
+                        "could not verify the existing destination file",
+                    ));
+                }
+                return confirm_file(entry.file, path, size).map(Some);
+            }
+            if page_len < PAGE_SIZE {
+                return Ok(None);
+            }
+            start += page_len;
+        }
     }
 }
 
