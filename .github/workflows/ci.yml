@@ -3,6 +3,7 @@ name: AutoBackup CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,6 +26,7 @@ jobs:
 
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -38,16 +40,117 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;27.2.12479018'
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0 build-tools;37.0.0 ndk;27.2.12479018'
       - name: Prepare Android NDK and Rust
         run: |
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
       - run: npm ci
-      - run: npm run tauri android build -- --debug --apk --target aarch64
+      - run: npm run tauri android build -- --debug --apk --aab --target aarch64
       - uses: actions/upload-artifact@v6
         with:
           name: autobackup-android-arm64-debug
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-android-arm64-debug-aab
+          path: src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
+          if-no-files-found: error
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Prepare Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim
+          rustup default stable
+      - run: npm ci
+      - run: npm run tauri ios init -- --ci
+      - run: npm run tauri ios build -- --ci --no-sign --target aarch64 aarch64-sim
+      - name: Archive the simulator app
+        run: |
+          app="$(find src-tauri/gen/apple -type d -path '*/arm64-sim/*.app' -prune -print -quit)"
+          test -n "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/autobackup-ios-arm64-simulator.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-ios-arm64-simulator
+          path: ${{ runner.temp }}/autobackup-ios-arm64-simulator.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-ios-arm64-unsigned-ipa
+          path: src-tauri/gen/apple/**/*.ipa
+          if-no-files-found: error
+
+  desktop:
+    name: Desktop (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            rust-targets: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+            paths: |
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            rust-targets: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+            paths: |
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          - platform: macos-universal
+            runner: macos-15
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: dmg
+            paths: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+      - name: Prepare Rust targets
+        env:
+          RUST_TARGETS: ${{ matrix.rust-targets }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGETS"
+          rustup default stable
+        shell: bash
+      - run: npm ci
+      - name: Build desktop packages
+        env:
+          TAURI_BUILD_TARGET: ${{ matrix.target }}
+          TAURI_BUILD_BUNDLES: ${{ matrix.bundles }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES"
+        shell: bash
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-${{ matrix.platform }}
+          path: ${{ matrix.paths }}
           if-no-files-found: error

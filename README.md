@@ -14,7 +14,21 @@ rustup target add aarch64-linux-android
 npm run tauri android build -- --debug --apk --target aarch64
 ```
 
-Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK 版本时，通过 `NDK_HOME` 指定本项目使用的版本。Debug APK 会写入 `src-tauri/gen/android/app/build/outputs/apk/`，GitHub Actions 成功时也会上传该产物。
+Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK 版本时，通过 `NDK_HOME` 指定本项目使用的版本。Debug APK 会写入 `src-tauri/gen/android/app/build/outputs/apk/`。
+
+### GitHub Actions 全平台构建
+
+`AutoBackup CI` 在推送和 Pull Request 时自动执行，也可在 GitHub Actions 手动触发。每个平台独立运行，构建完成后在该次运行的 **Artifacts** 下载产物。
+
+| 平台 | 架构 | 产物 |
+| --- | --- | --- |
+| Android | ARM64 | Debug APK、Debug AAB |
+| iOS | ARM64 | 模拟器 App ZIP、未签名的真机 IPA |
+| macOS | Apple Silicon + Intel | Universal DMG |
+| Windows | x64 | MSI、NSIS 安装程序 |
+| Linux | x64 | DEB、RPM、AppImage |
+
+iOS 真机安装和 TestFlight 需要 Apple 签名及配置描述文件。macOS 与 Windows CI 包未使用发行签名，Android Debug AAB 用于构建验证，应用商店发行需要单独配置签名。
 
 `crates/baidu-netdisk` 提供授权链接、回调地址和 state 校验、授权码换令牌、刷新令牌，以及百度网盘三阶段上传。调用方在后台线程调用阻塞接口，传入稳定且可 seek 的原件，目标目录须提前创建。调用方负责生成随机 state、将其绑定到一次登录、在授权成功后作废，以及安全保存刷新后的令牌。应用公开分发前，需使用百度测试应用实际确认授权、目录、分片大小和续期。当前协议测试使用本地模拟 HTTP 服务。
 
