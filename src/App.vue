@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { onMounted, ref } from "vue";
+import {
+  ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
+  Eye, EyeOff, Image, KeyRound, Link, LoaderCircle, LockKeyhole, Video,
+} from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
 
 const status = ref<AuthStatus>("idle");
 const appKey = ref("");
 const secretKey = ref("");
+const showSecret = ref(false);
 const redirectUri = ref("");
 const callback = ref("");
 const busy = ref(false);
@@ -33,6 +38,7 @@ async function start() {
       redirectUri: redirectUri.value,
     });
     secretKey.value = "";
+    showSecret.value = false;
     status.value = "pending";
   });
 }
@@ -55,6 +61,7 @@ async function reset() {
     await invoke("baidu_reset_auth");
     callback.value = "";
     secretKey.value = "";
+    showSecret.value = false;
     status.value = "idle";
   });
 }
@@ -65,110 +72,299 @@ onMounted(() => run(async () => {
 </script>
 
 <template>
-  <main>
-    <header>
-      <h1>AutoBackup</h1>
-      <p>百度网盘相册备份</p>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon"><CloudUpload :size="23" aria-hidden="true" /></span>
+        <span>AutoBackup</span>
+      </div>
+      <p class="connection" role="status" :data-state="status">
+        <span class="connection-dot"></span>
+        {{ status === "connected" ? "已连接" : status === "pending" ? "等待授权" : "未连接" }}
+      </p>
     </header>
 
-    <section aria-labelledby="auth-heading" :aria-busy="busy">
-      <h2 id="auth-heading">连接百度网盘</h2>
-
-      <form v-if="status === 'idle'" @submit.prevent="start">
-        <p>填入你在百度网盘开放平台创建的应用凭据。</p>
-        <label>
-          App Key
-          <input v-model="appKey" required autocomplete="off" autocapitalize="off" spellcheck="false" />
-        </label>
-        <label>
-          Secret Key
-          <input v-model="secretKey" required type="password" autocomplete="off" />
-        </label>
-        <label>
-          OAuth 回调地址
-          <input v-model="redirectUri" required type="url" placeholder="https://你的域名/callback"
-            autocomplete="off" autocapitalize="off" spellcheck="false" />
-          <small>与百度开放平台安全设置中的回调地址保持一致。</small>
-        </label>
-        <button :disabled="busy">打开百度授权</button>
-      </form>
-
-      <form v-else-if="status === 'pending'" @submit.prevent="finish">
-        <p>在浏览器登录百度并同意授权，然后复制浏览器地址栏中的完整回调网址。</p>
-        <label>
-          授权后的回调网址
-          <input v-model="callback" required type="url" placeholder="https://…?code=…&amp;state=…"
-            autocomplete="off" autocapitalize="off" spellcheck="false" />
-        </label>
-        <div class="actions">
-          <button :disabled="busy">完成授权</button>
-          <button class="secondary" type="button" :disabled="busy" @click="reset">取消</button>
+    <main class="workspace">
+      <aside class="intro" aria-label="备份目的地">
+        <div class="artwork" aria-hidden="true">
+          <div class="orbit orbit-outer"></div>
+          <div class="orbit orbit-inner"></div>
+          <div class="art-tile art-photo"><Image :size="27" :stroke-width="1.65" /></div>
+          <div class="art-tile art-video"><Video :size="23" :stroke-width="1.65" /></div>
+          <div class="art-tile art-cloud"><CloudUpload :size="59" :stroke-width="1.4" /></div>
         </div>
-      </form>
+        <div class="intro-copy">
+          <p>相册备份</p>
+          <h2>照片与视频<br />备份到百度网盘</h2>
+        </div>
+      </aside>
 
-      <div v-else>
-        <p role="status">百度网盘已授权。本次连接在应用进程退出后结束。</p>
-        <button class="secondary" type="button" :disabled="busy" @click="reset">断开连接</button>
-      </div>
+      <section class="auth" aria-labelledby="auth-heading" :aria-busy="busy">
+        <ol class="steps" aria-label="连接步骤">
+          <li :aria-current="status === 'idle' ? 'step' : undefined" :class="{ done: status !== 'idle' }">
+            <span v-if="status === 'idle'">1</span><span v-else><Check :size="13" aria-hidden="true" /></span>
+            应用配置
+          </li>
+          <li :aria-current="status === 'pending' ? 'step' : undefined" :class="{ done: status === 'connected' }">
+            <span v-if="status !== 'connected'">2</span><span v-else><Check :size="13" aria-hidden="true" /></span>
+            账号授权
+          </li>
+        </ol>
 
-      <p v-if="busy" class="feedback" role="status">正在处理…</p>
-      <p v-if="errorMessage" class="error" role="alert">{{ errorMessage }}</p>
-    </section>
-  </main>
+        <template v-if="status === 'idle'">
+          <h1 id="auth-heading">连接百度网盘</h1>
+          <p class="section-description">输入在百度网盘开放平台创建的应用凭据。</p>
+          <form class="auth-form" @submit.prevent="start">
+            <label for="app-key">App Key</label>
+            <div class="field">
+              <KeyRound :size="18" class="field-icon" aria-hidden="true" />
+              <input id="app-key" v-model="appKey" placeholder="输入 App Key" required
+                autocomplete="off" autocapitalize="off" spellcheck="false" />
+            </div>
+
+            <label for="secret-key">Secret Key</label>
+            <div class="field">
+              <LockKeyhole :size="18" class="field-icon" aria-hidden="true" />
+              <input id="secret-key" v-model="secretKey" :type="showSecret ? 'text' : 'password'"
+                placeholder="输入 Secret Key" required autocomplete="off" autocapitalize="off" spellcheck="false" />
+              <button class="icon-button" type="button" aria-label="显示 Secret Key"
+                :aria-pressed="showSecret" @click="showSecret = !showSecret">
+                <EyeOff v-if="showSecret" :size="18" aria-hidden="true" />
+                <Eye v-else :size="18" aria-hidden="true" />
+              </button>
+            </div>
+
+            <label for="redirect-uri">OAuth 回调地址</label>
+            <div class="field">
+              <Link :size="18" class="field-icon" aria-hidden="true" />
+              <input id="redirect-uri" v-model="redirectUri" type="url" placeholder="https://example.com/callback"
+                required aria-describedby="redirect-hint" autocomplete="off" autocapitalize="off" spellcheck="false" />
+            </div>
+            <p id="redirect-hint" class="field-hint">与开放平台安全设置中的回调地址完全一致。</p>
+
+            <button class="primary" :disabled="busy">
+              {{ busy ? "正在处理…" : "打开百度授权" }}
+              <LoaderCircle v-if="busy" class="spin" :size="19" aria-hidden="true" />
+              <ArrowUpRight v-else :size="19" aria-hidden="true" />
+            </button>
+          </form>
+        </template>
+
+        <template v-else-if="status === 'pending'">
+          <h1 id="auth-heading">完成百度授权</h1>
+          <p class="section-description">在系统浏览器登录百度并同意授权。</p>
+          <form class="auth-form" @submit.prevent="finish">
+            <div class="guidance">
+              <ArrowDown :size="19" aria-hidden="true" />
+              <p>授权完成后，复制浏览器地址栏中的完整网址，回到这里粘贴。</p>
+            </div>
+            <label for="callback">授权后的回调网址</label>
+            <div class="field">
+              <Link :size="18" class="field-icon" aria-hidden="true" />
+              <input id="callback" v-model="callback" type="url" placeholder="https://…?code=…&amp;state=…"
+                required autocomplete="off" autocapitalize="off" spellcheck="false" />
+            </div>
+            <div class="form-actions">
+              <button class="primary" :disabled="busy">
+                {{ busy ? "正在验证…" : "完成授权" }}
+                <LoaderCircle v-if="busy" class="spin" :size="19" aria-hidden="true" />
+                <ArrowRight v-else :size="19" aria-hidden="true" />
+              </button>
+              <button class="secondary" type="button" :disabled="busy" @click="reset">取消授权</button>
+            </div>
+          </form>
+        </template>
+
+        <template v-else>
+          <div class="success-icon"><Check :size="29" aria-hidden="true" /></div>
+          <h1 id="auth-heading">百度网盘已连接</h1>
+          <p class="section-description">本次授权在应用进程退出后结束。</p>
+          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">断开连接</button>
+        </template>
+
+        <div v-if="errorMessage" class="error" role="alert">
+          <CircleAlert :size="18" aria-hidden="true" /><span>{{ errorMessage }}</span>
+        </div>
+        <p v-if="status !== 'connected'" class="session-note">
+          <LockKeyhole :size="15" aria-hidden="true" />
+          凭据仅保留在本次应用会话中
+        </p>
+      </section>
+    </main>
+  </div>
 </template>
 
 <style>
 :root {
-  font-family: system-ui, sans-serif;
-  color: #14283b;
-  background: #eff4f8;
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  color: #132a25;
+  background: #edf3ee;
   color-scheme: light;
+  --muted: #52685f;
+  --green: #125440;
+  --border: #d8e3dc;
 }
 
-body { margin: 0; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 280px; }
+button, input { font: inherit; }
+button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 
-main {
-  box-sizing: border-box;
-  max-width: 38rem;
+.app-shell {
+  width: min(100%, 1120px);
   margin-inline: auto;
-  padding: max(2rem, env(safe-area-inset-top)) 1.25rem 2rem;
+  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    max(32px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
 }
 
-header { margin-bottom: 2rem; }
-h1, h2 { margin: 0; }
-h2 { font-size: 1.15rem; }
-p { color: #485b6e; line-height: 1.6; }
-
-section {
-  padding: 1.5rem;
-  background: white;
-  border: 1px solid #dce6ee;
-  border-radius: 1rem;
+.topbar, .brand, .connection, .steps li, .field, .guidance, .error, .session-note {
+  display: flex;
+  align-items: center;
 }
 
-label { display: block; margin-block: 1rem; font-weight: 650; }
-small { display: block; margin-top: 0.4rem; color: #485b6e; font-weight: 400; }
-input, button { box-sizing: border-box; min-height: 2.75rem; border-radius: 0.5rem; font: inherit; }
+.topbar { justify-content: space-between; margin-bottom: 25px; }
+.brand { gap: 11px; font-size: 1.2rem; letter-spacing: -0.04em; font-weight: 760; }
+.brand-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 13px;
+  background: #123f33;
+  color: #d8ffad;
+}
+.connection {
+  gap: 7px;
+  margin: 0;
+  padding: 7px 11px;
+  border: 1px solid #d9e4dd;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  background: #f8fbf8;
+  white-space: nowrap;
+}
+.connection-dot { width: 7px; height: 7px; border-radius: 50%; background: #687b71; }
+.connection[data-state="pending"] .connection-dot { background: #946017; }
+.connection[data-state="connected"] .connection-dot { background: #238058; }
 
-input {
-  width: 100%;
-  padding: 0.55rem 0.7rem;
-  margin-top: 0.35rem;
-  border: 1px solid #a8bbc9;
-  font-weight: 400;
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  min-height: 590px;
+  overflow: hidden;
+  border: 1px solid #dce6dc;
+  border-radius: 28px;
+  background: #fff;
+  box-shadow: 0 22px 52px #183e2920;
 }
 
-button {
-  border: 1px solid #12549c;
-  padding: 0.55rem 0.9rem;
-  background: #12549c;
-  color: white;
-  cursor: pointer;
+.intro {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: clamp(24px, 4vw, 48px);
+  background: radial-gradient(ellipse at 55% 30%, #27715b, transparent 64%), #123d32;
+  color: #f4fff4;
 }
+.intro-copy p { margin: 0 0 10px; color: #c5eba9; font-size: 0.9rem; font-weight: 680; letter-spacing: 0.08em; }
+.intro-copy h2 { margin: 0; font-size: clamp(1.8rem, 3.55vw, 3.1rem); line-height: 1.22; letter-spacing: -0.065em; }
 
-button.secondary { background: white; color: #12549c; }
-button:disabled { opacity: 0.55; cursor: wait; }
-.actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
-.feedback, .error { margin-bottom: 0; }
-.error { color: #a22424; }
+.artwork { position: relative; min-height: 245px; flex: 1; display: grid; place-items: center; isolation: isolate; }
+.orbit { position: absolute; left: 50%; top: 49%; transform: translate(-50%, -50%) rotate(-28deg); border: 1px solid #d7ffb840; border-radius: 48%; pointer-events: none; }
+.orbit-outer { width: min(90%, 290px); aspect-ratio: 1; }
+.orbit-inner { width: min(72%, 232px); aspect-ratio: 1; border-style: dashed; }
+.art-tile { position: absolute; display: grid; place-items: center; }
+.art-cloud {
+  width: 108px;
+  height: 108px;
+  border-radius: 32px;
+  transform: translateY(-7px) rotate(-8deg);
+  border: 1px solid #ebffca;
+  background: linear-gradient(145deg, #edffce, #a6dd82);
+  color: #153d2d;
+  box-shadow: 0 18px 40px #09271f80, inset 0 1px 1px #fff9;
+}
+.art-photo, .art-video {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  border: 1px solid #d9ffbe5c;
+  color: #ddffc5;
+  background: #347362;
+}
+.art-photo { left: 13%; top: 23%; transform: rotate(-14deg); }
+.art-video { right: 11%; bottom: 23%; transform: rotate(12deg); }
+
+.auth { min-width: 0; align-self: center; padding: clamp(28px, 4.55vw, 58px); }
+.steps { display: flex; flex-wrap: wrap; gap: 9px 18px; margin: 0 0 25px; padding: 0; list-style: none; }
+.steps li { gap: 6px; font-size: 0.8rem; color: var(--muted); }
+.steps li span { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 50%; border: 1px solid var(--border); font-size: 0.72rem; }
+.steps li[aria-current="step"] { color: var(--green); font-weight: 750; }
+.steps li[aria-current="step"] span { background: var(--green); border-color: var(--green); color: white; }
+.steps li.done span { background: #e6f4eb; border-color: #d8eadf; color: var(--green); }
+
+h1 { margin: 0; font-size: clamp(1.65rem, 3vw, 2.4rem); letter-spacing: -0.055em; line-height: 1.24; }
+.section-description { margin: 10px 0 22px; color: var(--muted); font-size: 0.94rem; line-height: 1.6; }
+label { display: block; margin: 15px 0 7px; font-size: 0.85rem; font-weight: 720; }
+.field {
+  min-height: 50px;
+  gap: 10px;
+  padding-left: 13px;
+  border: 1px solid #d3dfd6;
+  border-radius: 12px;
+  background: #f6f9f6;
+}
+.field:focus-within { border-color: #347c65; outline: 2px solid #347c6538; background: white; }
+.field-icon { color: #5b7468; flex: none; }
+.field input { min-width: 0; width: 100%; min-height: 48px; padding: 0 10px 0 0; border: 0; outline: 0; background: transparent; color: #132a25; font-size: 1rem; }
+.field input::placeholder { color: #687b72; }
+.icon-button { display: grid; place-items: center; flex: 0 0 44px; height: 44px; margin-right: 2px; border: 0; border-radius: 9px; background: transparent; color: var(--green); cursor: pointer; }
+.icon-button:hover { background: #e7f1e9; }
+.field-hint { margin: 8px 0 0; font-size: 0.78rem; color: var(--muted); line-height: 1.5; }
+
+.primary, .secondary { display: flex; align-items: center; justify-content: center; min-height: 48px; gap: 10px; padding: 10px 15px; border: 1px solid transparent; border-radius: 12px; font-weight: 720; cursor: pointer; }
+.primary { width: 100%; margin-top: 23px; background: var(--green); color: white; }
+.primary:hover { background: #0e4333; }
+.secondary { background: white; color: var(--green); border-color: var(--border); }
+.secondary:hover { background: #f4f9f5; }
+button:disabled { opacity: 0.62; cursor: wait; }
+.form-actions { display: grid; gap: 9px; }
+.disconnect { margin-top: 22px; }
+.guidance, .error { gap: 9px; align-items: flex-start; padding: 12px; border-radius: 12px; font-size: 0.88rem; line-height: 1.5; }
+.guidance svg, .error svg, .session-note svg { flex: none; }
+.guidance { color: var(--green); background: #edf6ee; }
+.guidance p { margin: 0; }
+.error { margin-top: 14px; color: #8c2626; background: #fff0ee; }
+.session-note { justify-content: center; gap: 6px; margin: 17px 0 0; color: var(--muted); font-size: 0.75rem; line-height: 1.4; }
+.success-icon { display: grid; place-items: center; width: 55px; height: 55px; margin-bottom: 17px; border-radius: 17px; background: #e5f4e7; color: var(--green); }
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 700px) {
+  .workspace { min-height: auto; grid-template-columns: minmax(0, 1fr); border-radius: 22px; }
+  .topbar { margin-bottom: 16px; }
+  .intro { flex-direction: row-reverse; align-items: center; gap: 8px; min-height: 112px; padding: 18px 20px; }
+  .intro-copy p { margin-bottom: 5px; font-size: 0.74rem; }
+  .intro-copy h2 { font-size: clamp(1.12rem, 4.9vw, 1.65rem); line-height: 1.18; }
+  .artwork { flex: 0 0 clamp(74px, 24vw, 125px); min-height: 78px; }
+  .art-cloud { width: 52px; height: 52px; border-radius: 16px; transform: rotate(-8deg); }
+  .art-cloud svg { width: 29px; height: 29px; }
+  .art-photo, .art-video { width: 24px; height: 24px; border-radius: 7px; }
+  .art-photo svg, .art-video svg { width: 13px; height: 13px; }
+  .art-photo { left: 0; top: 11%; }
+  .art-video { right: 0; bottom: 7%; }
+  .orbit-inner { display: none; }
+  .orbit-outer { width: 86%; }
+  .auth { padding: clamp(17px, 5.7vw, 29px); }
+  .steps { margin-bottom: 16px; }
+  .section-description { margin-bottom: 15px; }
+}
+@media (max-width: 360px) {
+  .app-shell { padding-inline: 12px; }
+  .intro { padding-inline: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; }
+}
 </style>
