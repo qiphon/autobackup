@@ -35,9 +35,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Prepare Android and Rust
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;27.2.12479018'
+      - name: Prepare Android NDK and Rust
         run: |
-          sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.2.12479018'
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
