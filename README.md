@@ -1,5 +1,23 @@
 # AutoBackup 开发计划
 
+## Android 工程与百度协议联调
+
+本仓库已有 Tauri 2、Vue 3 和 Android Studio 工程。Android 标识为 `com.qiphon.autobackup`，当前工程配置为 Android 7.0（API 24）起。手机应用当前提供启动界面，百度协议实现位于独立的 Rust crate，下一步接入登录界面、凭据存储、MediaStore 和后台队列。
+
+开发环境使用 Node.js 24、Rust stable、JDK 21、Android SDK API 37 和 NDK 27.2.12479018。生成的 Android 工程已随仓库提交。
+
+```sh
+npm ci
+npm run build
+cargo test --locked --manifest-path crates/baidu-netdisk/Cargo.toml
+rustup target add aarch64-linux-android
+npm run tauri android build -- --debug --apk --target aarch64
+```
+
+Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK 版本时，通过 `NDK_HOME` 指定本项目使用的版本。Debug APK 会写入 `src-tauri/gen/android/app/build/outputs/apk/`，GitHub Actions 成功时也会上传该产物。
+
+`crates/baidu-netdisk` 提供授权链接、回调地址和 state 校验、授权码换令牌、刷新令牌，以及百度网盘三阶段上传。调用方在后台线程调用阻塞接口，传入稳定且可 seek 的原件，目标目录须提前创建。调用方负责生成随机 state、将其绑定到一次登录、在授权成功后作废，以及安全保存刷新后的令牌。应用公开分发前，需使用百度测试应用实际确认授权、目录、分片大小和续期。当前协议测试使用本地模拟 HTTP 服务。
+
 ## 1. 产品目标与首版范围
 
 用 Tauri 2 开发 Android 和 iOS 应用，将用户授权范围内、所选相册的照片和视频原件单向备份到个人百度网盘。首次备份由用户启动，后续增量备份由系统调度。支持仅 Wi-Fi、暂停、继续、立即备份、失败重试、按账号查看状态，以及退出登录。
