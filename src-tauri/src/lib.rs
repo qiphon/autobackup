@@ -1,5 +1,6 @@
 mod baidu_auth;
 mod lan;
+mod lan_sharing;
 mod permissions;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -11,6 +12,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(baidu_auth::AuthSession::default())
         .manage(lan::Transfer::default())
+        .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
             baidu_auth::baidu_redirect_uri,
@@ -23,7 +25,13 @@ pub fn run() {
             lan::lan_status,
             lan::lan_history,
             lan::lan_send,
-            lan::lan_download
+            lan::lan_download,
+            lan_sharing::lan_sharing_start,
+            lan_sharing::lan_sharing_stop,
+            lan_sharing::lan_sharing_status,
+            lan_sharing::lan_sharing_connect,
+            lan_sharing::lan_sharing_clipboard,
+            lan_sharing::lan_sharing_files
         ])
         .run(tauri::generate_context!())
         .expect("failed to run AutoBackup");

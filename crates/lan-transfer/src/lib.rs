@@ -1,15 +1,19 @@
+#[cfg(not(target_os = "ios"))]
+pub mod discovery;
+pub mod sharing;
+
 use axum::{
     Router,
     body::Body,
-    extract::{Path as RoutePath, Request, State},
+    extract::{DefaultBodyLimit, Path as RoutePath, Request, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -43,10 +47,12 @@ struct Receiver {
     directory: PathBuf,
     stop: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
+    sharing: Option<Arc<sharing::Sharing>>,
 }
 
 pub struct Session {
     pub url: String,
+    pub sharing: Option<Arc<sharing::Sharing>>,
     stop: watch::Sender<bool>,
 }
 
@@ -56,6 +62,14 @@ impl Session {
     }
 
     pub async fn start(directory: PathBuf, ip: Ipv4Addr) -> io::Result<Self> {
+        Self::bind(directory, ip, None).await
+    }
+
+    pub async fn share(directory: PathBuf, ip: Ipv4Addr, name: String) -> io::Result<Self> {
+        Self::bind(directory, ip, Some(name)).await
+    }
+
+    async fn bind(directory: PathBuf, ip: Ipv4Addr, name: Option<String>) -> io::Result<Self> {
         if !lan_ip(ip) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -65,30 +79,31 @@ impl Session {
         let listener = TcpListener::bind((ip, 0)).await?;
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
+        let url = format!("http://{address}/{token}");
+        let sharing = name.map(|name| Arc::new(sharing::Sharing::new(name, url.clone())));
+        let expires = sharing.is_none();
         let (stop, stopped) = watch::channel(false);
         let receiver = Receiver {
             token: token.clone(),
             directory,
             stop: stopped.clone(),
             slots: Arc::new(Semaphore::new(4)),
+            sharing: sharing.clone(),
         };
         let app = receiver_routes(receiver);
         let signal = stop.clone();
         let mut stopped = stopped;
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move {
                     tokio::select! {
-                        _ = tokio::time::sleep(SESSION_TTL) => { let _ = signal.send(true); }
+                        _ = tokio::time::sleep(SESSION_TTL), if expires => { let _ = signal.send(true); }
                         _ = stopped.wait_for(|stop| *stop) => {}
                     }
                 })
                 .await;
         });
-        Ok(Self {
-            url: format!("http://{address}/{token}"),
-            stop,
-        })
+        Ok(Self { url, sharing, stop })
     }
 }
 
@@ -100,6 +115,18 @@ impl Drop for Session {
 
 fn receiver_routes(receiver: Receiver) -> Router {
     Router::new()
+        .route(
+            "/pair",
+            post(sharing::pair).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/{token}/clipboard",
+            put(sharing::clipboard).layer(DefaultBodyLimit::max(sharing::CLIPBOARD_LIMIT)),
+        )
+        .route(
+            "/{token}/peer",
+            post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
         .with_state(receiver)
@@ -340,7 +367,6 @@ pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
     use tokio::{io::AsyncReadExt, net::TcpStream};
 
     async fn http(address: SocketAddr, request: &str) -> Vec<u8> {
@@ -363,6 +389,7 @@ mod tests {
             directory: directory.clone(),
             stop: stopped,
             slots: Arc::new(Semaphore::new(4)),
+            sharing: None,
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();

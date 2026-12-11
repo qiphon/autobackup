@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import LanSharing from "./LanSharing.vue";
 import { Clipboard, Download, Radio, Send } from "@lucide/vue";
 import { onMounted, onUnmounted, ref } from "vue";
 
@@ -69,6 +70,8 @@ onUnmounted(() => clearInterval(timer));
       <h1>局域网互传</h1>
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
+
+    <LanSharing />
 
     <div class="transfer-grid">
       <section aria-labelledby="receive-heading">

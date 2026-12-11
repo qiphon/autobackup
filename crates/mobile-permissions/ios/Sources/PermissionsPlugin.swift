@@ -2,7 +2,37 @@ import Photos
 import Tauri
 import UIKit
 
+private struct DiscoveryArgs: Decodable {
+    let name: String
+    let port: Int32
+}
+
 final class PermissionsPlugin: Plugin {
+    private let discovery = LanBonjour()
+
+    @objc func startDiscovery(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(DiscoveryArgs.self)
+            DispatchQueue.main.async {
+                self.discovery.start(name: args.name, port: args.port)
+                invoke.resolve([:])
+            }
+        } catch {
+            invoke.reject("设备名称或端口无效")
+        }
+    }
+
+    @objc func discoveryStatus(_ invoke: Invoke) {
+        DispatchQueue.main.async { invoke.resolve(self.discovery.snapshot()) }
+    }
+
+    @objc func stopDiscovery(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            self.discovery.stop()
+            invoke.resolve([:])
+        }
+    }
+
     private func mediaStatus() -> PHAuthorizationStatus {
         if #available(iOS 14, *) {
             return PHPhotoLibrary.authorizationStatus(for: .readWrite)

@@ -10,14 +10,14 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct Transfer(Mutex<Option<Session>>);
 
-fn directory(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn directory(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map(|dir| dir.join("lan-received"))
         .map_err(|_| "无法打开应用数据目录。".into())
 }
 
-fn address() -> Option<Ipv4Addr> {
+pub(crate) fn address() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     // UDP connect selects a local interface without sending any datagram.
     socket.connect("192.0.2.1:9").ok()?;

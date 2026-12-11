@@ -6,6 +6,7 @@ import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import app.tauri.annotation.Command
@@ -80,6 +81,35 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     @PermissionCallback
     fun mediaResult(invoke: Invoke) = status(invoke)
+
+    private var discoveryLock: WifiManager.MulticastLock? = null
+
+    @Command
+    fun startDiscovery(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                if (discoveryLock == null) {
+                    val wifi = host.applicationContext.getSystemService(WifiManager::class.java)
+                    discoveryLock = wifi.createMulticastLock("AutoBackup discovery").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+                invoke.resolve(JSObject())
+            } catch (_: SecurityException) {
+                invoke.reject("无法启用 Wi-Fi 设备发现")
+            }
+        }
+    }
+
+    @Command
+    fun stopDiscovery(invoke: Invoke) {
+        host.runOnUiThread {
+            discoveryLock?.let { if (it.isHeld) it.release() }
+            discoveryLock = null
+            invoke.resolve(JSObject())
+        }
+    }
 
     @Command
     fun requestLan(invoke: Invoke) {

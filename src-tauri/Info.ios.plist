@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSBonjourServices</key>
+    <array><string>_autobackup._tcp</string></array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>AutoBackup uses your local network to transfer files directly between your devices.</string>
     <key>NSPhotoLibraryUsageDescription</key>

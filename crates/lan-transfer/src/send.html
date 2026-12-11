@@ -24,6 +24,7 @@ const button = document.querySelector("button");
 const status = document.querySelector("#status");
 const list = document.querySelector("ul");
 const progress = document.querySelector("progress");
+if (new URLSearchParams(location.search).get("images") === "1") input.accept = "image/*";
 
 function send(file) {
   return new Promise(resolve => {
