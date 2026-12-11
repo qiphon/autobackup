@@ -115,11 +115,11 @@ pub async fn baidu_start_auth(
         };
         if handle
             .opener()
-            .open_url(url.as_str(), None::<&str>)
+            .open_url(url.as_str(), Some("inAppBrowser"))
             .is_err()
         {
             *state = AuthState::Idle;
-            return Err("无法打开系统浏览器。".into());
+            return Err("无法打开百度授权页面。".into());
         }
     }
     tauri::async_runtime::spawn(async move {

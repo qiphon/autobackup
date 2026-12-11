@@ -180,15 +180,15 @@ onUnmounted(() => clearInterval(statusTimer));
 
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
-          <p class="section-description">在系统浏览器登录百度并同意授权。</p>
+          <p class="section-description">在打开的百度授权页登录并同意授权。</p>
           <div class="guidance">
             <ArrowDown :size="19" aria-hidden="true" />
-            <p>请在这台设备上授权。浏览器显示已收到结果后，返回 AutoBackup 查看连接状态。</p>
+            <p>页面显示已收到授权结果后，关闭授权页，返回 AutoBackup 查看连接状态。</p>
           </div>
           <details class="fallback">
             <summary>浏览器无法自动回调</summary>
             <form class="auth-form" @submit.prevent="finish">
-              <label for="callback">粘贴浏览器地址栏的完整回调网址</label>
+              <label for="callback">粘贴从浏览器复制的完整回调网址</label>
               <div class="field">
                 <Link :size="18" class="field-icon" aria-hidden="true" />
                 <input id="callback" v-model="callback" type="url" required
