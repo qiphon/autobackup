@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import BackupPermissions from "./BackupPermissions.vue";
+import LanTransfer from "./LanTransfer.vue";
 import { onMounted, ref } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
@@ -10,6 +11,7 @@ import {
 type AuthStatus = "idle" | "pending" | "connected";
 
 const status = ref<AuthStatus>("idle");
+const page = ref<"backup" | "lan">("backup");
 const appKey = ref("");
 const secretKey = ref("");
 const showSecret = ref(false);
@@ -85,7 +87,12 @@ onMounted(() => run(async () => {
       </p>
     </header>
 
-    <main class="workspace">
+    <nav class="app-navigation" aria-label="应用功能">
+      <button type="button" :aria-current="page === 'backup' ? 'page' : undefined" @click="page = 'backup'">相册备份</button>
+      <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
+    </nav>
+    <LanTransfer v-if="page === 'lan'" />
+    <main v-show="page === 'backup'" class="workspace">
       <aside class="intro" aria-label="备份目的地">
         <div class="artwork" aria-hidden="true">
           <div class="orbit orbit-outer"></div>
@@ -210,6 +217,9 @@ onMounted(() => run(async () => {
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 280px; }
 button, input { font: inherit; }
+.app-navigation { display: flex; gap: 8px; margin-bottom: 14px; }
+.app-navigation button { padding: 9px 14px; border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
+.app-navigation button[aria-current] { background: var(--green); color: white; }
 button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 
 .app-shell {

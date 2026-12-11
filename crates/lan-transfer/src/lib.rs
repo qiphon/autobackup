@@ -1,0 +1,421 @@
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path as RoutePath, Request, State},
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, put},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    time::timeout,
+};
+use tokio_util::io::ReaderStream;
+use url::Url;
+use uuid::Uuid;
+
+const MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+type HttpError = (StatusCode, &'static str);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Record {
+    pub id: String,
+    pub name: String,
+    pub bytes: u64,
+    pub received_at: u64,
+}
+
+#[derive(Clone)]
+struct Receiver {
+    token: String,
+    directory: PathBuf,
+    stop: watch::Receiver<bool>,
+    slots: Arc<Semaphore>,
+}
+
+pub struct Session {
+    pub url: String,
+    stop: watch::Sender<bool>,
+}
+
+impl Session {
+    pub fn active(&self) -> bool {
+        !*self.stop.borrow()
+    }
+
+    pub async fn start(directory: PathBuf, ip: Ipv4Addr) -> io::Result<Self> {
+        if !lan_ip(ip) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "LAN IPv4 required",
+            ));
+        }
+        let listener = TcpListener::bind((ip, 0)).await?;
+        let address = listener.local_addr()?;
+        let token = Uuid::new_v4().simple().to_string();
+        let (stop, stopped) = watch::channel(false);
+        let receiver = Receiver {
+            token: token.clone(),
+            directory,
+            stop: stopped.clone(),
+            slots: Arc::new(Semaphore::new(4)),
+        };
+        let app = receiver_routes(receiver);
+        let signal = stop.clone();
+        let mut stopped = stopped;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = tokio::time::sleep(SESSION_TTL) => { let _ = signal.send(true); }
+                        _ = stopped.wait_for(|stop| *stop) => {}
+                    }
+                })
+                .await;
+        });
+        Ok(Self {
+            url: format!("http://{address}/{token}"),
+            stop,
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+fn receiver_routes(receiver: Receiver) -> Router {
+    Router::new()
+        .route("/{token}", get(upload_page))
+        .route("/{token}/files/{name}", put(receive))
+        .with_state(receiver)
+}
+
+pub fn lan_ip(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
+pub fn invite_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value.trim()).ok()?;
+    let token = url.path().strip_prefix('/')?;
+    let lan = matches!(url.host(), Some(url::Host::Ipv4(ip)) if lan_ip(ip));
+    (url.scheme() == "http"
+        && lan
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && token.len() == 32
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(url)
+}
+
+fn authorized(receiver: &Receiver, token: &str) -> Result<(), HttpError> {
+    if receiver.token != token {
+        return Err((StatusCode::NOT_FOUND, "链接无效"));
+    }
+    if *receiver.stop.borrow() {
+        return Err((StatusCode::GONE, "接收已停止"));
+    }
+    Ok(())
+}
+
+async fn upload_page(
+    State(receiver): State<Receiver>,
+    RoutePath(token): RoutePath<String>,
+) -> Result<Response, HttpError> {
+    authorized(&receiver, &token)?;
+    Ok(([
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+    ], Html(include_str!("send.html"))).into_response())
+}
+
+async fn receive(
+    State(receiver): State<Receiver>,
+    RoutePath((token, name)): RoutePath<(String, String)>,
+    request: Request,
+) -> Result<StatusCode, HttpError> {
+    authorized(&receiver, &token)?;
+    let _slot = receiver
+        .slots
+        .try_acquire()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "接收端繁忙，请重试"))?;
+    let name = safe_name(&name).ok_or((StatusCode::BAD_REQUEST, "文件名无效"))?;
+    let length: u64 = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or((StatusCode::LENGTH_REQUIRED, "缺少文件大小"))?;
+    if length > MAX_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "单个文件不能超过 10 GiB"));
+    }
+
+    let id = Uuid::new_v4().simple().to_string();
+    let pending = receiver.directory.join(format!(".{id}"));
+    let record = Record {
+        id,
+        name,
+        bytes: length,
+        received_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    fs::create_dir_all(&receiver.directory)
+        .await
+        .map_err(write_failed)?;
+    fs::create_dir(&pending).await.map_err(write_failed)?;
+    let result = store(&receiver, &pending, &record, request.into_body()).await;
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&pending).await;
+    }
+    result.map(|()| StatusCode::CREATED)
+}
+
+fn safe_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+async fn store(
+    receiver: &Receiver,
+    pending: &Path,
+    record: &Record,
+    mut body: Body,
+) -> Result<(), HttpError> {
+    use axum::body::HttpBody;
+    let mut file = fs::File::create(pending.join("data"))
+        .await
+        .map_err(write_failed)?;
+    let mut count = 0;
+    let mut stop = receiver.stop.clone();
+    loop {
+        let frame = tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => return Err((StatusCode::GONE, "接收已停止")),
+            next = timeout(Duration::from_secs(45), std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))) => {
+                next.map_err(|_| (StatusCode::REQUEST_TIMEOUT, "传输超时"))?
+            }
+        };
+        let Some(frame) = frame else { break };
+        let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, "传输中断"))?;
+        if let Some(chunk) = frame.data_ref() {
+            count += chunk.len() as u64;
+            if count > record.bytes {
+                return Err((StatusCode::BAD_REQUEST, "文件长度不匹配"));
+            }
+            file.write_all(chunk).await.map_err(write_failed)?;
+        }
+    }
+    if count != record.bytes {
+        return Err((StatusCode::BAD_REQUEST, "文件不完整"));
+    }
+    file.sync_all().await.map_err(write_failed)?;
+    drop(file);
+    fs::write(
+        pending.join("record.json"),
+        serde_json::to_vec(record)
+            .map_err(io::Error::other)
+            .map_err(write_failed)?,
+    )
+    .await
+    .map_err(write_failed)?;
+    fs::rename(pending, receiver.directory.join(&record.id))
+        .await
+        .map_err(write_failed)
+}
+
+fn write_failed(_: io::Error) -> HttpError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "接收端无法保存文件")
+}
+
+pub async fn history(directory: &Path) -> io::Result<Vec<Record>> {
+    let mut entries = match fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let mut records = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if valid_id(id)
+            && let Ok(record) = load_record(directory, id).await
+        {
+            records.push(record);
+        }
+    }
+    records.sort_unstable_by(|a, b| {
+        b.received_at
+            .cmp(&a.received_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(records)
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && Uuid::parse_str(id).is_ok()
+}
+
+async fn load_record(directory: &Path, id: &str) -> io::Result<Record> {
+    if !valid_id(id) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let record: Record =
+        serde_json::from_slice(&fs::read(directory.join(id).join("record.json")).await?)?;
+    if record.id != id || safe_name(&record.name).is_none() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(record)
+}
+
+/// Serve one file only on this device so its browser can export it to Downloads.
+pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
+    let record = load_record(&directory, &id).await?;
+    let path = directory.join(id).join("data");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let token = Uuid::new_v4().simple().to_string();
+    let url = format!("http://{}/{token}", listener.local_addr()?);
+    let name: String = url::form_urlencoded::byte_serialize(record.name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let disposition = format!("attachment; filename*=UTF-8''{name}");
+    let app = Router::new().route(
+        &format!("/{token}"),
+        get(move || {
+            let path = path.clone();
+            let disposition = disposition.clone();
+            async move {
+                let file = fs::File::open(path).await.map_err(write_failed)?;
+                Ok::<_, HttpError>(
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                            (header::CONTENT_DISPOSITION, disposition),
+                            (header::CONTENT_LENGTH, record.bytes.to_string()),
+                            (header::CACHE_CONTROL, "no-store".to_owned()),
+                        ],
+                        Body::from_stream(ReaderStream::new(file)),
+                    )
+                        .into_response(),
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(tokio::time::sleep(Duration::from_secs(120)))
+            .await;
+    });
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+
+    async fn http(address: SocketAddr, request: &str) -> Vec<u8> {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn transfers_files_over_tcp_and_keeps_independent_records() {
+        let directory = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
+        let (stop, stopped) = watch::channel(false);
+        let receiver = Receiver {
+            token: "test-token".into(),
+            directory: directory.clone(),
+            stop: stopped,
+            slots: Arc::new(Semaphore::new(4)),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, receiver_routes(receiver))
+                .await
+                .unwrap();
+        });
+        let wrong = http(address, "PUT /wrong/files/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+        assert!(wrong.starts_with(b"HTTP/1.1 404"));
+        let traversal = http(address, "PUT /test-token/files/a%2Fb HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+        assert!(traversal.starts_with(b"HTTP/1.1 400"));
+        let path = "/test-token/files/%E7%85%A7%E7%89%87.png";
+        for body in ["first", "second"] {
+            let response = http(address, &format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())).await;
+            assert!(response.starts_with(b"HTTP/1.1 201"));
+        }
+        let records = history(&directory).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.name == "照片.png"));
+        assert_ne!(records[0].id, records[1].id);
+        let first = records.iter().find(|record| record.bytes == 5).unwrap();
+        let url =
+            Url::parse(&download(directory.clone(), first.id.clone()).await.unwrap()).unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        let response = http(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, url.port().unwrap())),
+            &format!(
+                "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                url.path()
+            ),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(response.ends_with(b"first"));
+        let _ = stop.send(true);
+        let closed = http(
+            address,
+            "GET /test-token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(closed.starts_with(b"HTTP/1.1 410"));
+        server.abort();
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[test]
+    fn accepts_only_private_invite_urls() {
+        let token = "0123456789abcdef0123456789abcdef";
+        assert!(invite_url(&format!("http://192.168.1.4:8080/{token}")).is_some());
+        for host in ["127.0.0.1", "8.8.8.8", "example.com", "user@192.168.1.4"] {
+            assert!(invite_url(&format!("http://{host}:8080/{token}")).is_none());
+        }
+        assert!(invite_url(&format!("http://192.168.1.4:8080/{token}?redirect=1")).is_none());
+    }
+}

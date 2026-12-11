@@ -16,7 +16,10 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
+private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+
 @TauriPlugin(permissions = [
+    Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
     Permission(alias = "media", strings = [permission.READ_MEDIA_IMAGES, permission.READ_MEDIA_VIDEO]),
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
@@ -77,6 +80,26 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     @PermissionCallback
     fun mediaResult(invoke: Invoke) = status(invoke)
+
+    @Command
+    fun requestLan(invoke: Invoke) {
+        host.runOnUiThread {
+            if (Build.VERSION.SDK_INT < 37 || granted(LAN_PERMISSION)) {
+                invoke.resolve(JSObject().apply { put("granted", true) })
+            } else if (preferences.getBoolean("requested_lan", false)
+                && !host.shouldShowRequestPermissionRationale(LAN_PERMISSION)) {
+                openSettings(invoke)
+            } else {
+                preferences.edit().putBoolean("requested_lan", true).apply()
+                requestPermissionForAliases(arrayOf("lan"), invoke, "lanResult")
+            }
+        }
+    }
+
+    @PermissionCallback
+    fun lanResult(invoke: Invoke) {
+        invoke.resolve(JSObject().apply { put("granted", granted(LAN_PERMISSION)) })
+    }
 
     @Command
     fun openSettings(invoke: Invoke) {
