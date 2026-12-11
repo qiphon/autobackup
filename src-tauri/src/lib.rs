@@ -1,5 +1,6 @@
 mod baidu_auth;
 mod config_backup;
+mod file_backup;
 mod lan;
 mod lan_sharing;
 mod permissions;
@@ -26,6 +27,13 @@ pub fn run() {
             baidu_auth::baidu_reset_auth,
             permissions::backup_permissions,
             config_backup::backup_configuration,
+            file_backup::list_file_backups,
+            #[cfg(target_os = "android")]
+            file_backup::android::select_backup_sources,
+            #[cfg(target_os = "android")]
+            file_backup::android::upload_backup_file,
+            #[cfg(target_os = "android")]
+            file_backup::android::download_backup_file,
             lan::lan_start,
             lan::lan_stop,
             lan::lan_status,

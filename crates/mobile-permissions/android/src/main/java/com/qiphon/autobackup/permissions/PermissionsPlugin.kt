@@ -12,6 +12,14 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
+import android.content.ContentUris
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import androidx.activity.result.ActivityResult
+import app.tauri.annotation.ActivityCallback
+import org.json.JSONArray
+import java.io.File
+import java.util.concurrent.Executors
 import androidx.browser.customtabs.CustomTabsIntent
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Command
@@ -29,6 +37,22 @@ class AuthorizationPageArgs {
     lateinit var url: String
 }
 
+@InvokeArg
+class BackupSelectionArgs {
+    lateinit var mode: String
+}
+
+@InvokeArg
+class BackupSourceArgs {
+    var index: Int = -1
+}
+
+@InvokeArg
+class BackupSaveArgs {
+    lateinit var path: String
+    lateinit var name: String
+}
+
 @TauriPlugin(permissions = [
     Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
@@ -36,6 +60,151 @@ class AuthorizationPageArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    private val backupWorker = Executors.newSingleThreadExecutor()
+    private val backupSources = mutableListOf<Uri>()
+
+    private fun backupWork(invoke: Invoke, action: () -> Unit) {
+        backupWorker.execute {
+            try {
+                action()
+            } catch (_: Exception) {
+                invoke.reject("无法读取或保存备份文件，请检查系统权限及剩余存储空间")
+            }
+        }
+    }
+
+    @Command
+    fun selectBackupSources(invoke: Invoke) {
+        val mode = invoke.parseArgs(BackupSelectionArgs::class.java).mode
+        if (mode == "folder") {
+            host.runOnUiThread {
+                startActivityForResult(invoke, Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), "backupFolderResult")
+            }
+            return
+        }
+        backupWork(invoke) {
+            val collection = when (mode) {
+                "images" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                "videos" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                else -> { invoke.reject("未知的备份范围"); return@backupWork }
+            }
+            val permissionName = when {
+                Build.VERSION.SDK_INT < 33 -> permission.READ_EXTERNAL_STORAGE
+                mode == "images" -> permission.READ_MEDIA_IMAGES
+                else -> permission.READ_MEDIA_VIDEO
+            }
+            if (!granted(permissionName)) {
+                invoke.reject("请在下方的相册权限中允许访问该类别的所有媒体")
+                return@backupWork
+            }
+            val sources = mutableListOf<Pair<Uri, String>>()
+            val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
+            val resolver = host.contentResolver
+            checkNotNull(resolver.query(collection, columns, null, null, null)).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
+                    sources.add(uri to (cursor.getString(1) ?: "media"))
+                }
+            }
+            resolveBackupSources(invoke, sources)
+        }
+    }
+
+    @ActivityCallback
+    fun backupFolderResult(invoke: Invoke, result: ActivityResult) {
+        val tree = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || tree == null) {
+            invoke.resolve(JSObject().apply { put("cancelled", true) })
+            return
+        }
+        backupWork(invoke) {
+            val sources = mutableListOf<Pair<Uri, String>>()
+            val root = DocumentsContract.getTreeDocumentId(tree)
+            val remaining = ArrayDeque<String>().apply { add(root) }
+            val seen = mutableSetOf(root)
+            val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (remaining.isNotEmpty()) {
+                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, remaining.removeFirst())
+                checkNotNull(host.contentResolver.query(children, columns, null, null, null)).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getString(0)
+                        if (!seen.add(id)) continue
+                        if (cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            remaining.add(id)
+                        } else {
+                            sources.add(DocumentsContract.buildDocumentUriUsingTree(tree, id) to
+                                (cursor.getString(1) ?: "file"))
+                        }
+                    }
+                }
+            }
+            resolveBackupSources(invoke, sources)
+        }
+    }
+
+    private fun resolveBackupSources(invoke: Invoke, sources: List<Pair<Uri, String>>) {
+        backupSources.clear()
+        val items = JSONArray()
+        sources.forEachIndexed { index, (uri, name) ->
+            backupSources.add(uri)
+            items.put(JSObject().apply { put("index", index); put("name", name) })
+        }
+        invoke.resolve(JSObject().apply { put("items", items) })
+    }
+
+    @Command
+    fun stageBackupSource(invoke: Invoke) = backupWork(invoke) {
+        val index = invoke.parseArgs(BackupSourceArgs::class.java).index
+        val uri = backupSources[index]
+        val file = File.createTempFile("backup-source-", ".tmp", host.cacheDir)
+        try {
+            checkNotNull(host.contentResolver.openInputStream(uri)).use { input ->
+                file.outputStream().use { output -> input.copyTo(output) }
+            }
+            invoke.resolve(JSObject().apply { put("path", file.absolutePath) })
+        } catch (error: Exception) {
+            file.delete()
+            throw error
+        }
+    }
+
+    @Command
+    fun saveBackupDownload(invoke: Invoke) {
+        val args = invoke.parseArgs(BackupSaveArgs::class.java)
+        host.runOnUiThread {
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_TITLE, args.name)
+            }
+            startActivityForResult(invoke, intent, "backupSaveResult")
+        }
+    }
+
+    @ActivityCallback
+    fun backupSaveResult(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            invoke.resolve(JSObject().apply { put("saved", false) })
+            return
+        }
+        backupWork(invoke) {
+            val args = invoke.parseArgs(BackupSaveArgs::class.java)
+            try {
+                File(args.path).inputStream().use { input ->
+                    checkNotNull(host.contentResolver.openOutputStream(uri, "wt")).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } catch (error: Exception) {
+                runCatching { DocumentsContract.deleteDocument(host.contentResolver, uri) }
+                throw error
+            }
+            invoke.resolve(JSObject().apply { put("saved", true) })
+        }
+    }
+
     @Command
     fun openAuthorizationPage(invoke: Invoke) {
         host.runOnUiThread {

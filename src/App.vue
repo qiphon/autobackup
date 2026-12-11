@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
 import { onMounted, onUnmounted, ref, watch } from "vue";
@@ -27,6 +28,7 @@ let statusTimer: ReturnType<typeof setInterval> | undefined;
 
 const folderStorageKey = "autobackup.baidu-app-folder";
 const backupFolder = ref(localStorage.getItem(folderStorageKey) ?? "AutoBackup");
+const savedBackupFolder = ref(backupFolder.value);
 const backupRunning = ref(false);
 const backupPath = ref("");
 const backupError = ref("");
@@ -57,7 +59,8 @@ async function backupConfiguration() {
 }
 
 function saveBackupFolder() {
-  localStorage.setItem(folderStorageKey, backupFolder.value.trim());
+  savedBackupFolder.value = backupFolder.value.trim();
+  localStorage.setItem(folderStorageKey, savedBackupFolder.value);
 }
 
 watch(status, (next) => {
@@ -297,6 +300,7 @@ onUnmounted(() => clearInterval(statusTimer));
             </div>
             <button class="secondary" :disabled="backupRunning" type="submit">备份配置</button>
           </form>
+          <FileBackup :folder="savedBackupFolder" />
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">断开连接</button>
         </template>
 

@@ -586,3 +586,61 @@ fn device_auth_can_wait_for_approval_without_a_local_callback() {
     );
     success.assert();
 }
+
+#[test]
+fn lists_backup_files_without_accepting_subdirectories_or_sibling_apps() {
+    let mut server = Server::new();
+    let list = server
+        .mock("GET", "/rest/2.0/xpan/file")
+        .match_query(form(&[
+            ("method", "list"),
+            ("access_token", TOKEN),
+            ("dir", "/apps/AutoBackup"),
+            ("start", "100"),
+            ("limit", "100"),
+            ("order", "time"),
+            ("desc", "1"),
+        ]))
+        .with_body(
+            r#"{"errno":0,"list":[
+            {"fs_id":9007199254740993,"size":14,"path":"/apps/AutoBackup/config.json","isdir":0},
+            {"fs_id":2,"size":0,"path":"/apps/AutoBackup/photos","isdir":1},
+            {"fs_id":3,"size":4,"path":"/apps/AutoBackup/photos/file.jpg","isdir":0},
+            {"fs_id":4,"size":4,"path":"/apps/AutoBackup2/file.jpg","isdir":0}
+        ]}"#,
+        )
+        .create();
+    let (files, has_more) = client(&server)
+        .list_file_backups(TOKEN, "/apps/AutoBackup", 100)
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].fs_id, 9_007_199_254_740_993);
+    assert!(!has_more);
+    list.assert();
+}
+
+#[test]
+fn download_checks_file_metadata_before_requesting_the_link() {
+    let mut server = Server::new();
+    let metadata = server
+        .mock("GET", "/rest/2.0/xpan/multimedia")
+        .match_query(form(&[
+            ("method", "filemetas"),
+            ("access_token", TOKEN),
+            ("fsids", "[10]"),
+            ("dlink", "1"),
+        ]))
+        .with_body(
+            r#"{"errno":0,"list":[
+            {"fs_id":10,"size":32,"path":"/apps/Other/file","dlink":"https://d.pcs.baidu.com/file"}
+        ]}"#,
+        )
+        .create();
+    let mut output = Vec::new();
+    assert!(matches!(
+        client(&server).download_file_backup(TOKEN, "/apps/AutoBackup", 10, &mut output),
+        Err(Error::Protocol("backup file metadata"))
+    ));
+    assert!(output.is_empty());
+    metadata.assert();
+}

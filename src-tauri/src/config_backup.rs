@@ -54,7 +54,7 @@ fn configuration(mode: &'static str, name: Option<String>) -> serde_json::Result
     })
 }
 
-fn backup_path(folder: &str, id: Uuid) -> Result<String, String> {
+pub(crate) fn app_directory(folder: &str) -> Result<String, String> {
     let folder = folder.trim();
     if folder.is_empty()
         || matches!(folder, "." | "..")
@@ -63,7 +63,14 @@ fn backup_path(folder: &str, id: Uuid) -> Result<String, String> {
     {
         return Err("请输入百度网盘应用目录名，不含 /apps/ 或其他路径。".into());
     }
-    Ok(format!("/apps/{folder}/autobackup-config-{id}.json"))
+    Ok(format!("/apps/{folder}"))
+}
+
+fn backup_path(folder: &str, id: Uuid) -> Result<String, String> {
+    Ok(format!(
+        "{}/autobackup-config-{id}.json",
+        app_directory(folder)?
+    ))
 }
 
 #[tauri::command]
