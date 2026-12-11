@@ -41,8 +41,19 @@ enum AuthState {
     Failed(String),
     Connected {
         _app: Arc<OAuthApp>,
-        _tokens: Tokens,
+        tokens: Arc<Tokens>,
+        mode: &'static str,
     },
+}
+
+impl AuthSession {
+    pub(crate) fn config_backup_credentials(&self) -> Result<(Arc<Tokens>, &'static str), String> {
+        let state = self.0.lock().map_err(|_| LOCK_ERROR)?;
+        match &*state {
+            AuthState::Connected { tokens, mode, .. } => Ok((Arc::clone(tokens), mode)),
+            _ => Err("请先连接百度网盘。".into()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -252,7 +263,8 @@ async fn exchange(
     };
     *state = AuthState::Connected {
         _app: app,
-        _tokens: tokens,
+        tokens: Arc::new(tokens),
+        mode: "loopback",
     };
     Ok(())
 }
@@ -355,7 +367,8 @@ pub async fn baidu_poll_device_auth(handle: AppHandle) -> Result<(), String> {
         Ok(tokens) => {
             *state = AuthState::Connected {
                 _app: app,
-                _tokens: tokens,
+                tokens: Arc::new(tokens),
+                mode: "device_code",
             }
         }
         Err(Error::OAuth("authorization_pending")) => *next_poll = Instant::now() + *interval,

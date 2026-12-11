@@ -1,0 +1,95 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_only_serializes_supported_preferences() {
+        let content = configuration("device_code", Some("手机".into())).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&content).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "schema_version": 1,
+                "authorization_mode": "device_code",
+                "lan_display_name": "手机"
+            })
+        );
+    }
+
+    #[test]
+    fn backup_path_stays_inside_the_named_application_directory() {
+        let id = Uuid::nil();
+        assert_eq!(
+            backup_path(" 相册备份 ", id).unwrap(),
+            "/apps/相册备份/autobackup-config-00000000-0000-0000-0000-000000000000.json"
+        );
+        for invalid in ["", "..", "../other", "one/two", "one\\two", "a\nb"] {
+            assert!(backup_path(invalid, id).is_err());
+        }
+    }
+}
+
+use crate::{baidu_auth::AuthSession, lan_sharing};
+use baidu_netdisk::BaiduClient;
+use serde::Serialize;
+use std::io::Cursor;
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub struct ConfigUpload(tokio::sync::Mutex<()>);
+
+#[derive(Serialize)]
+struct Preferences {
+    schema_version: u32,
+    authorization_mode: &'static str,
+    lan_display_name: Option<String>,
+}
+
+fn configuration(mode: &'static str, name: Option<String>) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&Preferences {
+        schema_version: 1,
+        authorization_mode: mode,
+        lan_display_name: name,
+    })
+}
+
+fn backup_path(folder: &str, id: Uuid) -> Result<String, String> {
+    let folder = folder.trim();
+    if folder.is_empty()
+        || matches!(folder, "." | "..")
+        || folder.contains(['/', '\\'])
+        || folder.chars().any(char::is_control)
+    {
+        return Err("请输入百度网盘应用目录名，不含 /apps/ 或其他路径。".into());
+    }
+    Ok(format!("/apps/{folder}/autobackup-config-{id}.json"))
+}
+
+#[tauri::command]
+pub async fn backup_configuration(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    upload: State<'_, ConfigUpload>,
+    folder: String,
+) -> Result<String, String> {
+    let path = backup_path(&folder, Uuid::new_v4())?;
+    let _guard = upload.0.try_lock().map_err(|_| "配置备份正在上传。")?;
+    let (tokens, mode) = auth.config_backup_credentials()?;
+    let name = lan_sharing::saved_name(&app)?;
+    let content = configuration(mode, name).map_err(|_| "无法生成配置备份。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = BaiduClient::new().map_err(|error| error.to_string())?;
+        client
+            .upload(
+                &tokens.access_token,
+                &path,
+                &mut Cursor::new(content),
+                4 * 1024 * 1024,
+            )
+            .map(|file| file.path)
+            .map_err(|error| format!("配置上传失败。请检查应用目录名和网盘授权（{error}）。"))
+    })
+    .await
+    .map_err(|_| "配置备份任务中断，请重试。")?
+}

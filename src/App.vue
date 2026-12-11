@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
-import { onMounted, onUnmounted, ref } from "vue";
+import { onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
   Eye, EyeOff, Image, KeyRound, Link, LoaderCircle, LockKeyhole, Video,
@@ -25,6 +25,51 @@ const busy = ref(false);
 const errorMessage = ref("");
 let statusTimer: ReturnType<typeof setInterval> | undefined;
 
+const folderStorageKey = "autobackup.baidu-app-folder";
+const backupFolder = ref(localStorage.getItem(folderStorageKey) ?? "AutoBackup");
+const backupRunning = ref(false);
+const backupPath = ref("");
+const backupError = ref("");
+let backupRequested = false;
+
+async function backupConfiguration() {
+  if (status.value !== "connected") return;
+  backupRequested = true;
+  if (backupRunning.value) return;
+  backupRunning.value = true;
+  try {
+    while (backupRequested && status.value === "connected") {
+      backupRequested = false;
+      backupPath.value = "";
+      backupError.value = "";
+      try {
+        const path = await invoke<string>("backup_configuration", { folder: backupFolder.value });
+        if (status.value === "connected") backupPath.value = path;
+      } catch (error) {
+        if (status.value === "connected") {
+          backupError.value = typeof error === "string" ? error : "配置备份失败，请重试。";
+        }
+      }
+    }
+  } finally {
+    backupRunning.value = false;
+  }
+}
+
+function saveBackupFolder() {
+  localStorage.setItem(folderStorageKey, backupFolder.value.trim());
+}
+
+watch(status, (next) => {
+  if (next === "connected") {
+    void backupConfiguration();
+  } else {
+    backupRequested = false;
+    backupPath.value = "";
+    backupError.value = "";
+  }
+});
+
 async function run(action: () => Promise<void>) {
   if (busy.value) return;
   busy.value = true;
@@ -40,6 +85,7 @@ async function run(action: () => Promise<void>) {
 
 async function start() {
   await run(async () => {
+    saveBackupFolder();
     await invoke(useCallback.value ? "baidu_start_auth" : "baidu_start_device_auth", {
       appKey: appKey.value,
       secretKey: secretKey.value,
@@ -124,7 +170,7 @@ onUnmounted(() => clearInterval(statusTimer));
       <button type="button" :aria-current="page === 'backup' ? 'page' : undefined" @click="page = 'backup'">相册备份</button>
       <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
     </nav>
-    <LanTransfer v-if="page === 'lan'" />
+    <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <main v-show="page === 'backup'" class="workspace">
       <aside class="intro" aria-label="备份目的地">
         <div class="artwork" aria-hidden="true">
@@ -174,6 +220,13 @@ onUnmounted(() => clearInterval(statusTimer));
                 <Eye v-else :size="18" aria-hidden="true" />
               </button>
             </div>
+
+            <label for="backup-folder">网盘应用目录名</label>
+            <div class="field">
+              <input id="backup-folder" v-model.trim="backupFolder" required
+                aria-describedby="backup-folder-hint" />
+            </div>
+            <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。</p>
 
             <label><input v-model="useCallback" type="checkbox" /> 使用本机回调授权</label>
             <template v-if="useCallback">
@@ -232,6 +285,18 @@ onUnmounted(() => clearInterval(statusTimer));
           <div class="success-icon"><Check :size="29" aria-hidden="true" /></div>
           <h1 id="auth-heading">百度网盘已连接</h1>
           <p class="section-description">本次授权在应用进程退出后结束。</p>
+          <div role="status">
+            <p v-if="backupRunning">正在上传配置备份…</p>
+            <p v-else-if="backupPath">配置已备份到 {{ backupPath }}</p>
+          </div>
+          <p v-if="backupError" class="error" role="alert">{{ backupError }}</p>
+          <form class="auth-form" @submit.prevent="saveBackupFolder(); backupConfiguration()">
+            <label for="connected-backup-folder">网盘应用目录名</label>
+            <div class="field">
+              <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning" />
+            </div>
+            <button class="secondary" :disabled="backupRunning" type="submit">备份配置</button>
+          </form>
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">断开连接</button>
         </template>
 

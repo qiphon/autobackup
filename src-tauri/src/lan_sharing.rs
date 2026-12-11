@@ -35,6 +35,14 @@ fn name_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|_| "无法读取用户名设置。".into())
 }
 
+pub(crate) fn saved_name(app: &AppHandle) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(name_path(app)?) {
+        Ok(name) => Ok(Some(name).filter(|name| valid_name(name))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("无法读取用户名设置。".into()),
+    }
+}
+
 #[cfg(mobile)]
 async fn native<T: serde::de::DeserializeOwned>(
     app: &AppHandle,

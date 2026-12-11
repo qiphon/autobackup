@@ -73,6 +73,12 @@ iOS 真机安装和 TestFlight 需要 Apple 签名及配置描述文件。macOS 
 
 五个平台的构建与协议测试全部通过后，流程会验证并上传 APK、AAB、iOS IPA、iOS 模拟器 ZIP、DMG、MSI、EXE、DEB、RPM 和 AppImage，再发布 [GitHub Release](https://github.com/qiphon/autobackup/releases)。Android 包为调试签名，iOS IPA 未签名，桌面包未使用发行签名。各作业仍会上传自己的 Actions 产物。
 
+### 自动备份应用配置
+
+授权前填写百度网盘「我的应用数据」下的应用目录名，例如 `AutoBackup`。目录名应与[百度网盘开放平台登记的产品名称](https://help.baidu.com/question?class=0&id=1002125&prod_id=257)一致。连接成功后，应用会自动把授权方式和已保存的局域网用户名写为 JSON，上传到 `/apps/<应用目录名>/autobackup-config-<唯一编号>.json`。连接期间修改并保存局域网用户名也会触发备份。每份备份使用独立文件名，保留已有版本。
+
+在「百度网盘已连接」页面可查看上传结果、更正目录名或手动重试。备份文件只包含上述设置及格式版本，App Key、Secret Key、访问令牌、配对码和剪贴板内容留在本机。
+
 ## 1. 产品目标与首版范围
 
 用 Tauri 2 开发 Android 和 iOS 应用，将用户授权范围内、所选相册的照片和视频原件单向备份到个人百度网盘。首次备份由用户启动，后续增量备份由系统调度。支持仅 Wi-Fi、暂停、继续、立即备份、失败重试、按账号查看状态，以及退出登录。

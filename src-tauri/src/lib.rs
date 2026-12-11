@@ -1,4 +1,5 @@
 mod baidu_auth;
+mod config_backup;
 mod lan;
 mod lan_sharing;
 mod permissions;
@@ -11,6 +12,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .manage(baidu_auth::AuthSession::default())
+        .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
@@ -23,6 +25,7 @@ pub fn run() {
             baidu_auth::baidu_poll_device_auth,
             baidu_auth::baidu_reset_auth,
             permissions::backup_permissions,
+            config_backup::backup_configuration,
             lan::lan_start,
             lan::lan_stop,
             lan::lan_status,

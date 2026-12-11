@@ -9,6 +9,7 @@ type Snapshot = {
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
+const emit = defineEmits<{ configurationChanged: [] }>();
 const snapshot = ref<Snapshot | null>(null);
 const name = ref("");
 const device = ref<Device | null>(null);
@@ -54,6 +55,7 @@ function toggle() {
       text.value = "";
     } else {
       await invoke("lan_sharing_start", { name: name.value });
+      if (snapshot.value?.name !== name.value.trim()) emit("configurationChanged");
     }
   });
 }
