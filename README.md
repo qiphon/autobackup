@@ -1,5 +1,7 @@
 # AutoBackup 开发计划
 
+模块边界、当前缺口和后续迭代顺序见[架构与演进](docs/architecture.md)。
+
 ## Android 工程与百度协议联调
 
 本仓库已有 Tauri 2、Vue 3 和 Android Studio 工程。Android 标识为 `com.qiphon.autobackup`，当前工程配置为 Android 7.0（API 24）起。应用启动页已接入百度网盘授权。百度协议实现位于独立的 Rust crate，下一步接入凭据持久化、MediaStore 和后台队列。
@@ -64,7 +66,7 @@ iOS 真机安装和 TestFlight 需要 Apple 签名及配置描述文件。macOS 
 
 默认按个人内测设计，Android 签名 APK 优先交付，iOS 提供 TestFlight 验证。发布版的最低系统版本、视频大小上限和后台能力说明，以接口实测、真机覆盖与发行要求确定。
 
-## 2. 架构与职责
+## 2. 原计划中的架构与职责
 
 | 模块 | 职责 |
 | --- | --- |
