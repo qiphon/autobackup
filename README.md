@@ -58,6 +58,12 @@ iOS 真机安装和 TestFlight 需要 Apple 签名及配置描述文件。macOS 
 
 照片和视频原件使用同一分片协议，不在手机端转码。后台队列接入时调用 `BaiduClient::upload_resumable`，按百度账号和目标路径保存 `UploadCheckpoint`。上传前保存会话，合并前记录最终确认阶段。恢复时传入同一原件和检查点，根据百度返回的缺片列表补传；会话明确过期时申请新会话。合并结果不明确时先查询目标文件并校验路径、长度和 MD5。调用方在原子提交网盘文件 ID 后清除检查点。当前手机端的相册读取、队列持久化及后台调度仍待接入。
 
+### GitHub Releases
+
+推送与 `src-tauri/tauri.conf.json` 版本匹配的 `v<版本>` 标签（例如 `v0.1.0`）会启动构建。带后缀的标签会发布为预览版。也可在 `chore/android-bootstrap` 的提交消息中添加 `[publish preview]`，为该次构建生成带运行编号的预览版。
+
+五个平台的构建与协议测试全部通过后，流程会验证并上传 APK、AAB、iOS IPA、iOS 模拟器 ZIP、DMG、MSI、EXE、DEB、RPM 和 AppImage，再发布 [GitHub Release](https://github.com/qiphon/autobackup/releases)。Android 包为调试签名，iOS IPA 未签名，桌面包未使用发行签名。各作业仍会上传自己的 Actions 产物。
+
 ## 1. 产品目标与首版范围
 
 用 Tauri 2 开发 Android 和 iOS 应用，将用户授权范围内、所选相册的照片和视频原件单向备份到个人百度网盘。首次备份由用户启动，后续增量备份由系统调度。支持仅 Wi-Fi、暂停、继续、立即备份、失败重试、按账号查看状态，以及退出登录。

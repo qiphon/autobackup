@@ -155,3 +155,68 @@ jobs:
           name: autobackup-${{ matrix.platform }}
           path: ${{ matrix.paths }}
           if-no-files-found: error
+
+  release:
+    name: Publish Release assets
+    if: >-
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.ref == 'refs/heads/chore/android-bootstrap' &&
+        contains(github.event.head_commit.message, '[publish preview]')))
+    needs: [protocol, android, ios, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref_type == 'tag' && github.ref_name || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: autobackup-*
+          path: release-downloads
+      - name: Verify and stage all platform packages
+        run: python3 .github/scripts/stage-release.py release-downloads release-assets
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -er .version src-tauri/tauri.conf.json)"
+          flags=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            [[ "$tag" == "v$version" || "$tag" == "v$version-"* ]] || {
+              echo "::error::Release tag must match app version $version"
+              exit 1
+            }
+            flags+=(--verify-tag)
+          else
+            tag="v${version}-preview.${GITHUB_RUN_NUMBER}"
+            flags+=(--target "$GITHUB_SHA")
+          fi
+          if [[ "$tag" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          if ! gh release view "$tag" --json id >/dev/null 2>&1; then
+            gh release create "$tag" "${flags[@]}" --draft --title "AutoBackup $tag" \
+              --notes "Android debug APK/AAB; unsigned iOS IPA and iOS simulator ZIP; macOS, Windows and Linux installers. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          for file in release-assets/*; do
+            name="${file##*/}"
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx -- "$name" >/dev/null; then
+              gh release upload "$tag" "$file"
+            fi
+          done
+          published="$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)"
+          expected="$(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort)"
+          comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$published") > missing-assets.txt
+          test ! -s missing-assets.txt
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$tag" --draft=false
+          fi
+          gh release view "$tag" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
