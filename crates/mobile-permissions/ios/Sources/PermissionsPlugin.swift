@@ -1,6 +1,11 @@
 import Photos
+import SafariServices
 import Tauri
 import UIKit
+
+private struct AuthorizationPageArgs: Decodable {
+    let url: URL
+}
 
 private struct DiscoveryArgs: Decodable {
     let name: String
@@ -9,6 +14,23 @@ private struct DiscoveryArgs: Decodable {
 
 final class PermissionsPlugin: Plugin {
     private let discovery = LanBonjour()
+
+    @objc func openAuthorizationPage(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(AuthorizationPageArgs.self)
+            DispatchQueue.main.async {
+                guard let host = self.manager.viewController, host.presentedViewController == nil else {
+                    invoke.reject("无法显示百度授权页")
+                    return
+                }
+                let browser = SFSafariViewController(url: args.url)
+                browser.dismissButtonStyle = .done
+                host.present(browser, animated: true) { invoke.resolve([:]) }
+            }
+        } catch {
+            invoke.reject("无法打开百度授权页")
+        }
+    }
 
     @objc func startDiscovery(_ invoke: Invoke) {
         do {

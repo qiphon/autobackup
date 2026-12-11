@@ -3,12 +3,17 @@ package com.qiphon.autobackup.permissions
 import android.Manifest.permission
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.PendingIntent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
+import androidx.browser.customtabs.CustomTabsIntent
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Command
 import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
@@ -19,6 +24,11 @@ import app.tauri.plugin.Plugin
 
 private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
+@InvokeArg
+class AuthorizationPageArgs {
+    lateinit var url: String
+}
+
 @TauriPlugin(permissions = [
     Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
@@ -26,6 +36,33 @@ private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    @Command
+    fun openAuthorizationPage(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                val args = invoke.parseArgs(AuthorizationPageArgs::class.java)
+                val returnIntent = Intent(host, host.javaClass)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                val returnToApp = PendingIntent.getActivity(host, 0, returnIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                val tabs = CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .addMenuItem("关闭授权页并返回 AutoBackup", returnToApp)
+                host.getDrawable(android.R.drawable.ic_menu_revert)?.let { drawable ->
+                    val size = (24 * host.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+                    val icon = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                    drawable.setBounds(0, 0, size, size)
+                    drawable.draw(Canvas(icon))
+                    tabs.setActionButton(icon, "关闭授权页并返回 AutoBackup", returnToApp, true)
+                }
+                tabs.build().launchUrl(host, Uri.parse(args.url))
+                invoke.resolve(JSObject())
+            } catch (_: Exception) {
+                invoke.reject("无法打开百度授权页")
+            }
+        }
+    }
+
     private val preferences by lazy { host.getSharedPreferences("backup-permissions", Activity.MODE_PRIVATE) }
     private fun granted(name: String) = host.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
 

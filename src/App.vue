@@ -196,7 +196,7 @@ onUnmounted(() => clearInterval(statusTimer));
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
           <template v-if="userCode">
-            <p class="section-description">把下面的设备码填到百度授权页，完成后关闭授权页，返回 AutoBackup。</p>
+            <p class="section-description">把下面的设备码填到百度授权页，完成后点击授权页工具栏的关闭或完成按钮，返回 AutoBackup。</p>
             <div class="guidance">
               <strong aria-label="设备授权码">{{ userCode }}</strong>
             </div>
@@ -207,7 +207,7 @@ onUnmounted(() => clearInterval(statusTimer));
           <p class="section-description">在打开的百度授权页登录并同意授权。</p>
           <div class="guidance">
             <ArrowDown :size="19" aria-hidden="true" />
-            <p>页面显示已收到授权结果后，关闭授权页，返回 AutoBackup 查看连接状态。</p>
+            <p>页面显示已收到授权结果后，点击工具栏的关闭或完成按钮，返回 AutoBackup 查看连接状态。</p>
           </div>
           <details class="fallback">
             <summary>浏览器无法自动回调</summary>

@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, State};
+#[cfg(not(mobile))]
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 use uuid::Uuid;
@@ -94,6 +95,27 @@ pub fn baidu_redirect_uri() -> String {
     loopback::redirect_uri()
 }
 
+async fn open_authorization_page(handle: &AppHandle, url: &str) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        tauri_plugin_autobackup_permissions::handle(handle)
+            .run_mobile_plugin_async::<serde_json::Value>(
+                "openAuthorizationPage",
+                serde_json::json!({ "url": url }),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|_| "无法打开百度授权页面。".into())
+    }
+    #[cfg(not(mobile))]
+    {
+        handle
+            .opener()
+            .open_url(url, Some("inAppBrowser"))
+            .map_err(|_| "无法打开百度授权页面。".into())
+    }
+}
+
 #[tauri::command]
 pub async fn baidu_start_auth(
     handle: AppHandle,
@@ -137,14 +159,14 @@ pub async fn baidu_start_auth(
             error: None,
             _stop: stop,
         };
-        if handle
-            .opener()
-            .open_url(url.as_str(), Some("inAppBrowser"))
-            .is_err()
-        {
+    }
+    if let Err(error) = open_authorization_page(&handle, url.as_str()).await {
+        let session = handle.state::<AuthSession>();
+        let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+        if matches!(&*state, AuthState::Pending { nonce: active, .. } if *active == nonce) {
             *state = AuthState::Idle;
-            return Err("无法打开百度授权页面。".into());
         }
+        return Err(error);
     }
     tauri::async_runtime::spawn(async move {
         while let Some(callback) = callbacks.recv().await {
@@ -272,7 +294,7 @@ pub async fn baidu_start_device_auth(
 }
 
 #[tauri::command]
-pub fn baidu_open_device_page(handle: AppHandle) -> Result<(), String> {
+pub async fn baidu_open_device_page(handle: AppHandle) -> Result<(), String> {
     let session = handle.state::<AuthSession>();
     if !matches!(
         *session.0.lock().map_err(|_| LOCK_ERROR)?,
@@ -280,10 +302,7 @@ pub fn baidu_open_device_page(handle: AppHandle) -> Result<(), String> {
     ) {
         return Err("请先获取设备授权码。".into());
     }
-    handle
-        .opener()
-        .open_url(DEVICE_VERIFICATION_URL, Some("inAppBrowser"))
-        .map_err(|_| "无法打开百度授权页面。".into())
+    open_authorization_page(&handle, DEVICE_VERIFICATION_URL).await
 }
 
 #[tauri::command]
