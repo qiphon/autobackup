@@ -9,7 +9,7 @@ import {
 } from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
-type AuthSnapshot = { status: AuthStatus; error: string | null };
+type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null };
 
 const status = ref<AuthStatus>("idle");
 const page = ref<"backup" | "lan">("backup");
@@ -18,6 +18,9 @@ const secretKey = ref("");
 const showSecret = ref(false);
 const redirectUri = ref("");
 const callback = ref("");
+const userCode = ref<string | null>(null);
+const useCallback = ref(false);
+let refreshing = false;
 const busy = ref(false);
 const errorMessage = ref("");
 let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -37,13 +40,13 @@ async function run(action: () => Promise<void>) {
 
 async function start() {
   await run(async () => {
-    await invoke("baidu_start_auth", {
+    await invoke(useCallback.value ? "baidu_start_auth" : "baidu_start_device_auth", {
       appKey: appKey.value,
       secretKey: secretKey.value,
     });
     secretKey.value = "";
     showSecret.value = false;
-    status.value = "pending";
+    await refreshStatus();
   });
 }
 
@@ -67,12 +70,14 @@ async function reset() {
     secretKey.value = "";
     showSecret.value = false;
     status.value = "idle";
+    userCode.value = null;
   });
 }
 
 async function refreshStatus() {
   const snapshot = await invoke<AuthSnapshot>("baidu_auth_status");
   status.value = snapshot.status;
+  userCode.value = snapshot.user_code;
   if (snapshot.error) errorMessage.value = snapshot.error;
   if (snapshot.status === "connected") {
     callback.value = "";
@@ -86,9 +91,16 @@ onMounted(() => {
     redirectUri.value = await invoke<string>("baidu_redirect_uri");
     await refreshStatus();
   });
-  statusTimer = setInterval(() => {
-    if (status.value === "pending" && !busy.value && !document.hidden) {
-      void refreshStatus().catch(() => {});
+  statusTimer = setInterval(async () => {
+    if (status.value !== "pending" || busy.value || document.hidden || refreshing) return;
+    refreshing = true;
+    try {
+      if (userCode.value) await invoke("baidu_poll_device_auth");
+      if (!busy.value && status.value === "pending") await refreshStatus();
+    } catch {
+      errorMessage.value = "无法读取授权状态，请重试。";
+    } finally {
+      refreshing = false;
     }
   }, 1000);
 });
@@ -163,15 +175,18 @@ onUnmounted(() => clearInterval(statusTimer));
               </button>
             </div>
 
-            <label for="redirect-uri">OAuth 回调地址</label>
-            <div class="field">
-              <Link :size="18" class="field-icon" aria-hidden="true" />
-              <input id="redirect-uri" :value="redirectUri" readonly aria-describedby="redirect-hint" />
-            </div>
-            <p id="redirect-hint" class="field-hint">在百度开放平台的安全设置中登记上面的固定地址。</p>
+            <label><input v-model="useCallback" type="checkbox" /> 使用本机回调授权</label>
+            <template v-if="useCallback">
+              <label for="redirect-uri">OAuth 回调地址</label>
+              <div class="field">
+                <Link :size="18" class="field-icon" aria-hidden="true" />
+                <input id="redirect-uri" :value="redirectUri" readonly aria-describedby="redirect-hint" />
+              </div>
+              <p id="redirect-hint" class="field-hint">在百度开放平台的安全设置中登记上面的固定地址。</p>
+            </template>
 
             <button class="primary" :disabled="busy">
-              {{ busy ? "正在处理…" : "打开百度授权" }}
+              {{ busy ? "正在处理…" : useCallback ? "打开百度授权" : "获取设备授权码" }}
               <LoaderCircle v-if="busy" class="spin" :size="19" aria-hidden="true" />
               <ArrowUpRight v-else :size="19" aria-hidden="true" />
             </button>
@@ -180,6 +195,15 @@ onUnmounted(() => clearInterval(statusTimer));
 
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
+          <template v-if="userCode">
+            <p class="section-description">把下面的设备码填到百度授权页，完成后关闭授权页，返回 AutoBackup。</p>
+            <div class="guidance">
+              <strong aria-label="设备授权码">{{ userCode }}</strong>
+            </div>
+            <button class="primary" type="button" :disabled="busy"
+              @click="run(async () => { await invoke('baidu_open_device_page'); })">打开百度授权页</button>
+          </template>
+          <template v-else>
           <p class="section-description">在打开的百度授权页登录并同意授权。</p>
           <div class="guidance">
             <ArrowDown :size="19" aria-hidden="true" />
@@ -200,6 +224,7 @@ onUnmounted(() => clearInterval(statusTimer));
               </button>
             </form>
           </details>
+          </template>
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">取消授权</button>
         </template>
 

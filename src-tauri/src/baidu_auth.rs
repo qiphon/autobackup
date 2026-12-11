@@ -1,4 +1,6 @@
-use baidu_netdisk::{BaiduClient, Error, OAuthApp, Tokens, loopback};
+use baidu_netdisk::{
+    BaiduClient, DEVICE_VERIFICATION_URL, DeviceCode, Error, OAuthApp, Tokens, loopback,
+};
 use serde::Serialize;
 use std::{
     sync::{Arc, Mutex},
@@ -27,6 +29,15 @@ enum AuthState {
         error: Option<String>,
         _stop: tokio::sync::oneshot::Sender<()>,
     },
+    Device {
+        app: Arc<OAuthApp>,
+        code: Arc<DeviceCode>,
+        deadline: Instant,
+        next_poll: Instant,
+        interval: Duration,
+        polling: bool,
+    },
+    Failed(String),
     Connected {
         _app: Arc<OAuthApp>,
         _tokens: Tokens,
@@ -45,14 +56,19 @@ pub enum AuthStatus {
 pub struct AuthSnapshot {
     status: AuthStatus,
     error: Option<String>,
+    user_code: Option<String>,
 }
 
 #[tauri::command]
 pub fn baidu_auth_status(session: State<'_, AuthSession>) -> Result<AuthSnapshot, String> {
     let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+    let mut user_code = None;
     let (status, error) = match &*state {
         AuthState::Idle => (AuthStatus::Idle, None),
-        AuthState::Pending { deadline, .. } if Instant::now() >= *deadline => {
+        AuthState::Failed(reason) => (AuthStatus::Idle, Some(reason.clone())),
+        AuthState::Pending { deadline, .. } | AuthState::Device { deadline, .. }
+            if Instant::now() >= *deadline =>
+        {
             *state = AuthState::Idle;
             (
                 AuthStatus::Idle,
@@ -60,9 +76,17 @@ pub fn baidu_auth_status(session: State<'_, AuthSession>) -> Result<AuthSnapshot
             )
         }
         AuthState::Pending { error, .. } => (AuthStatus::Pending, error.clone()),
+        AuthState::Device { code, .. } => {
+            user_code = Some(code.user_code.clone());
+            (AuthStatus::Pending, None)
+        }
         AuthState::Connected { .. } => (AuthStatus::Connected, None),
     };
-    Ok(AuthSnapshot { status, error })
+    Ok(AuthSnapshot {
+        status,
+        error,
+        user_code,
+    })
 }
 
 #[tauri::command]
@@ -102,7 +126,7 @@ pub async fn baidu_start_auth(
     {
         let session = handle.state::<AuthSession>();
         let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
-        if !matches!(*state, AuthState::Idle) {
+        if !matches!(*state, AuthState::Idle | AuthState::Failed(_)) {
             return Err("请先取消当前授权或断开连接。".into());
         }
         *state = AuthState::Pending {
@@ -212,6 +236,120 @@ async fn exchange(
 }
 
 #[tauri::command]
+pub async fn baidu_start_device_auth(
+    handle: AppHandle,
+    app_key: String,
+    secret_key: String,
+) -> Result<(), String> {
+    let app = Arc::new(OAuthApp::new(
+        app_key.trim(),
+        secret_key.trim(),
+        loopback::redirect_uri().as_str(),
+    ));
+    let request_app = Arc::clone(&app);
+    let code = tauri::async_runtime::spawn_blocking(move || {
+        BaiduClient::new()?.start_device_auth(&request_app)
+    })
+    .await
+    .map_err(|_| LOCK_ERROR)?
+    .map_err(auth_error)?;
+    let session = handle.state::<AuthSession>();
+    let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+    if !matches!(*state, AuthState::Idle | AuthState::Failed(_)) {
+        return Err("请先取消当前授权或断开连接。".into());
+    }
+    let now = Instant::now();
+    let interval = Duration::from_secs(code.interval.max(5));
+    *state = AuthState::Device {
+        app,
+        deadline: now + Duration::from_secs(code.expires_in.min(1800)),
+        next_poll: now + interval,
+        interval,
+        polling: false,
+        code: Arc::new(code),
+    };
+    Ok(())
+}
+
+#[tauri::command]
+pub fn baidu_open_device_page(handle: AppHandle) -> Result<(), String> {
+    let session = handle.state::<AuthSession>();
+    if !matches!(
+        *session.0.lock().map_err(|_| LOCK_ERROR)?,
+        AuthState::Device { .. }
+    ) {
+        return Err("请先获取设备授权码。".into());
+    }
+    handle
+        .opener()
+        .open_url(DEVICE_VERIFICATION_URL, Some("inAppBrowser"))
+        .map_err(|_| "无法打开百度授权页面。".into())
+}
+
+#[tauri::command]
+pub async fn baidu_poll_device_auth(handle: AppHandle) -> Result<(), String> {
+    let (app, code) = {
+        let session = handle.state::<AuthSession>();
+        let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+        let AuthState::Device {
+            app,
+            code,
+            deadline,
+            next_poll,
+            polling,
+            ..
+        } = &mut *state
+        else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if *polling || now < *next_poll || now >= *deadline {
+            return Ok(());
+        }
+        *polling = true;
+        (Arc::clone(app), Arc::clone(code))
+    };
+    let request_app = Arc::clone(&app);
+    let request_code = Arc::clone(&code);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        BaiduClient::new()?.poll_device_auth(&request_app, &request_code)
+    })
+    .await
+    .unwrap_or(Err(Error::Transport));
+    let session = handle.state::<AuthSession>();
+    let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+    let AuthState::Device {
+        code: active,
+        next_poll,
+        interval,
+        polling,
+        ..
+    } = &mut *state
+    else {
+        return Ok(());
+    };
+    if !Arc::ptr_eq(&code, active) {
+        return Ok(());
+    }
+    *polling = false;
+    match result {
+        Ok(tokens) => {
+            *state = AuthState::Connected {
+                _app: app,
+                _tokens: tokens,
+            }
+        }
+        Err(Error::OAuth("authorization_pending")) => *next_poll = Instant::now() + *interval,
+        Err(Error::OAuth("slow_down") | Error::Http(429)) => {
+            *interval = interval.saturating_add(Duration::from_secs(5));
+            *next_poll = Instant::now() + *interval;
+        }
+        Err(error) => *state = AuthState::Failed(auth_error(error)),
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn baidu_reset_auth(session: State<'_, AuthSession>) -> Result<(), String> {
     *session.0.lock().map_err(|_| LOCK_ERROR)? = AuthState::Idle;
     Ok(())
@@ -221,6 +359,7 @@ fn auth_error(error: Error) -> String {
     match error {
         Error::InvalidCallback => "回调地址或授权状态不匹配。请复制本次授权后的完整网址。",
         Error::OAuth("invalid_client") => "百度拒绝了应用凭据。请核对 App Key 和 Secret Key。",
+        Error::OAuth("expired_token") => "设备授权码已失效，请重新获取。",
         Error::OAuth("invalid_grant") => "授权码无效或已使用。请取消后重新发起授权。",
         Error::OAuth("access_denied") => "百度授权已被拒绝。请取消后重新发起授权。",
         Error::Http(429) => "百度请求过于频繁。请稍后再试。",

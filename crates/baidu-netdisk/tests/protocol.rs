@@ -538,3 +538,51 @@ fn directory_oauth_uses_baidu_loopback_endpoints() {
     );
     token.assert();
 }
+
+#[test]
+fn device_auth_can_wait_for_approval_without_a_local_callback() {
+    let mut server = Server::new();
+    let request = server
+        .mock("GET", "/oauth/2.0/device/code")
+        .match_query(form(&[
+            ("response_type", "device_code"),
+            ("client_id", "app+key"),
+            ("scope", "basic,netdisk"),
+        ]))
+        .with_body(r#"{"device_code":"opaque","user_code":"ABCD","expires_in":300,"interval":5}"#)
+        .create();
+    let client = client(&server);
+    let code = client.start_device_auth(&app()).unwrap();
+    assert_eq!(code.user_code, "ABCD");
+    request.assert();
+    let token_query = || {
+        form(&[
+            ("grant_type", "device_token"),
+            ("client_id", "app+key"),
+            ("client_secret", "client&secret"),
+            ("code", "opaque"),
+        ])
+    };
+    let pending = server
+        .mock("GET", "/oauth/2.0/token")
+        .match_query(token_query())
+        .with_status(400)
+        .with_body(r#"{"error":"authorization_pending"}"#)
+        .create();
+    assert!(matches!(
+        client.poll_device_auth(&app(), &code),
+        Err(Error::OAuth("authorization_pending"))
+    ));
+    pending.assert();
+    server.reset();
+    let success = server
+        .mock("GET", "/oauth/2.0/token")
+        .match_query(token_query())
+        .with_body(r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600}"#)
+        .create();
+    assert_eq!(
+        client.poll_device_auth(&app(), &code).unwrap().access_token,
+        "access"
+    );
+    success.assert();
+}

@@ -3,7 +3,7 @@ pub mod loopback;
 mod oauth;
 mod upload;
 
-pub use oauth::{OAuthApp, Tokens};
+pub use oauth::{DEVICE_VERIFICATION_URL, DeviceCode, OAuthApp, Tokens};
 pub use upload::{RemoteFile, UploadCheckpoint};
 
 use reqwest::blocking::{Client, RequestBuilder, Response};

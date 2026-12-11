@@ -58,6 +58,17 @@ impl fmt::Debug for Tokens {
     }
 }
 
+#[derive(Deserialize)]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub expires_in: u64,
+    #[serde(default)]
+    pub interval: u64,
+    device_code: String,
+}
+
+pub const DEVICE_VERIFICATION_URL: &str = "https://openapi.baidu.com/device";
+
 impl BaiduClient {
     /// Generate a fresh, unpredictable state for each authorization in the caller.
     pub fn authorization_url(&self, app: &OAuthApp, state: &str) -> Result<Url, Error> {
@@ -116,6 +127,35 @@ impl BaiduClient {
         self.request_token(app, "authorization_code", &parameters)
     }
 
+    pub fn start_device_auth(&self, app: &OAuthApp) -> Result<DeviceCode, Error> {
+        if app.client_id.is_empty() || app.client_secret.is_empty() {
+            return Err(Error::InvalidInput("OAuth client credentials"));
+        }
+        let response = send(
+            self.http
+                .get(endpoint(&self.oauth, "/oauth/2.0/device/code")?)
+                .timeout(std::time::Duration::from_secs(15))
+                .query(&[
+                    ("response_type", "device_code"),
+                    ("client_id", &app.client_id),
+                    ("scope", "basic,netdisk"),
+                ]),
+        )?;
+        let code: DeviceCode = decode(oauth_response(response)?, "device code")?;
+        if code.user_code.trim().is_empty()
+            || code.device_code.trim().is_empty()
+            || code.expires_in == 0
+            || code.interval > code.expires_in
+        {
+            return Err(Error::Protocol("device code"));
+        }
+        Ok(code)
+    }
+
+    pub fn poll_device_auth(&self, app: &OAuthApp, code: &DeviceCode) -> Result<Tokens, Error> {
+        self.request_token(app, "device_token", &[("code", &code.device_code)])
+    }
+
     pub fn refresh(&self, app: &OAuthApp, refresh_token: &str) -> Result<Tokens, Error> {
         if app.directory {
             return Err(Error::InvalidInput(
@@ -151,6 +191,7 @@ impl BaiduClient {
         let response = send(
             self.http
                 .get(url)
+                .timeout(std::time::Duration::from_secs(15))
                 .query(&[
                     method,
                     ("client_id", &app.client_id),
@@ -158,23 +199,7 @@ impl BaiduClient {
                 ])
                 .query(parameters),
         )?;
-        let status = response.status();
-        let parsed = response.json::<Value>();
-        if let Ok(value) = &parsed
-            && let Some(code) = value["error"].as_str()
-        {
-            return Err(Error::OAuth(oauth_error(code)));
-        }
-        if !status.is_success() {
-            return Err(Error::Http(status.as_u16()));
-        }
-        let value = parsed.map_err(|error| {
-            if error.is_decode() {
-                Error::Protocol("OAuth token")
-            } else {
-                redact_request_error(error)
-            }
-        })?;
+        let value = oauth_response(response)?;
         if app.directory
             && let Some(code) = value["errno"].as_i64().filter(|code| *code != 0)
         {
@@ -190,13 +215,33 @@ impl BaiduClient {
         };
         let tokens: Tokens = decode(payload, "OAuth token")?;
         if tokens.access_token.trim().is_empty()
-            || (!app.directory && tokens.refresh_token.is_empty())
+            || (!app.directory && grant != "device_token" && tokens.refresh_token.is_empty())
             || tokens.expires_in == 0
         {
             return Err(Error::Protocol("OAuth token"));
         }
         Ok(tokens)
     }
+}
+
+fn oauth_response(response: reqwest::blocking::Response) -> Result<Value, Error> {
+    let status = response.status();
+    let parsed = response.json::<Value>();
+    if let Ok(value) = &parsed
+        && let Some(code) = value["error"].as_str()
+    {
+        return Err(Error::OAuth(oauth_error(code)));
+    }
+    if !status.is_success() {
+        return Err(Error::Http(status.as_u16()));
+    }
+    parsed.map_err(|error| {
+        if error.is_decode() {
+            Error::Protocol("OAuth token")
+        } else {
+            redact_request_error(error)
+        }
+    })
 }
 
 fn single_parameter(url: &Url, name: &str) -> Result<Option<String>, Error> {
@@ -211,6 +256,10 @@ fn single_parameter(url: &Url, name: &str) -> Result<Option<String>, Error> {
 fn oauth_error(value: &str) -> &'static str {
     match value {
         "invalid_grant" => "invalid_grant",
+        "authorization_pending" => "authorization_pending",
+        "slow_down" => "slow_down",
+        "expired_token" => "expired_token",
+        "authorization_declined" => "access_denied",
         "invalid_client" => "invalid_client",
         "invalid_request" => "invalid_request",
         "access_denied" => "access_denied",

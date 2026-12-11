@@ -20,6 +20,9 @@ Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK
 
 ### 配置和连接百度网盘
 
+默认使用设备码授权。输入 App Key 和 Secret Key 后，获取设备授权码，再在应用内打开百度授权页，输入显示的设备码。完成授权后关闭页面回到 AutoBackup，应用会按百度返回的间隔查询状态。设备码授权不依赖本机回调。若当前百度应用使用目录授权，可勾选「使用本机回调授权」，按下列步骤配置。
+
+
 1. 在[百度网盘开放平台](https://pan.baidu.com/union)注册开发者并创建应用。确认该应用已有网盘访问权限，在控制台查看 **App Key** 和 **Secret Key**。授权请求使用 App Key 作为 `client_id`，换取令牌时使用 Secret Key 作为 `client_secret`。
 2. 在该应用的 **安全设置 → OAuth 授权回调地址** 精确登记固定地址 `http://127.0.0.1:8787/oauth/callback`。这是当前设备的回环地址，按[百度网盘官方 SDK 的 loopback 授权说明](https://github.com/baidu-netdisk/baidu-drive-sdk-go#认证-auth)配置，无需部署回调网站。配置须包含协议、端口和路径。遇到 `redirect_uri_mismatch` 时核对地址及其生效时间。
 3. 打开 AutoBackup，只填写 **App Key** 和 **Secret Key**，点击 **打开百度授权**。应用先监听本机 8787 端口，手机随后在应用内打开百度授权页，桌面端使用默认浏览器，请求 `basic,netdisk` 权限。百度密码只在百度官方页面输入。
