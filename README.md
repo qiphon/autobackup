@@ -66,7 +66,7 @@ iOS 真机安装和 TestFlight 需要 Apple 签名及配置描述文件。macOS 
 
 ### GitHub Releases
 
-推送与 `src-tauri/tauri.conf.json` 版本匹配的 `v<版本>` 标签（例如 `v0.1.0`）会启动构建。带后缀的标签会发布为预览版。也可在 `chore/android-bootstrap` 的提交消息中添加 `[publish preview]`，为该次构建生成带运行编号的预览版。
+每次分支推送或手动运行分支构建，都会在成功后自动发布带运行编号的预览版，无需在提交消息中添加标记。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v0.1.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
 
 五个平台的构建与协议测试全部通过后，流程会验证并上传 APK、AAB、iOS IPA、iOS 模拟器 ZIP、DMG、MSI、EXE、DEB、RPM 和 AppImage，再发布 [GitHub Release](https://github.com/qiphon/autobackup/releases)。Android 包为调试签名，iOS IPA 未签名，桌面包未使用发行签名。各作业仍会上传自己的 Actions 产物。
 
