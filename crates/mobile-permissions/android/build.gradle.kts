@@ -25,6 +25,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("androidx.activity:activity:1.10.1")
     implementation("androidx.browser:browser:1.8.0")
     implementation(project(":tauri-android"))
 }
