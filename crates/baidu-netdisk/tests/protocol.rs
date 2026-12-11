@@ -502,3 +502,39 @@ fn expired_session_uses_new_server_session() {
         request.assert();
     }
 }
+
+#[test]
+fn directory_oauth_uses_baidu_loopback_endpoints() {
+    let mut server = Server::new();
+    let app = OAuthApp::directory("app+key", "client&secret");
+    let redirect = baidu_netdisk::loopback::redirect_uri();
+    assert_eq!(redirect, "http://127.0.0.1:8787/oauth/callback");
+    let token = server
+        .mock("GET", "/xpan/oauth/get")
+        .match_query(form(&[
+            ("method", "token"),
+            ("client_id", "app+key"),
+            ("client_secret", "client&secret"),
+            ("code", "one+two"),
+            ("redirect_uri", &redirect),
+            ("state", "fresh"),
+        ]))
+        .with_body(r#"{"errno":0,"data":{"access_token":"directory-access","expires_in":3600}}"#)
+        .create();
+    let client = client(&server);
+    let url = client.authorization_url(&app, "fresh").unwrap();
+    assert_eq!(url.path(), "/union/oauth/authorize");
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["authorization_type"], "directory");
+    assert_eq!(params["redirect_uri"], redirect);
+    assert!(!params.contains_key("client_secret"));
+    let callback = Url::parse(&format!("{redirect}?code=one%2Btwo&state=fresh")).unwrap();
+    assert_eq!(
+        client
+            .exchange_callback(&app, "fresh", &callback)
+            .unwrap()
+            .access_token,
+        "directory-access"
+    );
+    token.assert();
+}

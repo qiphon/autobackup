@@ -1,4 +1,5 @@
 //! Blocking Baidu Netdisk client. Call it from a worker thread.
+pub mod loopback;
 mod oauth;
 mod upload;
 

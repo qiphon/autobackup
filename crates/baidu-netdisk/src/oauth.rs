@@ -9,6 +9,7 @@ pub struct OAuthApp {
     client_id: String,
     client_secret: String,
     redirect_uri: String,
+    directory: bool,
 }
 
 impl OAuthApp {
@@ -17,6 +18,14 @@ impl OAuthApp {
             client_id: client_id.to_owned(),
             client_secret: client_secret.to_owned(),
             redirect_uri: redirect_uri.to_owned(),
+            directory: false,
+        }
+    }
+
+    pub fn directory(client_id: &str, client_secret: &str) -> Self {
+        Self {
+            directory: true,
+            ..Self::new(client_id, client_secret, &crate::loopback::redirect_uri())
         }
     }
 
@@ -35,6 +44,7 @@ impl OAuthApp {
 #[derive(Deserialize)]
 pub struct Tokens {
     pub access_token: String,
+    #[serde(default)]
     pub refresh_token: String,
     pub expires_in: u64,
 }
@@ -55,7 +65,15 @@ impl BaiduClient {
         if state.is_empty() || app.client_id.is_empty() {
             return Err(Error::InvalidInput("OAuth client ID or state"));
         }
-        let mut url = endpoint(&self.oauth, "/oauth/2.0/authorize")?;
+        let mut url = if app.directory {
+            endpoint(&self.netdisk, "/union/oauth/authorize")?
+        } else {
+            endpoint(&self.oauth, "/oauth/2.0/authorize")?
+        };
+        if app.directory {
+            url.query_pairs_mut()
+                .append_pair("authorization_type", "directory");
+        }
         url.query_pairs_mut().extend_pairs([
             ("response_type", "code"),
             ("client_id", &app.client_id),
@@ -88,14 +106,22 @@ impl BaiduClient {
         let code = single_parameter(callback, "code")?
             .filter(|code| !code.is_empty())
             .ok_or(Error::InvalidCallback)?;
-        self.request_token(
-            app,
-            "authorization_code",
-            &[("code", &code), ("redirect_uri", &app.redirect_uri)],
-        )
+        let mut parameters = vec![
+            ("code", code.as_str()),
+            ("redirect_uri", app.redirect_uri.as_str()),
+        ];
+        if app.directory {
+            parameters.push(("state", expected_state));
+        }
+        self.request_token(app, "authorization_code", &parameters)
     }
 
     pub fn refresh(&self, app: &OAuthApp, refresh_token: &str) -> Result<Tokens, Error> {
+        if app.directory {
+            return Err(Error::InvalidInput(
+                "directory OAuth requires a new authorization",
+            ));
+        }
         if refresh_token.is_empty() {
             return Err(Error::InvalidInput("refresh token"));
         }
@@ -111,11 +137,22 @@ impl BaiduClient {
         if app.client_id.is_empty() || app.client_secret.is_empty() {
             return Err(Error::InvalidInput("OAuth client credentials"));
         }
+        let (url, method) = if app.directory {
+            (
+                endpoint(&self.netdisk, "/xpan/oauth/get")?,
+                ("method", "token"),
+            )
+        } else {
+            (
+                endpoint(&self.oauth, "/oauth/2.0/token")?,
+                ("grant_type", grant),
+            )
+        };
         let response = send(
             self.http
-                .get(endpoint(&self.oauth, "/oauth/2.0/token")?)
+                .get(url)
                 .query(&[
-                    ("grant_type", grant),
+                    method,
                     ("client_id", &app.client_id),
                     ("client_secret", &app.client_secret),
                 ])
@@ -138,9 +175,22 @@ impl BaiduClient {
                 redact_request_error(error)
             }
         })?;
-        let tokens: Tokens = decode(value, "OAuth token")?;
-        if tokens.access_token.is_empty()
-            || tokens.refresh_token.is_empty()
+        if app.directory
+            && let Some(code) = value["errno"].as_i64().filter(|code| *code != 0)
+        {
+            return Err(Error::Api {
+                operation: "directory OAuth",
+                code,
+            });
+        }
+        let payload = if app.directory {
+            value.get("data").cloned().unwrap_or(value)
+        } else {
+            value
+        };
+        let tokens: Tokens = decode(payload, "OAuth token")?;
+        if tokens.access_token.trim().is_empty()
+            || (!app.directory && tokens.refresh_token.is_empty())
             || tokens.expires_in == 0
         {
             return Err(Error::Protocol("OAuth token"));

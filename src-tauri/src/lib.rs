@@ -13,6 +13,7 @@ pub fn run() {
         .manage(lan::Transfer::default())
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
+            baidu_auth::baidu_redirect_uri,
             baidu_auth::baidu_start_auth,
             baidu_auth::baidu_finish_auth,
             baidu_auth::baidu_reset_auth,

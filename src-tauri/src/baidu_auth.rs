@@ -1,4 +1,4 @@
-use baidu_netdisk::{BaiduClient, Error, OAuthApp, Tokens};
+use baidu_netdisk::{BaiduClient, Error, OAuthApp, Tokens, loopback};
 use serde::Serialize;
 use std::{
     sync::{Arc, Mutex},
@@ -24,6 +24,8 @@ enum AuthState {
         nonce: Uuid,
         deadline: Instant,
         exchanging: bool,
+        error: Option<String>,
+        _stop: tokio::sync::oneshot::Sender<()>,
     },
     Connected {
         _app: Arc<OAuthApp>,
@@ -39,13 +41,33 @@ pub enum AuthStatus {
     Connected,
 }
 
+#[derive(Serialize)]
+pub struct AuthSnapshot {
+    status: AuthStatus,
+    error: Option<String>,
+}
+
 #[tauri::command]
-pub fn baidu_auth_status(session: State<'_, AuthSession>) -> Result<AuthStatus, String> {
-    Ok(match &*session.0.lock().map_err(|_| LOCK_ERROR)? {
-        AuthState::Idle => AuthStatus::Idle,
-        AuthState::Pending { .. } => AuthStatus::Pending,
-        AuthState::Connected { .. } => AuthStatus::Connected,
-    })
+pub fn baidu_auth_status(session: State<'_, AuthSession>) -> Result<AuthSnapshot, String> {
+    let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+    let (status, error) = match &*state {
+        AuthState::Idle => (AuthStatus::Idle, None),
+        AuthState::Pending { deadline, .. } if Instant::now() >= *deadline => {
+            *state = AuthState::Idle;
+            (
+                AuthStatus::Idle,
+                Some("本次授权已超时，请重新发起。".into()),
+            )
+        }
+        AuthState::Pending { error, .. } => (AuthStatus::Pending, error.clone()),
+        AuthState::Connected { .. } => (AuthStatus::Connected, None),
+    };
+    Ok(AuthSnapshot { status, error })
+}
+
+#[tauri::command]
+pub fn baidu_redirect_uri() -> String {
+    loopback::redirect_uri()
 }
 
 #[tauri::command]
@@ -53,26 +75,13 @@ pub async fn baidu_start_auth(
     handle: AppHandle,
     app_key: String,
     secret_key: String,
-    redirect_uri: String,
 ) -> Result<(), String> {
     let app_key = app_key.trim();
     let secret_key = secret_key.trim();
     if app_key.is_empty() || secret_key.is_empty() {
         return Err("请输入百度开放平台的 App Key 和 Secret Key。".into());
     }
-    let redirect_uri = redirect_uri.trim();
-    let redirect = Url::parse(redirect_uri).map_err(|_| "请输入完整的 HTTPS 回调地址。")?;
-    if redirect.scheme() != "https"
-        || redirect.host_str().is_none()
-        || !redirect.username().is_empty()
-        || redirect.password().is_some()
-        || redirect.query().is_some()
-        || redirect.fragment().is_some()
-    {
-        return Err("回调地址须为无用户名、查询参数和片段的 HTTPS 地址。".into());
-    }
-
-    let app = OAuthApp::new(app_key, secret_key, redirect_uri);
+    let app = OAuthApp::directory(app_key, secret_key);
     let nonce = Uuid::new_v4();
     // reqwest's blocking client is created and dropped on a blocking thread.
     let url = {
@@ -86,27 +95,54 @@ pub async fn baidu_start_auth(
         .map_err(auth_error)?
     };
     let (app, url) = url;
-    let session = handle.state::<AuthSession>();
-    let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
-    if !matches!(*state, AuthState::Idle) {
-        return Err("请先取消当前授权或断开连接。".into());
+    let listener = loopback::Listener::bind(nonce.to_string())
+        .await
+        .map_err(|_| "无法监听固定回调端口 8787，请关闭占用该端口的应用后重试。")?;
+    let (stop, mut callbacks) = listener.start(AUTH_TIMEOUT).map_err(|_| LOCK_ERROR)?;
+    {
+        let session = handle.state::<AuthSession>();
+        let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
+        if !matches!(*state, AuthState::Idle) {
+            return Err("请先取消当前授权或断开连接。".into());
+        }
+        *state = AuthState::Pending {
+            app: Arc::new(app),
+            nonce,
+            deadline: Instant::now() + AUTH_TIMEOUT,
+            exchanging: false,
+            error: None,
+            _stop: stop,
+        };
+        if handle
+            .opener()
+            .open_url(url.as_str(), None::<&str>)
+            .is_err()
+        {
+            *state = AuthState::Idle;
+            return Err("无法打开系统浏览器。".into());
+        }
     }
-    handle
-        .opener()
-        .open_url(url.as_str(), None::<&str>)
-        .map_err(|_| "无法打开系统浏览器。")?;
-    *state = AuthState::Pending {
-        app: Arc::new(app),
-        nonce,
-        deadline: Instant::now() + AUTH_TIMEOUT,
-        exchanging: false,
-    };
+    tauri::async_runtime::spawn(async move {
+        while let Some(callback) = callbacks.recv().await {
+            if exchange(&handle, callback, Some(nonce)).await.is_ok() {
+                break;
+            }
+        }
+    });
     Ok(())
 }
 
 #[tauri::command]
 pub async fn baidu_finish_auth(handle: AppHandle, callback: String) -> Result<(), String> {
     let callback = Url::parse(callback.trim()).map_err(|_| "请粘贴浏览器完整的回调网址。")?;
+    exchange(&handle, callback, None).await
+}
+
+async fn exchange(
+    handle: &AppHandle,
+    callback: Url,
+    expected_attempt: Option<Uuid>,
+) -> Result<(), String> {
     let (app, nonce) = {
         let session = handle.state::<AuthSession>();
         let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
@@ -115,10 +151,15 @@ pub async fn baidu_finish_auth(handle: AppHandle, callback: String) -> Result<()
             nonce,
             deadline,
             exchanging,
+            error,
+            ..
         } = &mut *state
         else {
             return Err("请先发起百度授权。".into());
         };
+        if expected_attempt.is_some_and(|expected| expected != *nonce) {
+            return Err("本次授权已取消。".into());
+        }
         if Instant::now() >= *deadline {
             *state = AuthState::Idle;
             return Err("本次授权已超时，请重新发起。".into());
@@ -127,6 +168,7 @@ pub async fn baidu_finish_auth(handle: AppHandle, callback: String) -> Result<()
             return Err("正在验证百度授权，请稍候。".into());
         }
         *exchanging = true;
+        *error = None;
         (Arc::clone(app), *nonce)
     };
     let exchange_app = Arc::clone(&app);
@@ -139,17 +181,29 @@ pub async fn baidu_finish_auth(handle: AppHandle, callback: String) -> Result<()
 
     let session = handle.state::<AuthSession>();
     let mut state = session.0.lock().map_err(|_| LOCK_ERROR)?;
-    match &mut *state {
-        AuthState::Pending {
-            nonce: active,
-            exchanging,
-            ..
-        } if *active == nonce => {
-            *exchanging = false;
-        }
-        _ => return Err("本次授权已取消。".into()),
+    let AuthState::Pending {
+        nonce: active,
+        exchanging,
+        error,
+        ..
+    } = &mut *state
+    else {
+        return Err("本次授权已取消。".into());
+    };
+    if *active != nonce {
+        return Err("本次授权已取消。".into());
     }
-    let tokens = result.map_err(|_| LOCK_ERROR)?.map_err(auth_error)?;
+    *exchanging = false;
+    let tokens = match result
+        .map_err(|_| LOCK_ERROR.to_owned())
+        .and_then(|tokens| tokens.map_err(auth_error))
+    {
+        Ok(tokens) => tokens,
+        Err(reason) => {
+            *error = Some(reason.clone());
+            return Err(reason);
+        }
+    };
     *state = AuthState::Connected {
         _app: app,
         _tokens: tokens,

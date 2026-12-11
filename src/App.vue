@@ -2,13 +2,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
-import { onMounted, ref } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
   Eye, EyeOff, Image, KeyRound, Link, LoaderCircle, LockKeyhole, Video,
 } from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
+type AuthSnapshot = { status: AuthStatus; error: string | null };
 
 const status = ref<AuthStatus>("idle");
 const page = ref<"backup" | "lan">("backup");
@@ -19,6 +20,7 @@ const redirectUri = ref("");
 const callback = ref("");
 const busy = ref(false);
 const errorMessage = ref("");
+let statusTimer: ReturnType<typeof setInterval> | undefined;
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return;
@@ -38,7 +40,6 @@ async function start() {
     await invoke("baidu_start_auth", {
       appKey: appKey.value,
       secretKey: secretKey.value,
-      redirectUri: redirectUri.value,
     });
     secretKey.value = "";
     showSecret.value = false;
@@ -52,9 +53,9 @@ async function finish() {
       await invoke("baidu_finish_auth", { callback: callback.value });
       callback.value = "";
       appKey.value = "";
-      redirectUri.value = "";
+
     } finally {
-      status.value = await invoke<AuthStatus>("baidu_auth_status");
+      await refreshStatus();
     }
   });
 }
@@ -69,9 +70,29 @@ async function reset() {
   });
 }
 
-onMounted(() => run(async () => {
-  status.value = await invoke<AuthStatus>("baidu_auth_status");
-}));
+async function refreshStatus() {
+  const snapshot = await invoke<AuthSnapshot>("baidu_auth_status");
+  status.value = snapshot.status;
+  if (snapshot.error) errorMessage.value = snapshot.error;
+  if (snapshot.status === "connected") {
+    callback.value = "";
+    appKey.value = "";
+    errorMessage.value = "";
+  }
+}
+
+onMounted(() => {
+  void run(async () => {
+    redirectUri.value = await invoke<string>("baidu_redirect_uri");
+    await refreshStatus();
+  });
+  statusTimer = setInterval(() => {
+    if (status.value === "pending" && !busy.value && !document.hidden) {
+      void refreshStatus().catch(() => {});
+    }
+  }, 1000);
+});
+onUnmounted(() => clearInterval(statusTimer));
 </script>
 
 <template>
@@ -145,10 +166,9 @@ onMounted(() => run(async () => {
             <label for="redirect-uri">OAuth 回调地址</label>
             <div class="field">
               <Link :size="18" class="field-icon" aria-hidden="true" />
-              <input id="redirect-uri" v-model="redirectUri" type="url" placeholder="https://example.com/callback"
-                required aria-describedby="redirect-hint" autocomplete="off" autocapitalize="off" spellcheck="false" />
+              <input id="redirect-uri" :value="redirectUri" readonly aria-describedby="redirect-hint" />
             </div>
-            <p id="redirect-hint" class="field-hint">与开放平台安全设置中的回调地址完全一致。</p>
+            <p id="redirect-hint" class="field-hint">在百度开放平台的安全设置中登记上面的固定地址。</p>
 
             <button class="primary" :disabled="busy">
               {{ busy ? "正在处理…" : "打开百度授权" }}
@@ -161,26 +181,26 @@ onMounted(() => run(async () => {
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
           <p class="section-description">在系统浏览器登录百度并同意授权。</p>
-          <form class="auth-form" @submit.prevent="finish">
-            <div class="guidance">
-              <ArrowDown :size="19" aria-hidden="true" />
-              <p>授权完成后，复制浏览器地址栏中的完整网址，回到这里粘贴。</p>
-            </div>
-            <label for="callback">授权后的回调网址</label>
-            <div class="field">
-              <Link :size="18" class="field-icon" aria-hidden="true" />
-              <input id="callback" v-model="callback" type="url" placeholder="https://…?code=…&amp;state=…"
-                required autocomplete="off" autocapitalize="off" spellcheck="false" />
-            </div>
-            <div class="form-actions">
+          <div class="guidance">
+            <ArrowDown :size="19" aria-hidden="true" />
+            <p>请在这台设备上授权。浏览器显示已收到结果后，返回 AutoBackup 查看连接状态。</p>
+          </div>
+          <details class="fallback">
+            <summary>浏览器无法自动回调</summary>
+            <form class="auth-form" @submit.prevent="finish">
+              <label for="callback">粘贴浏览器地址栏的完整回调网址</label>
+              <div class="field">
+                <Link :size="18" class="field-icon" aria-hidden="true" />
+                <input id="callback" v-model="callback" type="url" required
+                  autocomplete="off" autocapitalize="off" spellcheck="false" />
+              </div>
               <button class="primary" :disabled="busy">
-                {{ busy ? "正在验证…" : "完成授权" }}
-                <LoaderCircle v-if="busy" class="spin" :size="19" aria-hidden="true" />
-                <ArrowRight v-else :size="19" aria-hidden="true" />
+                {{ busy ? "正在验证…" : "验证回调" }}
+                <ArrowRight :size="19" aria-hidden="true" />
               </button>
-              <button class="secondary" type="button" :disabled="busy" @click="reset">取消授权</button>
-            </div>
-          </form>
+            </form>
+          </details>
+          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">取消授权</button>
         </template>
 
         <template v-else>
@@ -341,7 +361,8 @@ label { display: block; margin: 15px 0 7px; font-size: 0.85rem; font-weight: 720
 .secondary { background: white; color: var(--green); border-color: var(--border); }
 .secondary:hover { background: #f4f9f5; }
 button:disabled { opacity: 0.62; cursor: wait; }
-.form-actions { display: grid; gap: 9px; }
+.fallback { margin-top: 16px; color: var(--muted); font-size: 0.9rem; }
+.fallback summary { cursor: pointer; }
 .disconnect { margin-top: 22px; }
 .guidance, .error { gap: 9px; align-items: flex-start; padding: 12px; border-radius: 12px; font-size: 0.88rem; line-height: 1.5; }
 .guidance svg, .error svg, .session-note svg { flex: none; }
