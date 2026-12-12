@@ -221,3 +221,17 @@ pub mod android {
         Ok(saved.saved)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::display_name;
+
+    #[test]
+    fn restores_only_generated_backup_names() {
+        let path = "/apps/backup/autobackup-file-00000000-0000-0000-0000-000000000000-旅行-1.mp4";
+        assert_eq!(display_name(path), "旅行-1.mp4");
+        for name in ["普通文件", "autobackup-config-abc.json", "autobackup-file-invalid-name"] {
+            assert_eq!(display_name(name), name);
+        }
+    }
+}

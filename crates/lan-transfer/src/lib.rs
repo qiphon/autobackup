@@ -446,3 +446,34 @@ mod tests {
         assert!(invite_url(&format!("http://192.168.1.4:8080/{token}?redirect=1")).is_none());
     }
 }
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn checks_file_names_before_writing() {
+        assert_eq!(safe_name(" 旅行.jpg ").as_deref(), Some("旅行.jpg"));
+        for invalid in ["", "  ", ".", "..", "../a", "a\\b", "a:b", "a\nb"] {
+            assert!(safe_name(invalid).is_none());
+        }
+        assert!(safe_name(&"a".repeat(255)).is_some());
+        assert!(safe_name(&"a".repeat(256)).is_none());
+    }
+
+    #[test]
+    fn validates_display_name_in_utf8_bytes() {
+        assert!(sharing::valid_name(&"图".repeat(32)));
+        for invalid in ["  ", "a\tb", &"图".repeat(33)] {
+            assert!(!sharing::valid_name(invalid));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_transfer_record_ids() {
+        assert!(valid_id(&Uuid::new_v4().simple().to_string()));
+        for invalid in ["../record", "", &"z".repeat(32)] {
+            assert!(!valid_id(invalid));
+        }
+    }
+}

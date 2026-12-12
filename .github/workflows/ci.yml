@@ -157,6 +157,13 @@ jobs:
           rustup default stable
         shell: bash
       - run: npm ci
+      - name: Test application, UI and release packaging
+        if: runner.os == 'Linux'
+        run: |
+          npm test
+          python3 -m unittest discover -s tests
+          npm run build
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --release --target x86_64-unknown-linux-gnu
       - name: Build desktop packages
         env:
           TAURI_BUILD_TARGET: ${{ matrix.target }}

@@ -271,3 +271,21 @@ mod tests {
         assert_eq!(filename("aéa.txt"), "aéa.txt");
     }
 }
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn filters_non_web_and_internal_origins() {
+        for address in ["https://example.org", "http://192.168.1.5:8080/files"] {
+            assert!(allowed_url(&Url::parse(address).unwrap()));
+        }
+        for address in [
+            "file:///tmp/a", "javascript:void(0)", "https://user:password@example.org/",
+            "http://tauri.localhost/", "http://localhost:1420/", "http://ipc.localhost/",
+        ] {
+            assert!(!allowed_url(&Url::parse(address).unwrap()));
+        }
+    }
+}

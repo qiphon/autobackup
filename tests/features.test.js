@@ -1,0 +1,277 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mount, flushPromises, enableAutoUnmount } from "@vue/test-utils";
+import { invoke } from "@tauri-apps/api/core";
+import App from "../src/App.vue";
+import Files from "../src/FileBackup.vue";
+import Permissions from "../src/BackupPermissions.vue";
+import Browser from "../src/BrowserTab.vue";
+import Lan from "../src/LanTransfer.vue";
+import Sharing from "../src/LanSharing.vue";
+import Update from "../src/UpdatePrompt.vue";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+enableAutoUnmount(afterEach);
+let responses;
+const idle = { status: "idle", saved_app_key: null, user_code: null };
+const connected = { ...idle, status: "connected" };
+const peer = { name: "电脑", link: "http://192.168.1.2:8080/share" };
+const device = { name: "电脑", ip: "192.168.1.2", port: 8080 };
+
+beforeEach(() => {
+  localStorage.clear();
+  responses = {
+    baidu_auth_status: idle, baidu_redirect_uri: "http://127.0.0.1:8787/oauth/callback",
+    backup_permissions: null, supports_file_backup: true,
+    check_update: null, browser_downloads: [], lan_status: null, lan_history: [],
+    lan_sharing_status: { enabled: false, devices: [], connections: [], clipboard: null },
+    list_file_backups: { files: [], has_more: false },
+    backup_configuration: "/apps/AutoBackup/config.json",
+  };
+  invoke.mockReset().mockImplementation(async (command, args) => {
+    const value = responses[command];
+    return typeof value === "function" ? value(args) : value;
+  });
+});
+afterEach(() => vi.useRealTimers());
+
+async function render(component) {
+  const view = mount(component, { props: component === Files ? { folder: "AutoBackup" } : {} });
+  await flushPromises();
+  return view;
+}
+
+async function click(view, label) {
+  const button = view.findAll("button").find(item => item.text() === label);
+  expect(button, label).toBeDefined();
+  await button.trigger("click");
+  await flushPromises();
+}
+
+it("首页可切换三个标签，返回时保持输入", async () => {
+  const view = await render(App);
+  await view.get("#app-key").setValue("demo");
+  await click(view, "浏览器");
+  expect(view.find("#browser-address").exists()).toBe(true);
+  await click(view, "局域网互传");
+  expect(view.find("#lan-name").exists()).toBe(true);
+  await click(view, "相册备份");
+  expect(view.get("#app-key").element.value).toBe("demo");
+});
+
+it("恢复登录显示文件入口，避免重复上传配置，断开时清除凭据", async () => {
+  responses.baidu_auth_status = connected;
+  const view = await render(App);
+  expect(view.get("select").element.value).toBe("files");
+  expect(invoke).not.toHaveBeenCalledWith("backup_configuration", expect.anything());
+  responses.baidu_auth_status = idle;
+  await click(view, "断开连接");
+  expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: true });
+  expect(view.find("select").exists()).toBe(false);
+});
+
+it("已保存密钥允许留空重用，用户可清除", async () => {
+  responses.baidu_auth_status = { ...idle, saved_app_key: "demo" };
+  const view = await render(App);
+  expect(view.get("#app-key").element.value).toBe("demo");
+  expect(view.get("#secret-key").element.required).toBe(false);
+  await view.get("#app-key").setValue("other");
+  expect(view.get("#secret-key").element.required).toBe(true);
+  responses.baidu_auth_status = idle;
+  await click(view, "清除已保存的密钥");
+  expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: true });
+});
+
+it.each([true, false])("完成授权后只上传一次配置，回调模式 %s", async callback => {
+  const view = await render(App);
+  await view.get("#app-key").setValue("demo");
+  await view.get("#secret-key").setValue("secret");
+  await view.get('input[type=checkbox]').setValue(callback);
+  responses.baidu_auth_status = connected;
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith(callback ? "baidu_start_auth" : "baidu_start_device_auth",
+    { appKey: "demo", secretKey: "secret" });
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "backup_configuration"))
+    .toEqual([["backup_configuration", { folder: "AutoBackup" }]]);
+  expect(view.text()).toContain("配置已备份");
+});
+
+it("设备码等待期间可打开授权页和取消", async () => {
+  responses.baidu_auth_status = { ...idle, status: "pending", user_code: "ABC123" };
+  const view = await render(App);
+  expect(view.text()).toContain("ABC123");
+  await view.get(".auth .primary").trigger("click");
+  expect(invoke).toHaveBeenCalledWith("baidu_open_device_page");
+  await flushPromises();
+  responses.baidu_auth_status = idle;
+  await click(view, "取消授权");
+  expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: false });
+});
+
+it.each(["images", "videos", "folder", "files"])("选择范围 %s 后等待用户确认上传", async mode => {
+  responses.select_backup_sources = { items: [{ index: 5, name: "a.jpg" }] };
+  const view = await render(Files);
+  await view.get("select").setValue(mode);
+  await view.get(".auth-form button").trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("select_backup_sources", { mode });
+  expect(invoke).not.toHaveBeenCalledWith("upload_backup_file", expect.anything());
+  await click(view, "备份 1 个文件");
+  expect(invoke).toHaveBeenCalledWith("upload_backup_file", { folder: "AutoBackup", index: 5, name: "a.jpg" });
+  expect(view.text()).toContain("已备份 1 个文件");
+});
+
+it("多选移除、部分失败、仅重试失败文件", async () => {
+  responses.select_backup_sources = { items: [0, 1, 2].map(index => ({ index, name: String(index) })) };
+  responses.upload_backup_file = ({ index }) => { if (index === 1) throw "网络中断"; };
+  const view = await render(Files);
+  await click(view, "选择文件");
+  await click(view, "移除");
+  await click(view, "备份 2 个文件");
+  expect(view.text()).toContain("网络中断");
+  responses.upload_backup_file = () => {};
+  await click(view, "重试失败的文件");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "upload_backup_file").map(([, args]) => args.index)).toEqual([1,2,1]);
+});
+
+it("备份分页去重，大文件编号原样传递，取消保存可见", async () => {
+  const file = { name: "视频.mp4", id: "9007199254740993", size: 80 };
+  responses.list_file_backups = ({ offset }) => ({ files: [file], has_more: offset === 0 });
+  responses.download_backup_file = false;
+  const view = await render(Files);
+  await click(view, "查看网盘备份");
+  await click(view, "加载更多");
+  expect(view.findAll("li")).toHaveLength(1);
+  await click(view, "下载");
+  expect(invoke).toHaveBeenCalledWith("download_backup_file", { id: file.id, folder: "AutoBackup" });
+  expect(view.text()).toContain("已取消保存");
+});
+
+it.each(["prompt","limited","granted","restricted"])("相册权限 %s 与后台设置跳转", async media => {
+  responses.backup_permissions = { media, background: "restricted" };
+  const view = await render(Permissions);
+  if (!view.find(".permission-row").exists()) await click(view, "管理权限");
+  const [photos, background] = view.findAll(".permission-row button");
+  if (media === "restricted") expect(photos.element.disabled).toBe(true);
+  else {
+    await photos.trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("backup_permissions", { action: media === "prompt" ? "request_media" : "open_settings" });
+  }
+  await background.trigger("click");
+  expect(invoke).toHaveBeenCalledWith("backup_permissions", { action: "open_settings" });
+});
+
+it("接收链接、发送页、记录下载和停止接收", async () => {
+  responses.lan_history = [{ id: "item", bytes: 8, received_at: 1, name: "记录.txt" }];
+  responses.lan_start = peer.link;
+  const view = await render(Lan);
+  await click(view, "开启接收");
+  expect(view.get("#invite").element.value).toBe(peer.link);
+  await click(view, "停止接收");
+  await view.get("#receiver-link").setValue(peer.link);
+  await view.get("#receiver-link").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_send", { link: peer.link });
+  await click(view, "下载");
+  expect(invoke).toHaveBeenCalledWith("lan_download", { id: "item" });
+});
+
+it("局域网保存用户名、发现设备并配对", async () => {
+  const view = await render(Sharing);
+  await view.get("#lan-name").setValue("手机");
+  responses.lan_sharing_status = { ...responses.lan_sharing_status, enabled: true, devices: [device] };
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_start", { name: "手机" });
+  await click(view, "连接");
+  await view.get("#pair-code").setValue("123456");
+  await view.get("#pair-code").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", { device, pin: "123456" });
+});
+
+it("向指定设备分享图片、文件和剪贴板，关闭共享", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled: true, connections: [peer] });
+  const view = await render(Sharing);
+  await click(view, "选择");
+  for (const images of [true, false]) {
+    await click(view, images ? "共享图片" : "共享文件");
+    expect(invoke).toHaveBeenCalledWith("lan_sharing_files", { link: peer.link, images });
+  }
+  await view.get("#share-text").setValue("hello");
+  await view.get(".paired form").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_clipboard", { link: peer.link, text: "hello" });
+  await view.get("form").trigger("submit");
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_stop");
+});
+
+it("浏览器传递网址并显示下载结果", async () => {
+  responses.browser_downloads = [{ id: "1", name: "a.zip", status: "saved", detail: "Download/a.zip" }];
+  const view = await render(Browser);
+  await view.get("input").setValue("example.com");
+  await view.get("form").trigger("submit");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address: "example.com" });
+  expect(view.text()).toContain("Download/a.zip");
+});
+
+it.each([true, false])("只有确认升级才下载，确认 %s", async confirm => {
+  responses.check_update = { tag: "v1", size: 1048576, build: "101" };
+  responses.install_update = () => { throw "校验失败"; };
+  const view = await render(Update);
+  expect(invoke.mock.calls).toEqual([["check_update"]]);
+  await click(view, confirm ? "下载并升级" : "稍后");
+  if (confirm) {
+    expect(invoke).toHaveBeenCalledWith("install_update", { build: "101" });
+    expect(view.text()).toContain("校验失败");
+  } else expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("配置上传失败后可修改目录重试", async () => {
+  responses.baidu_auth_status = connected;
+  responses.backup_configuration = () => { throw "目录错误"; };
+  const view = await render(App);
+  await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  expect(view.text()).toContain("目录错误");
+  responses.backup_configuration = "/apps/demo/config.json";
+  await view.get("#connected-backup-folder").setValue("demo");
+  await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "demo" });
+  expect(view.text()).toContain("/apps/demo/config.json");
+});
+
+it("取消文件选择不会自动上传", async () => {
+  responses.select_backup_sources = { cancelled: true };
+  const view = await render(Files);
+  await click(view, "选择文件");
+  expect(view.find(".primary").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "upload_backup_file")).toBe(false);
+});
+
+it("非 Android 保留网盘列表入口", async () => {
+  responses.supports_file_backup = false;
+  const view = await render(Files);
+  expect(view.find("select").exists()).toBe(false);
+  await click(view, "查看网盘备份");
+  expect(view.text()).toContain("暂无备份文件");
+});
+
+it("浏览器打开失败后可重试", async () => {
+  responses.open_browser = () => { throw "无效网址"; };
+  const view = await render(Browser);
+  await view.get("input").setValue("file:///test");
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(view.get("[role=alert]").text()).toBe("无效网址");
+  expect(view.get("button").element.disabled).toBe(false);
+});
+
+it("离线检查更新时不阻塞主界面", async () => {
+  responses.check_update = () => { throw "offline"; };
+  const view = await render(App);
+  expect(view.find(".update").exists()).toBe(false);
+  expect(view.find("#app-key").exists()).toBe(true);
+});

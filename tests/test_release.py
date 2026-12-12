@@ -1,0 +1,54 @@
+"""Exercise the actual release staging script with isolated CI artifact trees."""
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+stage = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".github/scripts/stage-release.py"))["stage"]
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.output = self.root / "staged"
+        self.packages = {}
+        for platform, extensions in {
+            "android-arm64-debug": ["apk"],
+            "android-arm64-debug-aab": ["aab"],
+            "ios-arm64-simulator": ["zip"],
+            "ios-arm64-unsigned-ipa": ["ipa"],
+            "linux-x64": ["deb", "rpm", "AppImage"],
+            "macos-universal": ["dmg"],
+            "windows-x64": ["exe", "msi"],
+        }.items():
+            directory = self.root / f"autobackup-{platform}" / "nested"
+            directory.mkdir(parents=True)
+            for extension in extensions:
+                path = directory / f"installer.{extension}"
+                path.write_bytes(extension.encode())
+                self.packages[f"autobackup-{platform}.{extension}"] = path
+        self.apk = self.packages["autobackup-android-arm64-debug.apk"]
+
+    def test_all_platforms_keep_exact_names_and_content(self):
+        stage(self.root, self.output)
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()},
+                         {name: path.read_bytes() for name, path in self.packages.items()})
+
+    def assert_rejected(self):
+        with self.assertRaises(SystemExit):
+            stage(self.root, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_missing(self):
+        self.apk.unlink()
+        self.assert_rejected()
+
+    def test_empty(self):
+        self.apk.write_bytes(b"")
+        self.assert_rejected()
+
+    def test_ambiguous(self):
+        self.apk.with_name("duplicate.apk").write_bytes(b"extra")
+        self.assert_rejected()
