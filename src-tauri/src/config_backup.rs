@@ -82,7 +82,7 @@ pub async fn backup_configuration(
 ) -> Result<String, String> {
     let path = backup_path(&folder, Uuid::new_v4())?;
     let _guard = upload.0.try_lock().map_err(|_| "配置备份正在上传。")?;
-    let (tokens, mode) = auth.config_backup_credentials()?;
+    let (tokens, mode) = auth.config_backup_credentials(&app).await?;
     let name = lan_sharing::saved_name(&app)?;
     let content = configuration(mode, name).map_err(|_| "无法生成配置备份。")?;
     tauri::async_runtime::spawn_blocking(move || {

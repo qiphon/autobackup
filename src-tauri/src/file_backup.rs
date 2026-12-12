@@ -1,7 +1,7 @@
 use crate::{baidu_auth::AuthSession, config_backup::app_directory};
 use baidu_netdisk::{BaiduClient, Error};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 #[derive(Serialize)]
 pub struct BackupFile {
@@ -30,12 +30,13 @@ fn display_name(path: &str) -> String {
 
 #[tauri::command]
 pub async fn list_file_backups(
+    app: AppHandle,
     auth: State<'_, AuthSession>,
     folder: String,
     offset: usize,
 ) -> Result<BackupPage, String> {
     let directory = app_directory(&folder)?;
-    let (tokens, _) = auth.config_backup_credentials()?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = BaiduClient::new()?;
         let (files, has_more) =
@@ -66,7 +67,7 @@ pub mod android {
     use baidu_netdisk::UploadCheckpoint;
     use serde::{Deserialize, de::DeserializeOwned};
     use std::{fs::File, path::PathBuf};
-    use tauri::{AppHandle, Manager};
+    use tauri::Manager;
     use uuid::Uuid;
 
     struct TemporaryFile(PathBuf);
@@ -115,7 +116,7 @@ pub mod android {
         name: String,
     ) -> Result<(), String> {
         let directory = app_directory(&folder)?;
-        let (tokens, _) = auth.config_backup_credentials()?;
+        let (tokens, _) = auth.config_backup_credentials(&app).await?;
         let staged: Staged = native(
             &app,
             "stageBackupSource",
@@ -190,7 +191,7 @@ pub mod android {
     ) -> Result<bool, String> {
         let directory = app_directory(&folder)?;
         let id = id.parse::<u64>().map_err(|_| "无效的网盘文件编号。")?;
-        let (tokens, _) = auth.config_backup_credentials()?;
+        let (tokens, _) = auth.config_backup_credentials(&app).await?;
         let cache = app
             .path()
             .app_cache_dir()

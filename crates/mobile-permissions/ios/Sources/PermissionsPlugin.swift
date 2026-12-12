@@ -1,10 +1,15 @@
 import Photos
 import SafariServices
+import Security
 import Tauri
 import UIKit
 
 private struct AuthorizationPageArgs: Decodable {
     let url: URL
+}
+
+private struct BaiduAuthArgs: Decodable {
+    let value: String?
 }
 
 private struct DiscoveryArgs: Decodable {
@@ -14,6 +19,55 @@ private struct DiscoveryArgs: Decodable {
 
 final class PermissionsPlugin: Plugin {
     private let discovery = LanBonjour()
+
+    private var baiduKeychainQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "com.qiphon.autobackup") + ".baidu-auth",
+            kSecAttrAccount as String: "local-session"
+        ]
+    }
+
+    @objc func readBaiduAuth(_ invoke: Invoke) {
+        var query = baiduKeychainQuery
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            invoke.resolve([:])
+        } else if status == errSecSuccess, let data = item as? Data,
+                  let value = String(data: data, encoding: .utf8) {
+            invoke.resolve(["value": value])
+        } else {
+            invoke.reject("无法读取安全凭据")
+        }
+    }
+
+    @objc func writeBaiduAuth(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(BaiduAuthArgs.self)
+            let query = baiduKeychainQuery
+            var status: OSStatus
+            if let value = args.value {
+                let attributes: [String: Any] = [
+                    kSecValueData as String: Data(value.utf8),
+                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                ]
+                status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+                if status == errSecItemNotFound {
+                    let entry = query.merging(attributes) { _, new in new }
+                    status = SecItemAdd(entry as CFDictionary, nil)
+                }
+            } else {
+                status = SecItemDelete(query as CFDictionary)
+                if status == errSecItemNotFound { status = errSecSuccess }
+            }
+            if status == errSecSuccess { invoke.resolve([:]) }
+            else { invoke.reject("无法更新安全凭据") }
+        } catch {
+            invoke.reject("无法更新安全凭据")
+        }
+    }
 
     @objc func openAuthorizationPage(_ invoke: Invoke) {
         do {

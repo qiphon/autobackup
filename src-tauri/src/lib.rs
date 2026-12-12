@@ -1,3 +1,4 @@
+mod auth_storage;
 mod baidu_auth;
 mod config_backup;
 mod file_backup;

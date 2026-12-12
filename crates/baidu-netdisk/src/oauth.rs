@@ -1,10 +1,11 @@
 use crate::{BaiduClient, Error, decode, endpoint, redact_request_error, send};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use url::Url;
 
 /// The secret belongs in a trusted authorization service or a developer-only client.
+#[derive(Clone, Deserialize, Serialize)]
 pub struct OAuthApp {
     client_id: String,
     client_secret: String,
@@ -29,6 +30,19 @@ impl OAuthApp {
         }
     }
 
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn with_directory_auth(mut self, directory: bool) -> Self {
+        self.directory = directory;
+        self
+    }
+
+    pub fn uses_directory_auth(&self) -> bool {
+        self.directory
+    }
+
     fn redirect(&self) -> Result<Url, Error> {
         let url =
             Url::parse(&self.redirect_uri).map_err(|_| Error::InvalidInput("redirect URI"))?;
@@ -41,7 +55,7 @@ impl OAuthApp {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Tokens {
     pub access_token: String,
     #[serde(default)]
@@ -256,6 +270,7 @@ fn single_parameter(url: &Url, name: &str) -> Result<Option<String>, Error> {
 fn oauth_error(value: &str) -> &'static str {
     match value {
         "invalid_grant" => "invalid_grant",
+        "invalid_refresh_token" => "invalid_refresh_token",
         "authorization_pending" => "authorization_pending",
         "slow_down" => "slow_down",
         "expired_token" => "expired_token",

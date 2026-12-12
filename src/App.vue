@@ -10,12 +10,17 @@ import {
 } from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
-type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null };
+type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null; saved_callback_mode: boolean };
 
 const status = ref<AuthStatus>("idle");
 const page = ref<"backup" | "lan">("backup");
 const appKey = ref("");
 const secretKey = ref("");
+const savedAppKey = ref<string | null>(null);
+const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let nextConnectedCheck = 0;
+let restoringConnection = true;
 const showSecret = ref(false);
 const redirectUri = ref("");
 const callback = ref("");
@@ -65,13 +70,13 @@ function saveBackupFolder() {
 
 watch(status, (next) => {
   if (next === "connected") {
-    void backupConfiguration();
+    if (!restoringConnection) void backupConfiguration();
   } else {
     backupRequested = false;
     backupPath.value = "";
     backupError.value = "";
   }
-});
+}, { flush: "sync" });
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return;
@@ -89,10 +94,16 @@ async function run(action: () => Promise<void>) {
 async function start() {
   await run(async () => {
     saveBackupFolder();
-    await invoke(useCallback.value ? "baidu_start_auth" : "baidu_start_device_auth", {
-      appKey: appKey.value,
-      secretKey: secretKey.value,
-    });
+    try {
+      await invoke(useCallback.value ? "baidu_start_auth" : "baidu_start_device_auth", {
+        appKey: appKey.value,
+        secretKey: secretKey.value,
+      });
+    } catch (error) {
+      await refreshStatus();
+      if (savedAppKey.value === appKey.value.trim()) secretKey.value = "";
+      throw error;
+    }
     secretKey.value = "";
     showSecret.value = false;
     await refreshStatus();
@@ -112,40 +123,55 @@ async function finish() {
   });
 }
 
-async function reset() {
+async function reset(forget = false) {
   await run(async () => {
-    await invoke("baidu_reset_auth");
+    const clear = forget || status.value === "connected";
+    await invoke("baidu_reset_auth", { forget: clear });
+    if (clear) appKey.value = "";
     callback.value = "";
     secretKey.value = "";
     showSecret.value = false;
     status.value = "idle";
     userCode.value = null;
+    await refreshStatus();
   });
 }
 
 async function refreshStatus() {
   const snapshot = await invoke<AuthSnapshot>("baidu_auth_status");
+  const enteringIdle = status.value !== "idle" || savedAppKey.value !== snapshot.saved_app_key;
   status.value = snapshot.status;
   userCode.value = snapshot.user_code;
-  if (snapshot.error) errorMessage.value = snapshot.error;
+  savedAppKey.value = snapshot.saved_app_key;
+  errorMessage.value = snapshot.error ?? "";
   if (snapshot.status === "connected") {
     callback.value = "";
     appKey.value = "";
-    errorMessage.value = "";
+    nextConnectedCheck = Date.now() + 30_000;
+  } else if (snapshot.status === "idle" && enteringIdle && snapshot.saved_app_key) {
+    appKey.value = snapshot.saved_app_key;
+    useCallback.value = snapshot.saved_callback_mode;
   }
+
 }
 
 onMounted(() => {
   void run(async () => {
     redirectUri.value = await invoke<string>("baidu_redirect_uri");
-    await refreshStatus();
+    try {
+      await refreshStatus();
+    } finally {
+      restoringConnection = false;
+    }
   });
   statusTimer = setInterval(async () => {
-    if (status.value !== "pending" || busy.value || document.hidden || refreshing) return;
+    if (busy.value || document.hidden || refreshing) return;
+    if (status.value !== "pending" &&
+        (status.value !== "connected" || Date.now() < nextConnectedCheck)) return;
     refreshing = true;
     try {
       if (userCode.value) await invoke("baidu_poll_device_auth");
-      if (!busy.value && status.value === "pending") await refreshStatus();
+      if (!busy.value) await refreshStatus();
     } catch {
       errorMessage.value = "无法读取授权状态，请重试。";
     } finally {
@@ -216,7 +242,8 @@ onUnmounted(() => clearInterval(statusTimer));
             <div class="field">
               <LockKeyhole :size="18" class="field-icon" aria-hidden="true" />
               <input id="secret-key" v-model="secretKey" :type="showSecret ? 'text' : 'password'"
-                placeholder="输入 Secret Key" required autocomplete="off" autocapitalize="off" spellcheck="false" />
+                :placeholder="savedAppKey === appKey.trim() ? '已保存在本机，留空沿用' : '输入 Secret Key'"
+                :required="savedAppKey !== appKey.trim()" autocomplete="off" autocapitalize="off" spellcheck="false" />
               <button class="icon-button" type="button" aria-label="显示 Secret Key"
                 :aria-pressed="showSecret" @click="showSecret = !showSecret">
                 <EyeOff v-if="showSecret" :size="18" aria-hidden="true" />
@@ -247,6 +274,8 @@ onUnmounted(() => clearInterval(statusTimer));
               <ArrowUpRight v-else :size="19" aria-hidden="true" />
             </button>
           </form>
+          <button v-if="savedAppKey" class="secondary" type="button" :disabled="busy"
+            @click="reset(true)">清除已保存的密钥</button>
         </template>
 
         <template v-else-if="status === 'pending'">
@@ -281,13 +310,13 @@ onUnmounted(() => clearInterval(statusTimer));
             </form>
           </details>
           </template>
-          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">取消授权</button>
+          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">取消授权</button>
         </template>
 
         <template v-else>
           <div class="success-icon"><Check :size="29" aria-hidden="true" /></div>
           <h1 id="auth-heading">百度网盘已连接</h1>
-          <p class="section-description">本次授权在应用进程退出后结束。</p>
+          <p class="section-description">{{ mobile ? "授权已保存在本机，下次打开会自动恢复。" : "本次授权在应用进程退出后结束。" }}</p>
           <div role="status">
             <p v-if="backupRunning">正在上传配置备份…</p>
             <p v-else-if="backupPath">配置已备份到 {{ backupPath }}</p>
@@ -301,7 +330,7 @@ onUnmounted(() => clearInterval(statusTimer));
             <button class="secondary" :disabled="backupRunning" type="submit">备份配置</button>
           </form>
           <FileBackup :folder="savedBackupFolder" />
-          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset">断开连接</button>
+          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">断开连接</button>
         </template>
 
         <div v-if="errorMessage" class="error" role="alert">
@@ -309,7 +338,7 @@ onUnmounted(() => clearInterval(statusTimer));
         </div>
         <p v-if="status !== 'connected'" class="session-note">
           <LockKeyhole :size="15" aria-hidden="true" />
-          凭据仅保留在本次应用会话中
+          {{ mobile ? "密钥和令牌加密保存在本机" : "凭据仅保留在本次应用会话中" }}
         </p>
         <BackupPermissions />
       </section>

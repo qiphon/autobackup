@@ -53,6 +53,11 @@ class BackupSaveArgs {
     lateinit var name: String
 }
 
+@InvokeArg
+class BaiduAuthArgs {
+    var value: String? = null
+}
+
 @TauriPlugin(permissions = [
     Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
@@ -60,6 +65,28 @@ class BackupSaveArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    private val baiduAuthStore by lazy { BaiduAuthStore(host.applicationContext) }
+
+    @Command
+    fun readBaiduAuth(invoke: Invoke) {
+        try {
+            val value = baiduAuthStore.read()
+            invoke.resolve(JSObject().apply { if (value != null) put("value", value) })
+        } catch (_: Exception) {
+            invoke.reject("无法读取安全凭据")
+        }
+    }
+
+    @Command
+    fun writeBaiduAuth(invoke: Invoke) {
+        try {
+            baiduAuthStore.write(invoke.parseArgs(BaiduAuthArgs::class.java).value)
+            invoke.resolve(JSObject())
+        } catch (_: Exception) {
+            invoke.reject("无法更新安全凭据")
+        }
+    }
+
     private val backupWorker = Executors.newSingleThreadExecutor()
     private val backupSources = mutableListOf<Uri>()
 
