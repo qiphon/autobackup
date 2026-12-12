@@ -1,0 +1,261 @@
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
+use tauri::{AppHandle, Manager};
+
+const REPOSITORY: &str = "https://github.com/qiphon/autobackup";
+const API: &str = "https://api.github.com/repos/qiphon/autobackup/releases?per_page=50";
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    body: Option<String>,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    digest: Option<String>,
+    state: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Update {
+    tag: String,
+    build: String,
+    size: u64,
+    #[serde(skip)]
+    name: String,
+    #[serde(skip)]
+    digest: String,
+}
+
+#[derive(Default)]
+pub struct Updater(tokio::sync::Mutex<Option<Update>>);
+
+fn package() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("android", "aarch64") => Some("autobackup-android-arm64-debug.apk"),
+        ("windows", "x86_64") => Some("autobackup-windows-x64.exe"),
+        ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.dmg"),
+        ("linux", "x86_64") if std::path::Path::new("/etc/debian_version").exists() => {
+            Some("autobackup-linux-x64.deb")
+        }
+        ("linux", "x86_64") if std::path::Path::new("/etc/redhat-release").exists() => {
+            Some("autobackup-linux-x64.rpm")
+        }
+        ("linux", "x86_64") => Some("autobackup-linux-x64.AppImage"),
+        _ => None,
+    }
+}
+
+fn latest(releases: Vec<Release>, package: &str, installed: u64) -> Option<Update> {
+    releases
+        .into_iter()
+        .filter_map(|release| {
+            if release.draft
+                || !release.tag_name.starts_with('v')
+                || !release
+                    .tag_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            {
+                return None;
+            }
+            let prefix = format!("{REPOSITORY}/actions/runs/");
+            let build = release
+                .body?
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(&prefix)?.parse::<u64>().ok())?;
+            if build <= installed {
+                return None;
+            }
+            let asset = release
+                .assets
+                .into_iter()
+                .find(|a| a.name == package && a.state == "uploaded" && a.size > 0)?;
+            let digest = asset.digest?.strip_prefix("sha256:")?.to_owned();
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some((
+                build,
+                Update {
+                    tag: release.tag_name,
+                    build: build.to_string(),
+                    size: asset.size,
+                    name: asset.name,
+                    digest,
+                },
+            ))
+        })
+        .max_by_key(|(build, _)| *build)
+        .map(|(_, update)| update)
+}
+
+fn client(timeout: u64) -> Result<Client, String> {
+    Client::builder()
+        .user_agent("AutoBackup-updater")
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout))
+        .build()
+        .map_err(|_| "无法启动更新检查。".into())
+}
+
+#[tauri::command]
+pub async fn check_update(state: tauri::State<'_, Updater>) -> Result<Option<Update>, String> {
+    let Some(package) = package() else {
+        return Ok(None);
+    };
+    let mut pending = state.0.lock().await;
+    let installed = option_env!("GITHUB_RUN_ID")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let update = tauri::async_runtime::spawn_blocking(move || {
+        let releases = client(25)?
+            .get(API)
+            .send()
+            .and_then(|res| res.error_for_status())
+            .and_then(|res| res.json::<Vec<Release>>())
+            .map_err(|_| "无法检查 GitHub 更新，请稍后重试。".to_string())?;
+        Ok::<_, String>(latest(releases, package, installed))
+    })
+    .await
+    .map_err(|_| "检查更新中断。")??;
+    *pending = update.clone();
+    Ok(update)
+}
+
+fn fetch(update: &Update, directory: PathBuf) -> Result<PathBuf, String> {
+    let url = format!(
+        "{REPOSITORY}/releases/download/{}/{}",
+        update.tag, update.name
+    );
+    let mut response = client(3600)?
+        .get(url)
+        .send()
+        .and_then(|res| res.error_for_status())
+        .map_err(|_| "安装包下载失败，请检查网络。")?;
+    std::fs::create_dir_all(&directory).map_err(|_| "无法创建更新目录。")?;
+    let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建更新文件。")?;
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        let count = response
+            .read(&mut buffer)
+            .map_err(|_| "下载中断，请重新下载。")?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > update.size {
+            return Err("安装包大小异常。".into());
+        }
+        hash.update(&buffer[..count]);
+        temp.write_all(&buffer[..count])
+            .map_err(|_| "无法写入安装包，请检查剩余空间。")?;
+    }
+    if total != update.size || format!("{:x}", hash.finalize()) != update.digest {
+        return Err("安装包校验失败，请重新下载。".into());
+    }
+    let path = directory.join(&update.name);
+    temp.persist(&path).map_err(|_| "保存安装包失败。")?;
+    Ok(path)
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    state: tauri::State<'_, Updater>,
+    build: String,
+) -> Result<String, String> {
+    let pending = state.0.lock().await;
+    let update = pending
+        .as_ref()
+        .filter(|u| u.build == build)
+        .cloned()
+        .ok_or("请重新检查更新。")?;
+    let directory = app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| "无法定位更新目录。")?
+        .join("updates");
+    let path = tauri::async_runtime::spawn_blocking(move || fetch(&update, directory))
+        .await
+        .map_err(|_| "下载更新中断。")??;
+    #[cfg(target_os = "android")]
+    {
+        let result: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async("installUpdate", serde_json::json!({"path": path}))
+            .await
+            .map_err(|_| "无法启动系统安装器，请检查安装权限。")?;
+        return Ok(result["message"]
+            .as_str()
+            .unwrap_or("已打开安装器。")
+            .to_owned());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        #[cfg(target_os = "linux")]
+        if path.extension().is_some_and(|ext| ext == "AppImage") {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| "无法设置运行权限。")?;
+            app.opener()
+                .reveal_item_in_dir(&path)
+                .map_err(|_| "无法打开更新目录。")?;
+            return Ok("已定位新版 AppImage，请替换旧文件。".into());
+        }
+        app.opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| "打开安装包失败。")?;
+        Ok("已打开安装包，请按系统提示完成升级。".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(build: u64) -> Release {
+        Release {
+            tag_name: format!("v0.1.0-preview.{build}"),
+            draft: false,
+            body: Some(format!("Build: {REPOSITORY}/actions/runs/{build}")),
+            assets: vec![Asset {
+                name: "app.apk".into(),
+                state: "uploaded".into(),
+                size: 45,
+                digest: Some(format!("sha256:{}", "b".repeat(64))),
+            }],
+        }
+    }
+
+    #[test]
+    fn selects_newest_complete_matching_build() {
+        let mut draft = release(40);
+        draft.draft = true;
+        let mut incomplete = release(41);
+        incomplete.assets[0].digest = None;
+        let found = latest(
+            vec![draft, incomplete, release(28), release(27)],
+            "app.apk",
+            26,
+        )
+        .unwrap();
+        assert_eq!(found.build, "28");
+        assert!(latest(vec![release(28)], "app.apk", 28).is_none());
+        assert!(latest(vec![release(29)], "other.apk", 28).is_none());
+    }
+}

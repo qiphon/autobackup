@@ -4,6 +4,7 @@ import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
 import BrowserTab from "./BrowserTab.vue";
+import UpdatePrompt from "./UpdatePrompt.vue";
 import { onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
@@ -199,6 +200,7 @@ onUnmounted(() => clearInterval(statusTimer));
       <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
       <button type="button" :aria-current="page === 'browser' ? 'page' : undefined" @click="page = 'browser'">浏览器</button>
     </nav>
+    <UpdatePrompt />
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">

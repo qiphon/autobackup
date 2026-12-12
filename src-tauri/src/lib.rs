@@ -7,6 +7,7 @@ mod file_backup;
 mod lan;
 mod lan_sharing;
 mod permissions;
+mod update;
 
 #[tauri::command]
 fn supports_file_backup() -> bool {
@@ -22,12 +23,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(baidu_auth::AuthSession::default())
         .manage(browser::BrowserDownloads::default())
+        .manage(update::Updater::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
             browser::open_browser,
+            update::check_update,
+            update::install_update,
             browser::browser_downloads,
             baidu_auth::baidu_redirect_uri,
             baidu_auth::baidu_start_auth,

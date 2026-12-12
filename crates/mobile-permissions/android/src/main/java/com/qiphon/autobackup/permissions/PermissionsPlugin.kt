@@ -66,6 +66,11 @@ class BaiduAuthArgs {
 }
 
 @InvokeArg
+class InstallArgs {
+    lateinit var path: String
+}
+
+@InvokeArg
 class BrowserArgs {
     lateinit var url: String
     lateinit var downloads: Channel
@@ -78,6 +83,53 @@ class BrowserArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    @Command
+    fun installUpdate(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                val file = File(invoke.parseArgs(InstallArgs::class.java).path).canonicalFile
+                check(file.parentFile == File(host.cacheDir, "updates").canonicalFile)
+                val manager = host.packageManager
+                @Suppress("DEPRECATION")
+                val archive = checkNotNull(manager.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES))
+                @Suppress("DEPRECATION")
+                val current = manager.getPackageInfo(host.packageName, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                val matches = archive.packageName == host.packageName &&
+                    archive.versionCode > current.versionCode &&
+                    !archive.signatures.isNullOrEmpty() &&
+                    archive.signatures.contentEquals(current.signatures)
+                if (!matches) {
+                    invoke.resolve(JSObject().apply { put("message", "安装包签名或版本不匹配，无法覆盖安装。") })
+                    return@runOnUiThread
+                }
+                if (Build.VERSION.SDK_INT >= 26 && !manager.canRequestPackageInstalls()) {
+                    startActivityForResult(invoke, Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + host.packageName)), "installPermissionResult")
+                    return@runOnUiThread
+                }
+                val uri = androidx.core.content.FileProvider.getUriForFile(host,
+                    host.packageName + ".fileprovider", file)
+                host.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                })
+                invoke.resolve(JSObject().apply { put("message", "请在系统安装界面确认升级。") })
+            } catch (_: Exception) {
+                invoke.reject("无法打开安装器")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun installPermissionResult(invoke: Invoke, result: ActivityResult) {
+        if (Build.VERSION.SDK_INT >= 26 && !host.packageManager.canRequestPackageInstalls()) {
+            invoke.resolve(JSObject().apply { put("message", "未授予安装权限，已取消升级。") })
+        } else {
+            installUpdate(invoke)
+        }
+    }
+
     @Command
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)

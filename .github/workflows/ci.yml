@@ -50,6 +50,18 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
       - run: npm ci
+      - name: Restore stable Android preview signing key
+        if: github.event_name != 'pull_request'
+        env:
+          PREVIEW_KEY: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$PREVIEW_KEY" ]; then
+            mkdir -p "$HOME/.android"
+            umask 077
+            printf '%s' "$PREVIEW_KEY" | base64 --decode > "$HOME/.android/debug.keystore"
+          else
+            echo "::warning::Configure ANDROID_DEBUG_KEYSTORE_BASE64 for upgrades across preview builds"
+          fi
       - run: npm run tauri android build -- --debug --apk --aab --target aarch64
       - uses: actions/upload-artifact@v6
         with:

@@ -17,6 +17,7 @@ baidu-netdisk = { path = "../crates/baidu-netdisk" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tempfile = "3"
 percent-encoding = "2"
+sha2 = "0.10"
 autobackup-lan = { path = "../crates/lan-transfer" }
 tokio = { version = "1", features = ["sync"] }
 serde = { version = "1", features = ["derive"] }
