@@ -1,5 +1,7 @@
 mod auth_storage;
 mod baidu_auth;
+mod browser;
+mod browser_download;
 mod config_backup;
 mod file_backup;
 mod lan;
@@ -14,11 +16,14 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .manage(baidu_auth::AuthSession::default())
+        .manage(browser::BrowserDownloads::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
+            browser::open_browser,
+            browser::browser_downloads,
             baidu_auth::baidu_redirect_uri,
             baidu_auth::baidu_start_auth,
             baidu_auth::baidu_finish_auth,

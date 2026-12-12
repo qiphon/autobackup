@@ -8,6 +8,16 @@ private struct AuthorizationPageArgs: Decodable {
     let url: URL
 }
 
+private struct BrowserSaveArgs: Decodable {
+    let path: String
+    let name: String
+}
+
+private struct BrowserArgs: Decodable {
+    let url: URL
+    let downloads: Channel
+}
+
 private struct BaiduAuthArgs: Decodable {
     let value: String?
 }
@@ -66,6 +76,53 @@ final class PermissionsPlugin: Plugin {
             else { invoke.reject("无法更新安全凭据") }
         } catch {
             invoke.reject("无法更新安全凭据")
+        }
+    }
+
+    @objc func openBrowser(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(BrowserArgs.self)
+            DispatchQueue.main.async {
+                guard let host = self.manager.viewController, host.presentedViewController == nil else {
+                    invoke.reject("无法显示浏览器")
+                    return
+                }
+                host.present(BrowserViewController(address: args.url, downloads: args.downloads),
+                             animated: true) { invoke.resolve([:]) }
+            }
+        } catch {
+            invoke.reject("无法打开浏览器")
+        }
+    }
+
+    private let downloadQueue = DispatchQueue(label: "com.qiphon.autobackup.downloads")
+
+    @objc func saveBrowserDownload(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(BrowserSaveArgs.self)
+            downloadQueue.async {
+                do {
+                    let files = FileManager.default
+                    let directory = try files.url(for: .documentDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+                        .appendingPathComponent("Downloads", isDirectory: true)
+                    try files.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let source = URL(fileURLWithPath: args.path)
+                    for index in 0..<1000 {
+                        let name = index == 0 ? args.name : "\(index)-\(args.name)"
+                        let destination = directory.appendingPathComponent(name)
+                        if files.fileExists(atPath: destination.path) { continue }
+                        try files.moveItem(at: source, to: destination)
+                        invoke.resolve(["location": "Downloads/\(name)", "name": name])
+                        return
+                    }
+                    invoke.reject("下载目录中有太多同名文件")
+                } catch {
+                    invoke.reject("无法保存到下载目录")
+                }
+            }
+        } catch {
+            invoke.reject("无法读取下载文件")
         }
     }
 

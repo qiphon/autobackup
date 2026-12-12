@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
+import BrowserTab from "./BrowserTab.vue";
 import { onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
@@ -13,7 +14,7 @@ type AuthStatus = "idle" | "pending" | "connected";
 type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null; saved_callback_mode: boolean };
 
 const status = ref<AuthStatus>("idle");
-const page = ref<"backup" | "lan">("backup");
+const page = ref<"backup" | "lan" | "browser">("backup");
 const appKey = ref("");
 const secretKey = ref("");
 const savedAppKey = ref<string | null>(null);
@@ -196,8 +197,10 @@ onUnmounted(() => clearInterval(statusTimer));
     <nav class="app-navigation" aria-label="应用功能">
       <button type="button" :aria-current="page === 'backup' ? 'page' : undefined" @click="page = 'backup'">相册备份</button>
       <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
+      <button type="button" :aria-current="page === 'browser' ? 'page' : undefined" @click="page = 'browser'">浏览器</button>
     </nav>
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
+    <BrowserTab v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <aside class="intro" aria-label="备份目的地">
         <div class="artwork" aria-hidden="true">

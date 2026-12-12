@@ -3,6 +3,17 @@ package com.qiphon.autobackup.permissions
 import android.Manifest.permission
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.Dialog
+import android.content.ContentValues
+import android.os.Environment
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import app.tauri.plugin.Channel
 import android.app.PendingIntent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -58,6 +69,12 @@ class BaiduAuthArgs {
     var value: String? = null
 }
 
+@InvokeArg
+class BrowserArgs {
+    lateinit var url: String
+    lateinit var downloads: Channel
+}
+
 @TauriPlugin(permissions = [
     Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
@@ -65,6 +82,94 @@ class BaiduAuthArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    @Command
+    fun openBrowser(invoke: Invoke) {
+        val args = invoke.parseArgs(BrowserArgs::class.java)
+        host.runOnUiThread {
+            val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
+            val web = WebView(host)
+            web.settings.javaScriptEnabled = true
+            web.settings.domStorageEnabled = true
+            web.settings.allowFileAccess = false
+            web.settings.allowContentAccess = false
+            web.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    return request.url.scheme !in setOf("http", "https")
+                }
+            }
+            web.setDownloadListener { url, agent, disposition, mime, _ ->
+                args.downloads.send(JSObject().apply {
+                    put("url", url)
+                    put("user_agent", agent)
+                    put("cookie", CookieManager.getInstance().getCookie(url))
+                    put("name", URLUtil.guessFileName(url, disposition, mime))
+                })
+                android.widget.Toast.makeText(host, "下载任务已提交，返回浏览器标签可查看状态", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            val toolbar = LinearLayout(host).apply {
+                addView(Button(host).apply { text = "后退"; setOnClickListener { if (web.canGoBack()) web.goBack() } })
+                addView(Button(host).apply { text = "刷新"; setOnClickListener { web.reload() } })
+                addView(Button(host).apply { text = "关闭"; setOnClickListener { dialog.dismiss() } })
+            }
+            val layout = LinearLayout(host).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(toolbar)
+                addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+            }
+            dialog.setContentView(layout)
+            dialog.setOnDismissListener {
+                layout.removeView(web)
+                web.stopLoading()
+                web.destroy()
+            }
+            dialog.show()
+            web.loadUrl(args.url)
+            invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun saveBrowserDownload(invoke: Invoke) = backupWork(invoke) {
+        val args = invoke.parseArgs(BackupSaveArgs::class.java)
+        val source = File(args.path)
+        val location = if (Build.VERSION.SDK_INT >= 29) {
+            val resolver = host.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, args.name)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+            try {
+                source.inputStream().use { input ->
+                    checkNotNull(resolver.openOutputStream(uri)).use { output -> input.copyTo(output) }
+                }
+                check(resolver.update(uri, ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }, null, null) == 1)
+                val savedName = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
+                    ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null } ?: args.name
+                "Download/$savedName"
+            } catch (error: Exception) {
+                resolver.delete(uri, null, null)
+                throw error
+            }
+        } else {
+            val directory = checkNotNull(host.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
+            val destination = (0 until 1000).asSequence()
+                .map { index -> File(directory, if (index == 0) args.name else "$index-${args.name}") }
+                .first { it.createNewFile() }
+            try {
+                source.inputStream().use { input -> destination.outputStream().use { output -> input.copyTo(output) } }
+            } catch (error: Exception) {
+                destination.delete()
+                throw error
+            }
+            destination.absolutePath
+        }
+        invoke.resolve(JSObject().apply { put("location", location) })
+    }
+
     private val baiduAuthStore by lazy { BaiduAuthStore(host.applicationContext) }
 
     @Command
