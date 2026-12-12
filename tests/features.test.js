@@ -21,7 +21,7 @@ const device = { name: "电脑", ip: "192.168.1.2", port: 8080 };
 beforeEach(() => {
   localStorage.clear();
   responses = {
-    baidu_auth_status: idle, baidu_redirect_uri: "http://127.0.0.1:8787/oauth/callback",
+    baidu_auth_status: idle,
     backup_permissions: null, supports_file_backup: true,
     check_update: null, browser_downloads: [], lan_status: null, lan_history: [],
     lan_sharing_status: { enabled: false, devices: [], connections: [], clipboard: null },
@@ -82,16 +82,17 @@ it("已保存密钥允许留空重用，用户可清除", async () => {
   expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: true });
 });
 
-it.each([true, false])("完成授权后只上传一次配置，回调模式 %s", async callback => {
+it.each([true, false])("新旧凭据均通过设备码连接，旧回调设置 %s", async legacy => {
+  if (legacy) responses.baidu_auth_status = { ...idle, saved_app_key: "demo", saved_callback_mode: true };
   const view = await render(App);
   await view.get("#app-key").setValue("demo");
-  await view.get("#secret-key").setValue("secret");
-  await view.get('input[type=checkbox]').setValue(callback);
+  if (!legacy) await view.get("#secret-key").setValue("secret");
+  expect(view.text()).not.toContain("使用本机回调授权");
   responses.baidu_auth_status = connected;
   await view.get("form").trigger("submit");
   await flushPromises();
-  expect(invoke).toHaveBeenCalledWith(callback ? "baidu_start_auth" : "baidu_start_device_auth",
-    { appKey: "demo", secretKey: "secret" });
+  expect(invoke).toHaveBeenCalledWith("baidu_start_device_auth",
+    { appKey: "demo", secretKey: legacy ? "" : "secret" });
   expect(invoke.mock.calls.filter(([cmd]) => cmd === "backup_configuration"))
     .toEqual([["backup_configuration", { folder: "AutoBackup" }]]);
   expect(view.text()).toContain("配置已备份");

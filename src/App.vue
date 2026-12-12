@@ -8,12 +8,12 @@ import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
-  ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
-  Eye, EyeOff, Image, KeyRound, Link, LoaderCircle, LockKeyhole, Video,
+  ArrowUpRight, Check, CircleAlert, CloudUpload,
+  Eye, EyeOff, Image, KeyRound, LoaderCircle, LockKeyhole, Video,
 } from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
-type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null; saved_callback_mode: boolean };
+type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null };
 
 const status = ref<AuthStatus>("idle");
 const settingsOpen = ref(false);
@@ -31,10 +31,7 @@ const savedAppKey = ref<string | null>(null);
 let nextConnectedCheck = 0;
 let restoringConnection = true;
 const showSecret = ref(false);
-const redirectUri = ref("");
-const callback = ref("");
 const userCode = ref<string | null>(null);
-const useCallback = ref(false);
 let refreshing = false;
 const busy = ref(false);
 const errorMessage = ref("");
@@ -104,7 +101,7 @@ async function start() {
   await run(async () => {
     saveBackupFolder();
     try {
-      await invoke(useCallback.value ? "baidu_start_auth" : "baidu_start_device_auth", {
+      await invoke("baidu_start_device_auth", {
         appKey: appKey.value,
         secretKey: secretKey.value,
       });
@@ -119,25 +116,11 @@ async function start() {
   });
 }
 
-async function finish() {
-  await run(async () => {
-    try {
-      await invoke("baidu_finish_auth", { callback: callback.value });
-      callback.value = "";
-      appKey.value = "";
-
-    } finally {
-      await refreshStatus();
-    }
-  });
-}
-
 async function reset(forget = false) {
   await run(async () => {
     const clear = forget || status.value === "connected";
     await invoke("baidu_reset_auth", { forget: clear });
     if (clear) appKey.value = "";
-    callback.value = "";
     secretKey.value = "";
     showSecret.value = false;
     status.value = "idle";
@@ -154,19 +137,16 @@ async function refreshStatus() {
   savedAppKey.value = snapshot.saved_app_key;
   errorMessage.value = snapshot.error ?? "";
   if (snapshot.status === "connected") {
-    callback.value = "";
     appKey.value = "";
     nextConnectedCheck = Date.now() + 30_000;
   } else if (snapshot.status === "idle" && enteringIdle && snapshot.saved_app_key) {
     appKey.value = snapshot.saved_app_key;
-    useCallback.value = snapshot.saved_callback_mode;
   }
 
 }
 
 onMounted(() => {
   void run(async () => {
-    redirectUri.value = await invoke<string>("baidu_redirect_uri");
     try {
       await refreshStatus();
     } finally {
@@ -274,18 +254,8 @@ onUnmounted(() => clearInterval(statusTimer));
             </div>
             <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。</p>
 
-            <label><input v-model="useCallback" type="checkbox" /> 使用本机回调授权</label>
-            <template v-if="useCallback">
-              <label for="redirect-uri">OAuth 回调地址</label>
-              <div class="field">
-                <Link :size="18" class="field-icon" aria-hidden="true" />
-                <input id="redirect-uri" :value="redirectUri" readonly aria-describedby="redirect-hint" />
-              </div>
-              <p id="redirect-hint" class="field-hint">在百度开放平台的安全设置中登记上面的固定地址。</p>
-            </template>
-
             <button class="primary" :disabled="busy">
-              {{ busy ? "正在处理…" : useCallback ? "打开百度授权" : "获取设备授权码" }}
+              {{ busy ? "正在处理…" : "获取设备授权码" }}
               <LoaderCircle v-if="busy" class="spin" :size="19" aria-hidden="true" />
               <ArrowUpRight v-else :size="19" aria-hidden="true" />
             </button>
@@ -303,28 +273,6 @@ onUnmounted(() => clearInterval(statusTimer));
             </div>
             <button class="primary" type="button" :disabled="busy"
               @click="run(async () => { await invoke('baidu_open_device_page'); })">打开百度授权页</button>
-          </template>
-          <template v-else>
-          <p class="section-description">在打开的百度授权页登录并同意授权。</p>
-          <div class="guidance">
-            <ArrowDown :size="19" aria-hidden="true" />
-            <p>页面显示已收到授权结果后，点击可拖动的「关闭浏览器」按钮，返回 AutoBackup 查看连接状态。</p>
-          </div>
-          <details class="fallback">
-            <summary>浏览器无法自动回调</summary>
-            <form class="auth-form" @submit.prevent="finish">
-              <label for="callback">粘贴从浏览器复制的完整回调网址</label>
-              <div class="field">
-                <Link :size="18" class="field-icon" aria-hidden="true" />
-                <input id="callback" v-model="callback" type="url" required
-                  autocomplete="off" autocapitalize="off" spellcheck="false" />
-              </div>
-              <button class="primary" :disabled="busy">
-                {{ busy ? "正在验证…" : "验证回调" }}
-                <ArrowRight :size="19" aria-hidden="true" />
-              </button>
-            </form>
-          </details>
           </template>
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">取消授权</button>
         </template>
@@ -503,8 +451,6 @@ label { display: block; margin: 15px 0 7px; font-size: 0.85rem; font-weight: 720
 .secondary { background: white; color: var(--green); border-color: var(--border); }
 .secondary:hover { background: #f4f9f5; }
 button:disabled { opacity: 0.62; cursor: wait; }
-.fallback { margin-top: 16px; color: var(--muted); font-size: 0.9rem; }
-.fallback summary { cursor: pointer; }
 .disconnect { margin-top: 22px; }
 .guidance, .error { gap: 9px; align-items: flex-start; padding: 12px; border-radius: 12px; font-size: 0.88rem; line-height: 1.5; }
 .guidance svg, .error svg, .session-note svg { flex: none; }
