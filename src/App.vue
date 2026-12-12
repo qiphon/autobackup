@@ -5,7 +5,7 @@ import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowDown, ArrowRight, ArrowUpRight, Check, CircleAlert, CloudUpload,
   Eye, EyeOff, Image, KeyRound, Link, LoaderCircle, LockKeyhole, Video,
@@ -15,6 +15,13 @@ type AuthStatus = "idle" | "pending" | "connected";
 type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null; saved_callback_mode: boolean };
 
 const status = ref<AuthStatus>("idle");
+const browserTab = ref<InstanceType<typeof BrowserTab>>();
+async function openBrowserTab() {
+  page.value = "browser";
+  await nextTick();
+  await browserTab.value?.openWindow();
+}
+
 const page = ref<"backup" | "lan" | "browser">("backup");
 const appKey = ref("");
 const secretKey = ref("");
@@ -198,11 +205,11 @@ onUnmounted(() => clearInterval(statusTimer));
     <nav class="app-navigation" aria-label="应用功能">
       <button type="button" :aria-current="page === 'backup' ? 'page' : undefined" @click="page = 'backup'">相册备份</button>
       <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
-      <button type="button" :aria-current="page === 'browser' ? 'page' : undefined" @click="page = 'browser'">浏览器</button>
+      <button type="button" :aria-current="page === 'browser' ? 'page' : undefined" @click="openBrowserTab">浏览器</button>
     </nav>
     <UpdatePrompt />
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
-    <BrowserTab v-if="page === 'browser'" />
+    <BrowserTab ref="browserTab" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <aside v-if="status !== 'connected'" class="intro" aria-label="备份目的地">
         <div class="artwork" aria-hidden="true">

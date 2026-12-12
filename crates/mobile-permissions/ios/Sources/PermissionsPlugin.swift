@@ -137,14 +137,14 @@ final class PermissionsPlugin: Plugin {
                 let browser = SFSafariViewController(url: args.url)
                 browser.dismissButtonStyle = .done
                 host.present(browser, animated: true) {
-                    let close = AuthorizationCloseButton(frame: CGRect(x: 0, y: 0, width: 116, height: 46))
+                    let close = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 116, height: 46))
                     close.browser = browser
                     close.setTitle("关闭浏览器", for: .normal)
                     close.backgroundColor = .systemBlue
                     close.layer.cornerRadius = 23
-                    close.addTarget(close, action: #selector(AuthorizationCloseButton.closePage), for: .touchUpInside)
+                    close.addTarget(close, action: #selector(BrowserExitButton.closePage), for: .touchUpInside)
                     close.addGestureRecognizer(UIPanGestureRecognizer(target: close,
-                        action: #selector(AuthorizationCloseButton.drag(_:))))
+                        action: #selector(BrowserExitButton.drag(_:))))
                     browser.view.addSubview(close)
                     let bounds = browser.view.safeAreaLayoutGuide.layoutFrame
                     close.center = CGPoint(x: bounds.maxX - 70, y: bounds.minY + 84)
@@ -246,8 +246,8 @@ public func initPlugin() -> Plugin {
     PermissionsPlugin()
 }
 
-private final class AuthorizationCloseButton: UIButton {
-    weak var browser: SFSafariViewController?
+final class BrowserExitButton: UIButton {
+    weak var browser: UIViewController?
 
     @objc func closePage() {
         browser?.dismiss(animated: true)

@@ -130,6 +130,52 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
+    private fun addFloatingExit(frame: android.widget.FrameLayout, dialog: Dialog, label: String) {
+        val close = Button(host).apply {
+            text = label
+            setOnClickListener { dialog.dismiss() }
+        }
+        frame.addView(close, android.widget.FrameLayout.LayoutParams(-2, -2))
+        val margin = 16 * host.resources.displayMetrics.density
+        val slop = android.view.ViewConfiguration.get(host).scaledTouchSlop
+        var startX = 0f
+        var startY = 0f
+        var originX = 0f
+        var originY = 0f
+        var moved = false
+        fun position(x: Float, y: Float) {
+            close.x = x.coerceIn(0f, (frame.width - close.width).coerceAtLeast(0).toFloat())
+            close.y = y.coerceIn(0f, (frame.height - close.height).coerceAtLeast(0).toFloat())
+        }
+        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (moved) position(close.x, close.y)
+            else position(frame.width - close.width - margin, margin * 3)
+        }
+        var dragging = false
+        close.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX
+                    startY = event.rawY
+                    originX = view.x
+                    originY = view.y
+                    dragging = false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - startX
+                    val dy = event.rawY - startY
+                    if (dragging || dx * dx + dy * dy > slop * slop) {
+                        dragging = true
+                        moved = true
+                        position(originX + dx, originY + dy)
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP -> if (!dragging) view.performClick()
+            }
+            true
+        }
+    }
+
     @Command
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
@@ -164,7 +210,10 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 addView(toolbar)
                 addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
             }
-            dialog.setContentView(layout)
+            val frame = android.widget.FrameLayout(host)
+            frame.addView(layout)
+            addFloatingExit(frame, dialog, "退出浏览器")
+            dialog.setContentView(frame)
             dialog.setOnDismissListener {
                 layout.removeView(web)
                 web.stopLoading()
@@ -440,49 +489,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 }
             }
             frame.addView(web)
-            val close = Button(host).apply {
-                text = "关闭浏览器"
-                setOnClickListener { dialog.dismiss() }
-            }
-            frame.addView(close, android.widget.FrameLayout.LayoutParams(-2, -2))
-            val margin = 16 * host.resources.displayMetrics.density
-            val slop = android.view.ViewConfiguration.get(host).scaledTouchSlop
-            var startX = 0f
-            var startY = 0f
-            var originX = 0f
-            var originY = 0f
-            var moved = false
-            fun position(x: Float, y: Float) {
-                close.x = x.coerceIn(0f, (frame.width - close.width).coerceAtLeast(0).toFloat())
-                close.y = y.coerceIn(0f, (frame.height - close.height).coerceAtLeast(0).toFloat())
-            }
-            frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                if (moved) position(close.x, close.y)
-                else position(frame.width - close.width - margin, margin * 3)
-            }
-            var dragging = false
-            close.setOnTouchListener { view, event ->
-                when (event.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> {
-                        startX = event.rawX
-                        startY = event.rawY
-                        originX = view.x
-                        originY = view.y
-                        dragging = false
-                    }
-                    android.view.MotionEvent.ACTION_MOVE -> {
-                        val dx = event.rawX - startX
-                        val dy = event.rawY - startY
-                        if (dragging || dx * dx + dy * dy > slop * slop) {
-                            dragging = true
-                            moved = true
-                            position(originX + dx, originY + dy)
-                        }
-                    }
-                    android.view.MotionEvent.ACTION_UP -> if (!dragging) view.performClick()
-                }
-                true
-            }
+            addFloatingExit(frame, dialog, "关闭浏览器")
             dialog.setContentView(frame)
             dialog.setOnDismissListener {
                 frame.removeView(web)

@@ -218,11 +218,23 @@ pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String>
             browser.set_focus().map_err(|_| "无法切换到浏览器。")?;
             return Ok(());
         }
+        let owner = app.clone();
         WebviewWindowBuilder::new(&app, "browser", WebviewUrl::External(url))
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
-            .on_navigation(allowed_url)
+            .initialization_script(include_str!("browser_exit.js"))
+            .on_navigation(move |url| {
+                if url.as_str() == "https://exit.autobackup.invalid/" {
+                    if let Some(browser) = owner.get_webview_window("browser") {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = browser.close();
+                        });
+                    }
+                    return false;
+                }
+                allowed_url(url)
+            })
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .on_download(|webview, event| {
                 if let DownloadEvent::Requested { url, destination } = event {

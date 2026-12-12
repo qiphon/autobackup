@@ -275,3 +275,14 @@ it("离线检查更新时不阻塞主界面", async () => {
   expect(view.find(".update").exists()).toBe(false);
   expect(view.find("#app-key").exists()).toBe(true);
 });
+
+it("浏览器标签在局域网旁，点击立即打开，退出后可重新打开输入的网址", async () => {
+  const view = await render(App);
+  expect(view.findAll("nav button").map(button => button.text()).slice(-2))
+    .toEqual(["局域网互传", "浏览器"]);
+  await click(view, "浏览器");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address: "https://www.baidu.com/" });
+  await view.get("#browser-address").setValue("example.org");
+  await click(view, "浏览器");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address: "example.org" });
+});

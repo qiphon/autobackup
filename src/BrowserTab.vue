@@ -35,6 +35,13 @@ async function open() {
     opening.value = false;
   }
 }
+
+async function openWindow() {
+  if (!address.value.trim()) address.value = "https://www.baidu.com/";
+  await open();
+}
+
+defineExpose({ openWindow });
 </script>
 
 <template>

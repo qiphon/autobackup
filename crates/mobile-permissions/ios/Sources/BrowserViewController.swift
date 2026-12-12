@@ -38,6 +38,17 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             layout.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
             toolbar.heightAnchor.constraint(equalToConstant: 44)
         ])
+        let exit = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 116, height: 46))
+        exit.browser = self
+        exit.setTitle("退出浏览器", for: .normal)
+        exit.backgroundColor = .systemBlue
+        exit.layer.cornerRadius = 23
+        exit.addTarget(exit, action: #selector(BrowserExitButton.closePage), for: .touchUpInside)
+        exit.addGestureRecognizer(UIPanGestureRecognizer(target: exit,
+            action: #selector(BrowserExitButton.drag(_:))))
+        exit.center = CGPoint(x: view.bounds.maxX - 74, y: view.bounds.midY)
+        exit.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin, .flexibleBottomMargin]
+        view.addSubview(exit)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.load(URLRequest(url: address))
