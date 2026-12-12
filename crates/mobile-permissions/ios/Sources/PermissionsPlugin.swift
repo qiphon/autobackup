@@ -136,7 +136,21 @@ final class PermissionsPlugin: Plugin {
                 }
                 let browser = SFSafariViewController(url: args.url)
                 browser.dismissButtonStyle = .done
-                host.present(browser, animated: true) { invoke.resolve([:]) }
+                host.present(browser, animated: true) {
+                    let close = AuthorizationCloseButton(frame: CGRect(x: 0, y: 0, width: 116, height: 46))
+                    close.browser = browser
+                    close.setTitle("关闭浏览器", for: .normal)
+                    close.backgroundColor = .systemBlue
+                    close.layer.cornerRadius = 23
+                    close.addTarget(close, action: #selector(AuthorizationCloseButton.closePage), for: .touchUpInside)
+                    close.addGestureRecognizer(UIPanGestureRecognizer(target: close,
+                        action: #selector(AuthorizationCloseButton.drag(_:))))
+                    browser.view.addSubview(close)
+                    let bounds = browser.view.safeAreaLayoutGuide.layoutFrame
+                    close.center = CGPoint(x: bounds.maxX - 70, y: bounds.minY + 84)
+                    close.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
+                    invoke.resolve([:])
+                }
             }
         } catch {
             invoke.reject("无法打开百度授权页")
@@ -230,4 +244,21 @@ final class PermissionsPlugin: Plugin {
 @_cdecl("init_plugin_autobackup_permissions")
 public func initPlugin() -> Plugin {
     PermissionsPlugin()
+}
+
+private final class AuthorizationCloseButton: UIButton {
+    weak var browser: SFSafariViewController?
+
+    @objc func closePage() {
+        browser?.dismiss(animated: true)
+    }
+
+    @objc func drag(_ gesture: UIPanGestureRecognizer) {
+        guard let container = superview else { return }
+        let delta = gesture.translation(in: container)
+        let area = container.safeAreaLayoutGuide.layoutFrame.insetBy(dx: bounds.width / 2, dy: bounds.height / 2)
+        center = CGPoint(x: min(area.maxX, max(area.minX, center.x + delta.x)),
+                         y: min(area.maxY, max(area.minY, center.y + delta.y)))
+        gesture.setTranslation(.zero, in: container)
+    }
 }

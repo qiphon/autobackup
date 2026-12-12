@@ -8,6 +8,11 @@ mod lan;
 mod lan_sharing;
 mod permissions;
 
+#[tauri::command]
+fn supports_file_backup() -> bool {
+    cfg!(target_os = "android")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -33,6 +38,7 @@ pub fn run() {
             baidu_auth::baidu_reset_auth,
             permissions::backup_permissions,
             config_backup::backup_configuration,
+            supports_file_backup,
             file_backup::list_file_backups,
             #[cfg(target_os = "android")]
             file_backup::android::select_backup_sources,

@@ -2,15 +2,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { onUnmounted, ref, watch } from "vue";
 
-type Scope = "images" | "videos" | "folder";
+type Scope = "images" | "videos" | "folder" | "files";
 type Source = { index: number; name: string };
 type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
 type BackupPage = { files: Backup[]; has_more: boolean };
 
 const props = defineProps<{ folder: string }>();
-const android = /Android/i.test(navigator.userAgent);
-const scope = ref<Scope>("images");
+const android = ref(false);
+void invoke<boolean>("supports_file_backup").then(value => { android.value = value; });
+const scope = ref<Scope>("files");
 const selected = ref<Source[]>([]);
 const files = ref<Backup[]>([]);
 const problems = ref<{ source: Source; message: string }[]>([]);
@@ -105,13 +106,20 @@ function download(file: Backup) {
       <div class="auth-form">
         <label for="file-backup-scope">备份范围</label>
         <select id="file-backup-scope" v-model="scope" :disabled="Boolean(active)">
+          <option value="files">自定义上传（可多选文件）</option>
           <option value="images">所有图片</option>
           <option value="videos">所有视频</option>
           <option value="folder">指定文件夹及子文件夹中的所有文件</option>
         </select>
         <button class="secondary" type="button" :disabled="Boolean(active)" @click="select">
-          {{ scope === "folder" ? "选择文件夹" : "扫描文件" }}
+          {{ scope === "files" ? "选择文件" : scope === "folder" ? "选择文件夹" : "扫描文件" }}
         </button>
+        <ul v-if="selected.length && scope === 'files'" class="backup-files">
+          <li v-for="(file, index) in selected" :key="file.index">
+            <span>{{ file.name }}</span>
+            <button type="button" class="secondary" @click="selected.splice(index, 1)">移除</button>
+          </li>
+        </ul>
         <button v-if="selected.length" class="primary" type="button" :disabled="Boolean(active)" @click="upload(selected)">
           备份 {{ selected.length }} 个文件
         </button>
@@ -142,7 +150,7 @@ function download(file: Backup) {
 </template>
 
 <style scoped>
-.file-backup { border-top: 1px solid currentColor; margin-top: 1.5rem; padding-top: 1.25rem; }
+.file-backup { margin-bottom: 1.5rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--border); }
 .file-backup h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
 .file-backup select { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 0.5rem; padding: 0.6rem; width: 100%; }
 .backup-files { list-style: none; margin: 0.75rem 0; padding: 0; }

@@ -14,9 +14,6 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import app.tauri.plugin.Channel
-import android.app.PendingIntent
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -31,7 +28,6 @@ import app.tauri.annotation.ActivityCallback
 import org.json.JSONArray
 import java.io.File
 import java.util.concurrent.Executors
-import androidx.browser.customtabs.CustomTabsIntent
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Command
 import app.tauri.annotation.Permission
@@ -208,6 +204,17 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun selectBackupSources(invoke: Invoke) {
         val mode = invoke.parseArgs(BackupSelectionArgs::class.java).mode
+        if (mode == "files") {
+            host.runOnUiThread {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                startActivityForResult(invoke, intent, "backupFilesResult")
+            }
+            return
+        }
         if (mode == "folder") {
             host.runOnUiThread {
                 startActivityForResult(invoke, Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), "backupFolderResult")
@@ -237,6 +244,31 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
                     sources.add(uri to (cursor.getString(1) ?: "media"))
                 }
+            }
+            resolveBackupSources(invoke, sources)
+        }
+    }
+
+    @ActivityCallback
+    fun backupFilesResult(invoke: Invoke, result: ActivityResult) {
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            invoke.resolve(JSObject().apply { put("cancelled", true) })
+            return
+        }
+        backupWork(invoke) {
+            val uris = linkedSetOf<Uri>()
+            data.data?.let { uris.add(it) }
+            data.clipData?.let { clip ->
+                for (index in 0 until clip.itemCount) {
+                    clip.getItemAt(index).uri?.let { uris.add(it) }
+                }
+            }
+            val column = android.provider.OpenableColumns.DISPLAY_NAME
+            val sources = uris.filter { it.scheme == "content" }.map { uri ->
+                val name = host.contentResolver.query(uri, arrayOf(column), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                uri to (name ?: "file")
             }
             resolveBackupSources(invoke, sources)
         }
@@ -339,28 +371,75 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     @Command
     fun openAuthorizationPage(invoke: Invoke) {
+        val address = invoke.parseArgs(AuthorizationPageArgs::class.java).url
         host.runOnUiThread {
-            try {
-                val args = invoke.parseArgs(AuthorizationPageArgs::class.java)
-                val returnIntent = Intent(host, host.javaClass)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                val returnToApp = PendingIntent.getActivity(host, 0, returnIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                val tabs = CustomTabsIntent.Builder()
-                    .setShowTitle(true)
-                    .addMenuItem("关闭授权页并返回 AutoBackup", returnToApp)
-                host.getDrawable(android.R.drawable.ic_menu_revert)?.let { drawable ->
-                    val size = (24 * host.resources.displayMetrics.density).toInt().coerceAtLeast(1)
-                    val icon = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                    drawable.setBounds(0, 0, size, size)
-                    drawable.draw(Canvas(icon))
-                    tabs.setActionButton(icon, "关闭授权页并返回 AutoBackup", returnToApp, true)
+            val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
+            val frame = android.widget.FrameLayout(host)
+            val web = WebView(host)
+            web.settings.javaScriptEnabled = true
+            web.settings.domStorageEnabled = true
+            web.settings.allowFileAccess = false
+            web.settings.allowContentAccess = false
+            web.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val uri = request.url
+                    return uri.scheme != "https" &&
+                        !(uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == 8787)
                 }
-                tabs.build().launchUrl(host, Uri.parse(args.url))
-                invoke.resolve(JSObject())
-            } catch (_: Exception) {
-                invoke.reject("无法打开百度授权页")
             }
+            frame.addView(web)
+            val close = Button(host).apply {
+                text = "关闭浏览器"
+                setOnClickListener { dialog.dismiss() }
+            }
+            frame.addView(close, android.widget.FrameLayout.LayoutParams(-2, -2))
+            val margin = 16 * host.resources.displayMetrics.density
+            val slop = android.view.ViewConfiguration.get(host).scaledTouchSlop
+            var startX = 0f
+            var startY = 0f
+            var originX = 0f
+            var originY = 0f
+            var moved = false
+            fun position(x: Float, y: Float) {
+                close.x = x.coerceIn(0f, (frame.width - close.width).coerceAtLeast(0).toFloat())
+                close.y = y.coerceIn(0f, (frame.height - close.height).coerceAtLeast(0).toFloat())
+            }
+            frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (moved) position(close.x, close.y)
+                else position(frame.width - close.width - margin, margin * 3)
+            }
+            var dragging = false
+            close.setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        startX = event.rawX
+                        startY = event.rawY
+                        originX = view.x
+                        originY = view.y
+                        dragging = false
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - startX
+                        val dy = event.rawY - startY
+                        if (dragging || dx * dx + dy * dy > slop * slop) {
+                            dragging = true
+                            moved = true
+                            position(originX + dx, originY + dy)
+                        }
+                    }
+                    android.view.MotionEvent.ACTION_UP -> if (!dragging) view.performClick()
+                }
+                true
+            }
+            dialog.setContentView(frame)
+            dialog.setOnDismissListener {
+                frame.removeView(web)
+                web.stopLoading()
+                web.destroy()
+            }
+            dialog.show()
+            web.loadUrl(address)
+            invoke.resolve(JSObject())
         }
     }
 

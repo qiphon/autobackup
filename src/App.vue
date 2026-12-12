@@ -202,7 +202,7 @@ onUnmounted(() => clearInterval(statusTimer));
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
-      <aside class="intro" aria-label="备份目的地">
+      <aside v-if="status !== 'connected'" class="intro" aria-label="备份目的地">
         <div class="artwork" aria-hidden="true">
           <div class="orbit orbit-outer"></div>
           <div class="orbit orbit-inner"></div>
@@ -217,13 +217,13 @@ onUnmounted(() => clearInterval(statusTimer));
       </aside>
 
       <section class="auth" aria-labelledby="auth-heading" :aria-busy="busy">
-        <ol class="steps" aria-label="连接步骤">
+        <ol v-if="status !== 'connected'" class="steps" aria-label="连接步骤">
           <li :aria-current="status === 'idle' ? 'step' : undefined" :class="{ done: status !== 'idle' }">
             <span v-if="status === 'idle'">1</span><span v-else><Check :size="13" aria-hidden="true" /></span>
             应用配置
           </li>
-          <li :aria-current="status === 'pending' ? 'step' : undefined" :class="{ done: status === 'connected' }">
-            <span v-if="status !== 'connected'">2</span><span v-else><Check :size="13" aria-hidden="true" /></span>
+          <li :aria-current="status === 'pending' ? 'step' : undefined">
+            <span>2</span>
             账号授权
           </li>
         </ol>
@@ -282,7 +282,7 @@ onUnmounted(() => clearInterval(statusTimer));
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
           <template v-if="userCode">
-            <p class="section-description">把下面的设备码填到百度授权页，完成后点击授权页工具栏的关闭或完成按钮，返回 AutoBackup。</p>
+            <p class="section-description">把下面的设备码填到百度授权页，完成后点击授权页可拖动的「关闭浏览器」按钮，返回 AutoBackup。</p>
             <div class="guidance">
               <strong aria-label="设备授权码">{{ userCode }}</strong>
             </div>
@@ -293,7 +293,7 @@ onUnmounted(() => clearInterval(statusTimer));
           <p class="section-description">在打开的百度授权页登录并同意授权。</p>
           <div class="guidance">
             <ArrowDown :size="19" aria-hidden="true" />
-            <p>页面显示已收到授权结果后，点击工具栏的关闭或完成按钮，返回 AutoBackup 查看连接状态。</p>
+            <p>页面显示已收到授权结果后，点击可拖动的「关闭浏览器」按钮，返回 AutoBackup 查看连接状态。</p>
           </div>
           <details class="fallback">
             <summary>浏览器无法自动回调</summary>
@@ -315,7 +315,7 @@ onUnmounted(() => clearInterval(statusTimer));
         </template>
 
         <template v-else>
-          <div class="success-icon"><Check :size="29" aria-hidden="true" /></div>
+          <FileBackup :folder="savedBackupFolder" />
           <h1 id="auth-heading">百度网盘已连接</h1>
           <p class="section-description">授权已保存在本机，下次打开会自动恢复。</p>
           <div role="status">
@@ -330,7 +330,6 @@ onUnmounted(() => clearInterval(statusTimer));
             </div>
             <button class="secondary" :disabled="backupRunning" type="submit">备份配置</button>
           </form>
-          <FileBackup :folder="savedBackupFolder" />
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">断开连接</button>
         </template>
 
@@ -361,8 +360,9 @@ onUnmounted(() => clearInterval(statusTimer));
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 280px; }
 button, input { font: inherit; }
-.app-navigation { display: flex; gap: 8px; margin-bottom: 14px; }
-.app-navigation button { padding: 9px 14px; border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
+.workspace > .auth:only-child { grid-column: 1 / -1; justify-content: flex-start; }
+.app-navigation { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin-bottom: 14px; }
+.app-navigation button { padding: 9px 2px; font-size: clamp(12px, 3.7vw, 16px); border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
 .app-navigation button[aria-current] { background: var(--green); color: white; }
 button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 
