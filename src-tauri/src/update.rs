@@ -112,6 +112,15 @@ fn client(timeout: u64) -> Result<Client, String> {
 }
 
 #[tauri::command]
+pub fn update_info(app: AppHandle) -> serde_json::Value {
+    serde_json::json!({
+        "version": app.package_info().version.to_string(),
+        "number": option_env!("GITHUB_RUN_NUMBER"),
+        "supported": package().is_some()
+    })
+}
+
+#[tauri::command]
 pub async fn check_update(state: tauri::State<'_, Updater>) -> Result<Option<Update>, String> {
     let Some(package) = package() else {
         return Ok(None);

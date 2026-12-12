@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
+import { Settings } from "@lucide/vue";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -15,6 +16,7 @@ type AuthStatus = "idle" | "pending" | "connected";
 type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null; saved_callback_mode: boolean };
 
 const status = ref<AuthStatus>("idle");
+const settingsOpen = ref(false);
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function openBrowserTab() {
   page.value = "browser";
@@ -200,6 +202,10 @@ onUnmounted(() => clearInterval(statusTimer));
         <span class="connection-dot"></span>
         {{ status === "connected" ? "已连接" : status === "pending" ? "等待授权" : "未连接" }}
       </p>
+      <button type="button" class="settings-toggle" aria-label="设置" :aria-expanded="settingsOpen"
+        aria-controls="update-settings" @click="settingsOpen = !settingsOpen">
+        <Settings :size="21" aria-hidden="true" />
+      </button>
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
@@ -207,7 +213,7 @@ onUnmounted(() => clearInterval(statusTimer));
       <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
       <button type="button" :aria-current="page === 'browser' ? 'page' : undefined" @click="openBrowserTab">浏览器</button>
     </nav>
-    <UpdatePrompt />
+    <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
@@ -387,7 +393,10 @@ button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
   align-items: center;
 }
 
-.topbar { justify-content: space-between; margin-bottom: 25px; }
+.settings-toggle { display: grid; place-items: center; width: 44px; height: 44px; margin-left: 8px; color: var(--green); background: white; border: 1px solid var(--border); border-radius: 12px; cursor: pointer; }
+.settings-toggle[aria-expanded=true] { background: var(--green); color: white; }
+.topbar .connection { margin-left: auto; }
+.topbar { flex-wrap: wrap; justify-content: space-between; margin-bottom: 25px; }
 .brand { gap: 11px; font-size: 1.2rem; letter-spacing: -0.04em; font-weight: 760; }
 .brand-icon {
   display: grid;

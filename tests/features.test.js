@@ -286,3 +286,21 @@ it("浏览器标签在局域网旁，点击立即打开，退出后可重新打�
   await click(view, "浏览器");
   expect(invoke).toHaveBeenCalledWith("open_browser", { address: "example.org" });
 });
+
+it("设置显示构建号，手动检查可从失败重试到发现新版", async () => {
+  responses.update_info = { version: "0.1.0", number: "28", supported: true };
+  const view = await render(App);
+  await view.get('[aria-label="设置"]').trigger("click");
+  await flushPromises();
+  expect(view.text()).toContain("当前版本 v0.1.0 · 构建 #28");
+  expect(view.text()).toContain("未发现可用更新");
+  responses.check_update = () => { throw "网络异常"; };
+  await click(view, "检查更新");
+  expect(view.text()).toContain("网络异常");
+  responses.check_update = { tag: "v0.1.0-preview.29", build: "29", size: 100 };
+  await click(view, "检查更新");
+  expect(view.text()).toContain("发现新版 v0.1.0-preview.29");
+  await click(view, "稍后");
+  expect(view.find("#update-settings").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "install_update")).toBe(false);
+});

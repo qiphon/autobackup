@@ -30,6 +30,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
             browser::open_browser,
+            update::update_info,
             update::check_update,
             update::install_update,
             browser::browser_downloads,
