@@ -61,21 +61,22 @@ fn queue_download(
                 detail: String::new(),
             },
         );
-        if items
+        let at_capacity = items
             .iter()
             .filter(|item| item.status == "downloading")
             .count()
-            > 2
-        {
+            > 2;
+        if at_capacity {
             items[0].status = "failed";
             items[0].detail = "同时最多下载两个文件，请等当前下载完成后重试。".into();
-            items.truncate(30);
-            return;
         }
-        if items.len() > 30 {
-            if let Some(index) = items.iter().rposition(|item| item.status != "downloading") {
-                items.remove(index);
-            }
+        if items.len() > 30
+            && let Some(index) = items.iter().rposition(|item| item.status != "downloading")
+        {
+            items.remove(index);
+        }
+        if at_capacity {
+            return;
         }
     }
     tauri::async_runtime::spawn(async move {
