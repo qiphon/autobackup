@@ -27,7 +27,7 @@ Android SDK 安装后，通过 `ANDROID_HOME` 指定路径。安装了多个 NDK
 2. 在该应用的 **安全设置 → OAuth 授权回调地址** 精确登记固定地址 `http://127.0.0.1:8787/oauth/callback`。这是当前设备的回环地址，按[百度网盘官方 SDK 的 loopback 授权说明](https://github.com/baidu-netdisk/baidu-drive-sdk-go#认证-auth)配置，无需部署回调网站。配置须包含协议、端口和路径。遇到 `redirect_uri_mismatch` 时核对地址及其生效时间。
 3. 打开 AutoBackup，只填写 **App Key** 和 **Secret Key**，点击 **打开百度授权**。应用先监听本机 8787 端口，手机随后在应用内打开百度授权页，桌面端使用默认浏览器，请求 `basic,netdisk` 权限。百度密码只在百度官方页面输入。
 4. 在同一设备完成授权，关闭授权页并返回 AutoBackup。应用核对回调的随机 `state` 并向百度换取令牌。授权请求有效期为 10 分钟。手机系统暂停本机监听时，可展开「浏览器无法自动回调」，粘贴浏览器地址栏的完整网址。端口被其他应用占用时，关闭占用程序后重试。
-5. 界面显示 **百度网盘已授权** 即可确认令牌交换完成。手机端会在提交时加密保存应用密钥，并在授权成功后保存令牌。重启会恢复连接，有 refresh token 的设备码会话在令牌临近过期时自动续期。目录回调模式或百度未返回 refresh token 时，令牌到期后需重新授权，已保存的密钥可直接沿用。**断开连接**会清除本机密钥和令牌。桌面版的凭据留在当前进程内。
+5. 界面显示 **百度网盘已授权** 即可确认令牌交换完成。各系统都会在提交时通过本机安全凭据存储保存应用密钥，并在授权成功后保存令牌。重启会恢复连接，有 refresh token 的设备码会话在令牌临近过期时自动续期。目录回调模式或百度未返回 refresh token 时，令牌到期后需重新授权，已保存的密钥可直接沿用。**断开连接**会清除本机密钥和令牌。Windows 使用凭据管理器，macOS 和 iOS 使用钥匙串，Android 使用 Keystore，Linux 需要运行并解锁支持 Secret Service 的钥匙环（例如 GNOME Keyring）。
 
 该流程使用百度网盘目录授权。授权页为 `/union/oauth/authorize`，令牌端点为 `/xpan/oauth/get?method=token`，详见[百度网盘官方 SDK](https://github.com/baidu-netdisk/baidu-drive-sdk-go#认证-auth)。请使用自己的百度网盘应用凭据，自行保管 Secret Key，避免将密钥、授权回调网址和令牌提交到仓库。
 

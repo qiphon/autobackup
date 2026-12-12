@@ -17,8 +17,6 @@ const page = ref<"backup" | "lan">("backup");
 const appKey = ref("");
 const secretKey = ref("");
 const savedAppKey = ref<string | null>(null);
-const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 let nextConnectedCheck = 0;
 let restoringConnection = true;
 const showSecret = ref(false);
@@ -316,7 +314,7 @@ onUnmounted(() => clearInterval(statusTimer));
         <template v-else>
           <div class="success-icon"><Check :size="29" aria-hidden="true" /></div>
           <h1 id="auth-heading">百度网盘已连接</h1>
-          <p class="section-description">{{ mobile ? "授权已保存在本机，下次打开会自动恢复。" : "本次授权在应用进程退出后结束。" }}</p>
+          <p class="section-description">授权已保存在本机，下次打开会自动恢复。</p>
           <div role="status">
             <p v-if="backupRunning">正在上传配置备份…</p>
             <p v-else-if="backupPath">配置已备份到 {{ backupPath }}</p>
@@ -338,7 +336,7 @@ onUnmounted(() => clearInterval(statusTimer));
         </div>
         <p v-if="status !== 'connected'" class="session-note">
           <LockKeyhole :size="15" aria-hidden="true" />
-          {{ mobile ? "密钥和令牌加密保存在本机" : "凭据仅保留在本次应用会话中" }}
+          密钥和令牌保存在本机的系统凭据库中
         </p>
         <BackupPermissions />
       </section>
