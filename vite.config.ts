@@ -7,6 +7,7 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [vue()],
+  define: { "import.meta.env.VITE_BUILD_NUMBER": JSON.stringify(process.env.GITHUB_RUN_NUMBER || "") },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

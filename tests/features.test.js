@@ -306,3 +306,17 @@ it("设置显示构建号，手动检查可从失败重试到发现新版", asyn
   expect(view.find("#update-settings").exists()).toBe(false);
   expect(invoke.mock.calls.some(([cmd]) => cmd === "install_update")).toBe(false);
 });
+
+it("首页右上角可直接打开升级设置，返回后 Secret Key 保持明文", async () => {
+  const view = await render(App);
+  const field = view.get("#secret-key");
+  await field.setValue("Example-123");
+  const button = view.get(".topbar button");
+  expect(button.text()).toContain("设置");
+  await button.trigger("click");
+  expect(view.get("#update-settings .check-upgrade").text()).toBe("检查升级");
+  await button.trigger("click");
+  expect(field.element.type).toBe("text");
+  expect(field.element.inputMode).toBe("text");
+  expect(field.element.value).toBe("Example-123");
+});

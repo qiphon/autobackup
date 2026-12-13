@@ -16,6 +16,7 @@ type AuthStatus = "idle" | "pending" | "connected";
 type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null };
 
 const status = ref<AuthStatus>("idle");
+const buildNumber = import.meta.env.VITE_BUILD_NUMBER;
 const settingsOpen = ref(false);
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function openBrowserTab() {
@@ -174,12 +175,16 @@ onUnmounted(() => clearInterval(statusTimer));
     <header class="topbar">
       <div class="brand">
         <span class="brand-icon"><CloudUpload :size="23" aria-hidden="true" /></span>
-        <span>AutoBackup</span>
+        <span>AutoBackup<small v-if="buildNumber">构建 #{{ buildNumber }}</small></span>
       </div>
       <p class="connection" role="status" :data-state="status">
         <span class="connection-dot"></span>
         {{ status === "connected" ? "已连接" : status === "pending" ? "等待授权" : "未连接" }}
       </p>
+      <button type="button" class="header-settings" aria-controls="update-settings"
+        :aria-expanded="settingsOpen" @click="settingsOpen = !settingsOpen">
+        <Settings :size="18" aria-hidden="true" />{{ settingsOpen ? "关闭设置" : "设置" }}
+      </button>
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
@@ -236,8 +241,8 @@ onUnmounted(() => clearInterval(statusTimer));
 
             <label for="secret-key">Secret Key</label>
             <div class="field">
-              <LockKeyhole :size="18" class="field-icon" aria-hidden="true" />
-              <input id="secret-key" v-model="secretKey" type="text" autocorrect="off"
+              <KeyRound :size="18" class="field-icon" aria-hidden="true" />
+              <input id="secret-key" v-model="secretKey" type="text" inputmode="text" autocorrect="off"
                 :placeholder="savedAppKey === appKey.trim() ? '已保存在本机，留空沿用' : '输入 Secret Key'"
                 :required="savedAppKey !== appKey.trim()" autocomplete="off" autocapitalize="off" spellcheck="false" />
             </div>
@@ -339,7 +344,21 @@ button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 
 .settings-tab { display: flex; align-items: center; justify-content: center; gap: 4px; }
 @media (max-width: 340px) { .settings-tab svg { display: none; } }
+#secret-key { -webkit-text-security: none; }
+.brand small { display: block; font-size: 12px; color: var(--muted); letter-spacing: normal; }
+.header-settings {
+  display: inline-flex; gap: 6px; align-items: center; justify-content: center;
+  min-height: 44px; padding: 0 14px; border: none; border-radius: 12px;
+  background: var(--green); color: white; font-weight: 700; cursor: pointer;
+}
+.topbar { gap: 8px; }
 .topbar .connection { margin-left: auto; }
+@media (max-width: 430px) {
+  .topbar .connection { order: 1; margin-left: 0; }
+  .header-settings { margin-left: auto; }
+  .topbar .brand { flex: 1 0 55%; }
+}
+@media (max-width: 340px) { .topbar .brand-icon { display: none; } }
 .topbar { flex-wrap: wrap; justify-content: space-between; margin-bottom: 25px; }
 .brand { gap: 11px; font-size: 1.2rem; letter-spacing: -0.04em; font-weight: 760; }
 .brand-icon {
