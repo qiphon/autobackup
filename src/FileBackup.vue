@@ -12,8 +12,12 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string }>();
 const android = ref(false);
-type Schedule = { mode: string; message: string; treeName?: string };
+type Schedule = { mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
+const manualUpload = ref(Number(localStorage.getItem("backup.lastUpload") || 0));
+function timestamp(value?: number) {
+  return value ? new Date(value).toLocaleString("zh-CN", {hour12:false}) : "暂无";
+}
 const changing = ref(false);
 const scheduleError = ref("");
 const pendingMode = ref(localStorage.getItem("autobackup.pending-mode"));
@@ -168,7 +172,18 @@ function retry(sources: Source[]) {
   if (!active.value) upload([]);
 }
 
-function upload(queue: Source[]) {
+async function single() {
+  if (active.value) return;
+  let picked: Source | undefined;
+  const current = generation;
+  await task("请选择要上传的文件…", async () => {
+    const result = await invoke<Selection>("select_backup_sources", {mode:"single", append:true});
+    if (!result.cancelled && result.items?.length === 1) picked = result.items[0];
+  });
+  if (picked && mounted && generation === current) upload([picked], true);
+}
+
+function upload(queue: Source[], preserve = false) {
   void task("正在上传文件…", async () => {
     const folder = props.folder;
     const current = generation;
@@ -195,7 +210,7 @@ function upload(queue: Source[]) {
           progress.value = "";
           throw new Error("无法核对网盘文件名，已暂停本批上传。请重试。" + String(problem));
         }
-        selected.value = [];
+        if (!preserve) selected.value = [];
         let skipped = 0;
         batch.value = { done: 0, total: queue.length, name: "" };
         let failed = 0;
@@ -214,6 +229,8 @@ function upload(queue: Source[]) {
             } else {
               await invoke("upload_backup_file", { folder, index: id, name: source.name });
               known.add(name);
+              manualUpload.value = Date.now();
+              try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
             }
             if (!valid()) return;
             if (retryBatch) problems.value = problems.value.filter(item => item.source.index !== id);
@@ -255,6 +272,8 @@ function download(file: Backup) {
   <section class="file-backup" aria-labelledby="file-backup-heading" :aria-busy="Boolean(active)">
     <h2 id="file-backup-heading">文件备份与下载</h2>
     <template v-if="android">
+      <button type="button" class="secondary" :disabled="!!active" @click="single">上传单个文件</button>
+      <small>选择后直接上传，已有同名文件将跳过。</small>
       <div class="auth-form">
         <fieldset class="choices" :disabled="Boolean(active)">
           <legend>备份范围 · 可多选</legend>
@@ -286,7 +305,7 @@ function download(file: Backup) {
       </div>
       <div class="automatic">
         <fieldset class="choices" :disabled="changing">
-          <legend>后台自动备份</legend>
+          <legend>后台自动备份 · 每小时检查</legend>
           <label v-for="[mode,title] in choices.slice(2)" :key="mode">
             <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
               @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
@@ -302,6 +321,10 @@ function download(file: Backup) {
         <small>包含子目录中的文档、音频、压缩包等所有类型。联网后自动上传，可能使用移动流量。同名文件只上传一次。</small>
         <button v-if="pendingMode && scheduleError" class="secondary" type="button"
           :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
+        <div class="sync-times">
+          <div>上次检查完成：{{ timestamp(schedule.lastCheck) }}</div>
+          <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
+        </div>
         <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
       </div>
     </template>
@@ -407,4 +430,5 @@ progress::-webkit-progress-value { background: var(--green); border-radius: 8px;
 .pick-list { max-height: 32vh; overflow: auto; margin: 0; }
 .pick-list li { padding: 0; border-bottom: 1px solid var(--border); }
 .file-choice { min-width: 0; font-weight: 500; }
+.sync-times { padding:12px; border-radius:12px; background:#eff7f3; font-size:.86rem; line-height:1.9; font-variant-numeric:tabular-nums; }
 </style>

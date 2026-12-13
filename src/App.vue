@@ -224,15 +224,23 @@ onUnmounted(() => clearInterval(statusTimer));
         <Settings :size="16" aria-hidden="true" />设置
       </button>
     </nav>
-    <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
-      :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
-      :blocked="busy || backupRunning || fileBusy"
-      @restored="restoreProfile" />
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen">
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
+      <section class="auth">
+        <FileBackup v-if="status === 'connected'" :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />
+        <template v-else>
+          <h1>文件备份</h1>
+          <p class="section-description">连接百度网盘后，即可上传文件或开启每小时自动备份。</p>
+          <button class="secondary" @click="settingsOpen = true">前往设置连接百度网盘</button>
+        </template>
+        <BackupPermissions />
+      </section>
+    </main>
+    </div>
+    <main v-show="settingsOpen" class="workspace" aria-label="百度网盘连接设置">
       <aside v-if="status !== 'connected'" class="intro" aria-label="备份目的地">
         <div class="artwork" aria-hidden="true">
           <div class="orbit orbit-outer"></div>
@@ -312,7 +320,7 @@ onUnmounted(() => clearInterval(statusTimer));
         </template>
 
         <template v-else>
-          <FileBackup :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />
+
           <h1 id="auth-heading">百度网盘已连接</h1>
           <p class="section-description">授权已保存在本机，下次打开会自动恢复。</p>
           <div role="status">
@@ -323,11 +331,11 @@ onUnmounted(() => clearInterval(statusTimer));
           <form class="auth-form" @submit.prevent="saveBackupFolder(); backupConfiguration()">
             <label for="connected-backup-folder">网盘应用目录名</label>
             <div class="field">
-              <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning" />
+              <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <button class="secondary" :disabled="backupRunning" type="submit">备份配置</button>
+            <button class="secondary" :disabled="backupRunning || fileBusy" type="submit">备份配置</button>
           </form>
-          <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">断开连接</button>
+          <button class="secondary disconnect" type="button" :disabled="busy || fileBusy" @click="reset()">断开连接</button>
         </template>
 
         <div v-if="errorMessage" class="error" role="alert">
@@ -341,10 +349,12 @@ onUnmounted(() => clearInterval(statusTimer));
         <p v-else-if="recovery === 'temporary'" class="field-hint">当前为临时签名版。同机恢复需要开启系统备份并重装同一签名的安装包，换构建前请自行保留密钥。</p>
         <p v-else-if="recovery === 'unavailable'" class="field-hint">重装恢复不可用。请检查 Google Play 服务和系统备份，或手动输入密钥。</p>
         <p v-else-if="recovery === 'clear_failed'" class="error" role="alert">本机凭据已清除，但系统恢复副本未确认删除。请恢复 Google Play 服务后重启应用重试。</p>
-        <BackupPermissions />
       </section>
     </main>
-    </div>
+    <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
+      :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
+      :blocked="busy || backupRunning || fileBusy"
+      @restored="restoreProfile" />
   </div>
 </template>
 

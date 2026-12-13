@@ -15,7 +15,12 @@ use url::Url;
 
 type Report<'a> = dyn Fn(u64, Option<u64>) + Sync + 'a;
 
-fn copy_counted(mut input: impl Read, output: &mut impl Write, length: Option<u64>, report: &Report<'_>) -> io::Result<u64> {
+fn copy_counted(
+    mut input: impl Read,
+    output: &mut impl Write,
+    length: Option<u64>,
+    report: &Report<'_>,
+) -> io::Result<u64> {
     let mut buffer = vec![0; 64 * 1024];
     let mut written = 0;
     loop {
@@ -36,16 +41,22 @@ fn progress_counts_written_bytes_across_parts() {
     use std::sync::atomic::{AtomicU64, Ordering};
     let sum = AtomicU64::new(0);
     for part in [65537, 100] {
-        copy_counted(&vec![0; part][..], &mut io::sink(), Some(65637), &|n, total| {
-            assert_eq!(total, Some(65637));
-            sum.fetch_add(n, Ordering::Relaxed);
-        }).unwrap();
+        copy_counted(
+            &vec![0; part][..],
+            &mut io::sink(),
+            Some(65637),
+            &|n, total| {
+                assert_eq!(total, Some(65637));
+                sum.fetch_add(n, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
     }
     assert_eq!(sum.load(Ordering::Relaxed), 65637);
 }
 
 const WORKERS: u64 = 4;
-const RANGE_THRESHOLD: u64 = 4 * 1024 * 1024;
+const RANGE_THRESHOLD: u64 = 2;
 
 pub(crate) fn allowed_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
@@ -140,7 +151,14 @@ impl Transfer {
         request
     }
 
-    fn parallel(&self, length: u64, etag: &str, target: &mut File, directory: &Path, report: &Report<'_>) -> Option<()> {
+    fn parallel(
+        &self,
+        length: u64,
+        etag: &str,
+        target: &mut File,
+        directory: &Path,
+        report: &Report<'_>,
+    ) -> Option<()> {
         let parts = std::thread::scope(|scope| {
             let workers: Vec<_> = ranges(length)
                 .into_iter()
@@ -161,9 +179,13 @@ impl Transfer {
                         }
                         let part_size = end - start + 1;
                         let mut part = tempfile::tempfile_in(directory).ok()?;
-                        let size =
-                            copy_counted(Read::take(&mut response, part_size + 1), &mut part, Some(length), report)
-                                .ok()?;
+                        let size = copy_counted(
+                            Read::take(&mut response, part_size + 1),
+                            &mut part,
+                            Some(length),
+                            report,
+                        )
+                        .ok()?;
                         if size != part_size {
                             return None;
                         }
@@ -278,7 +300,8 @@ pub(crate) fn download(
             .and_then(|_| file.rewind())
             .map_err(|_| "无法重置下载文件。")?;
     }
-    let actual = copy_counted(&mut response, &mut file, length, report).map_err(|_| "文件下载中断或磁盘空间不足。")?;
+    let actual = copy_counted(&mut response, &mut file, length, report)
+        .map_err(|_| "文件下载中断或磁盘空间不足。")?;
     if length.is_some_and(|length| length != actual) {
         return Err("下载文件不完整。");
     }
@@ -316,8 +339,12 @@ mod navigation_tests {
             assert!(allowed_url(&Url::parse(address).unwrap()));
         }
         for address in [
-            "file:///tmp/a", "javascript:void(0)", "https://user:password@example.org/",
-            "http://tauri.localhost/", "http://localhost:1420/", "http://ipc.localhost/",
+            "file:///tmp/a",
+            "javascript:void(0)",
+            "https://user:password@example.org/",
+            "http://tauri.localhost/",
+            "http://localhost:1420/",
+            "http://ipc.localhost/",
         ] {
             assert!(!allowed_url(&Url::parse(address).unwrap()));
         }

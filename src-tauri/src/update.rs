@@ -147,14 +147,21 @@ fn request_error(error: reqwest::Error) -> String {
 fn metadata(http: &Client, url: &str) -> Result<Vec<u8>, String> {
     let response = http.get(url).send().map_err(request_error)?;
     let status = response.status().as_u16();
-    if status == 429 || (status == 403 && (response.headers().get("x-ratelimit-remaining")
-        .is_some_and(|value| value == "0") || response.headers().contains_key("retry-after")))
+    if status == 429
+        || (status == 403
+            && (response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|value| value == "0")
+                || response.headers().contains_key("retry-after")))
     {
         return Err(format!("请求限流 HTTP {status}，请稍后重试"));
     }
     let response = response.error_for_status().map_err(request_error)?;
     let mut bytes = Vec::new();
-    response.take(2_000_001).read_to_end(&mut bytes)
+    response
+        .take(2_000_001)
+        .read_to_end(&mut bytes)
         .map_err(|_| "读取响应超时或中断".to_string())?;
     if bytes.len() > 2_000_000 {
         return Err("更新信息过大".into());
@@ -166,8 +173,11 @@ fn feed_tag(feed: &str) -> Option<&str> {
     let entry = feed.split_once("<entry>")?.1.split_once("</entry>")?.0;
     let prefix = format!("href=\"{REPOSITORY}/releases/tag/");
     let tag = entry.split_once(prefix.as_str())?.1.split_once('"')?.0;
-    (tag.starts_with('v') && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)))
-        .then_some(tag)
+    (tag.starts_with('v')
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)))
+    .then_some(tag)
 }
 
 fn fallback(http: &Client, package: &str, installed: u64) -> Result<Option<Update>, String> {
@@ -175,8 +185,8 @@ fn fallback(http: &Client, package: &str, installed: u64) -> Result<Option<Updat
     let feed = String::from_utf8_lossy(&bytes);
     let tag = feed_tag(&feed).ok_or("无法识别发布列表")?;
     let url = format!("{REPOSITORY}/releases/download/{tag}/updates.json");
-    let release: Release = serde_json::from_slice(&metadata(http, &url)?)
-        .map_err(|_| "更新清单格式错误")?;
+    let release: Release =
+        serde_json::from_slice(&metadata(http, &url)?).map_err(|_| "更新清单格式错误")?;
     if release.tag_name != tag {
         return Err("更新清单版本不匹配".into());
     }
@@ -209,7 +219,9 @@ pub async fn check_update(
     let _ = app;
     #[cfg(target_os = "android")]
     if option_env!("AUTOBACKUP_SIGNER").is_none() {
-        return Err("当前安装包使用临时签名，无法覆盖升级。请先保留配置，再安装固定签名版。".into());
+        return Err(
+            "当前安装包使用临时签名，无法覆盖升级。请先保留配置，再安装固定签名版。".into(),
+        );
     }
     let Some(package) = package() else {
         return Ok(serde_json::Value::Null);
@@ -272,40 +284,66 @@ pub async fn finish_update(app: AppHandle) -> Result<String, String> {
         .run_mobile_plugin_async("finishUpdate", serde_json::json!({}))
         .await
         .map_err(|_| "无法启动系统安装器，请检查安装权限。".to_owned())?;
-    Ok(result["message"].as_str().unwrap_or("已打开安装器。").to_owned())
+    Ok(result["message"]
+        .as_str()
+        .unwrap_or("已打开安装器。")
+        .to_owned())
 }
 
 #[cfg(not(target_os = "android"))]
-fn fetch(update: &Update, directory: PathBuf, downloaded: &std::sync::atomic::AtomicU64) -> Result<PathBuf, String> {
+fn fetch(
+    update: &Update,
+    directory: PathBuf,
+    downloaded: &std::sync::atomic::AtomicU64,
+) -> Result<PathBuf, String> {
     let url = format!(
         "{REPOSITORY}/releases/download/{}/{}",
         update.tag, update.name
     );
-    let mut response = client(3600)?
-        .get(url)
-        .send()
-        .and_then(|res| res.error_for_status())
-        .map_err(|_| "安装包下载失败，请检查网络。")?;
+    let http = client(3600)?;
     std::fs::create_dir_all(&directory).map_err(|_| "无法创建更新目录。")?;
     let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建更新文件。")?;
     let mut hash = Sha256::new();
     let mut total = 0u64;
-    let mut buffer = vec![0; 128 * 1024];
-    loop {
-        let count = response
-            .read(&mut buffer)
-            .map_err(|_| "下载中断，请重新下载。")?;
-        if count == 0 {
-            break;
+    let parallel = baidu_netdisk::parallel_download(
+        || http.get(&url),
+        update.size,
+        None,
+        &mut temp,
+        |bytes| {
+            total += bytes.len() as u64;
+            downloaded.store(total, std::sync::atomic::Ordering::Relaxed);
+            hash.update(bytes);
+        },
+    )
+    .unwrap_or(false);
+    if !parallel {
+        temp = tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建更新文件。")?;
+        total = 0;
+        hash = Sha256::new();
+        downloaded.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut response = http
+            .get(&url)
+            .send()
+            .and_then(|res| res.error_for_status())
+            .map_err(|_| "安装包下载失败，请检查网络。")?;
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            let count = response
+                .read(&mut buffer)
+                .map_err(|_| "下载中断，请重新下载。")?;
+            if count == 0 {
+                break;
+            }
+            total += count as u64;
+            if total > update.size {
+                return Err("安装包大小异常。".into());
+            }
+            downloaded.store(total, std::sync::atomic::Ordering::Relaxed);
+            hash.update(&buffer[..count]);
+            temp.write_all(&buffer[..count])
+                .map_err(|_| "无法写入安装包，请检查剩余空间。")?;
         }
-        total += count as u64;
-        if total > update.size {
-            return Err("安装包大小异常。".into());
-        }
-        downloaded.store(total, std::sync::atomic::Ordering::Relaxed);
-        hash.update(&buffer[..count]);
-        temp.write_all(&buffer[..count])
-            .map_err(|_| "无法写入安装包，请检查剩余空间。")?;
     }
     if total != update.size || format!("{:x}", hash.finalize()) != update.digest {
         return Err("安装包校验失败，请重新下载。".into());
@@ -329,12 +367,18 @@ pub async fn install_update(
         .ok_or("请重新检查更新。")?;
     #[cfg(target_os = "android")]
     {
-        let url = format!("{REPOSITORY}/releases/download/{}/{}", update.tag, update.name);
+        let url = format!(
+            "{REPOSITORY}/releases/download/{}/{}",
+            update.tag, update.name
+        );
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
-            .run_mobile_plugin_async("enqueueUpdate", serde_json::json!({
-                "url": url, "size": update.size, "digest": update.digest,
-                "tag": update.tag, "build": update.build
-            }))
+            .run_mobile_plugin_async(
+                "enqueueUpdate",
+                serde_json::json!({
+                    "url": url, "size": update.size, "digest": update.digest,
+                    "tag": update.tag, "build": update.build
+                }),
+            )
             .await
             .map_err(|_| "无法启动后台下载，请检查系统下载管理器。".to_owned())?;
         Ok("queued".to_owned())
@@ -348,9 +392,10 @@ pub async fn install_update(
             .app_cache_dir()
             .map_err(|_| "无法定位更新目录。")?
             .join("updates");
-        let path = tauri::async_runtime::spawn_blocking(move || fetch(&update, directory, &downloaded))
-            .await
-            .map_err(|_| "下载更新中断。")??;
+        let path =
+            tauri::async_runtime::spawn_blocking(move || fetch(&update, directory, &downloaded))
+                .await
+                .map_err(|_| "下载更新中断。")??;
         use tauri_plugin_opener::OpenerExt;
         #[cfg(target_os = "linux")]
         if path.extension().is_some_and(|ext| ext == "AppImage") {
@@ -375,7 +420,8 @@ mod tests {
 
     #[test]
     fn feed_accepts_only_repository_tags() {
-        let feed = format!(r#"<entry><link href="{REPOSITORY}/releases/tag/v0.1.0-preview.35"/></entry>"#);
+        let feed =
+            format!(r#"<entry><link href="{REPOSITORY}/releases/tag/v0.1.0-preview.35"/></entry>"#);
         assert_eq!(feed_tag(&feed), Some("v0.1.0-preview.35"));
         assert_eq!(feed_tag(&feed.replace("qiphon", "other")), None);
         assert_eq!(feed_tag(&feed.replace("v0.1", "v../x")), None);

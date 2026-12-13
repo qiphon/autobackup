@@ -1,6 +1,8 @@
 package com.qiphon.autobackup.permissions
 
 import android.app.DownloadManager
+import androidx.work.*
+import java.util.UUID
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -19,7 +21,11 @@ class UpdateArgs {
 }
 
 // Accessed on the plugin's serial update executor. The system owns the transfer.
-internal class UpdateDownload(context: Context) {
+internal class UpdateDownload(private val context: Context) {
+    private val work by lazy { WorkManager.getInstance(context) }
+    private val workerId get() = prefs.getString("worker", null)?.let { UUID.fromString(it) }
+    private fun parts(uuid: UUID) = (0..3).map { File(context.cacheDir, "updates/$uuid/$it") }
+
     private val prefs = context.getSharedPreferences("update_download", Context.MODE_PRIVATE)
     private val manager by lazy { requireNotNull(context.getSystemService(DownloadManager::class.java)) }
     private val id get() = prefs.getLong("id", -1L)
@@ -28,7 +34,23 @@ internal class UpdateDownload(context: Context) {
     fun enqueue(args: UpdateArgs) {
         require(args.url.startsWith("https://github.com/qiphon/autobackup/releases/download/"))
         require(args.digest.matches(Regex("[a-fA-F0-9]{64}")) && args.size > 0)
-        if (id >= 0 && status().optString("phase") != "failed") return
+        if ((id >= 0 || workerId != null) && status().optString("phase") != "failed") return
+        val request = OneTimeWorkRequest.Builder(UpdateParts::class.java)
+            .setInputData(workDataOf("url" to args.url, "size" to args.size))
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        check(prefs.edit().putString("worker", request.id.toString()).putString("url", args.url)
+            .putLong("size", args.size).putString("tag", args.tag).putString("build", args.build)
+            .putString("digest", args.digest).commit())
+        try {
+            work.enqueue(request).result.get()
+        } catch (_: Exception) {
+            clear()
+            fallback(args)
+        }
+    }
+
+    private fun fallback(args: UpdateArgs) {
         val request = DownloadManager.Request(Uri.parse(args.url))
             .setTitle("AutoBackup " + args.tag)
             .setDescription("正在下载更新，完成后返回应用安装")
@@ -45,6 +67,10 @@ internal class UpdateDownload(context: Context) {
 
     fun clear() {
         val task = id
+        workerId?.let {
+            work.cancelWorkById(it)
+            File(context.cacheDir, "updates/$it").deleteRecursively()
+        }
         prefs.edit().clear().commit()
         if (task >= 0) runCatching { manager.remove(task) }
     }
@@ -52,10 +78,37 @@ internal class UpdateDownload(context: Context) {
     fun status(): JSObject {
         val task = id
         val result = JSObject()
-        if (task < 0) return result
+        val uuid = workerId
+        if (task < 0 && uuid == null) return result
         result.put("size", prefs.getLong("size", 0))
         result.put("tag", prefs.getString("tag", ""))
         result.put("build", prefs.getString("build", ""))
+        if (uuid != null) {
+            val state = work.getWorkInfoById(uuid).get()?.state
+            val files = parts(uuid)
+            val count = files.sumOf { it.length() }
+            val phase = when (state) {
+                WorkInfo.State.SUCCEEDED -> if (count == prefs.getLong("size", 0)) "ready" else "failed"
+                WorkInfo.State.RUNNING -> "running"
+                WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> "pending"
+                else -> "failed"
+            }
+            if (phase != "failed") {
+                result.put("phase", phase)
+                result.put("downloaded", count)
+                return result
+            }
+            val args = UpdateArgs().apply {
+                url = checkNotNull(prefs.getString("url", null))
+                size = prefs.getLong("size", 0)
+                tag = checkNotNull(prefs.getString("tag", null))
+                build = checkNotNull(prefs.getString("build", null))
+                digest = checkNotNull(prefs.getString("digest", null))
+            }
+            clear()
+            fallback(args)
+            return status()
+        }
         val cursor = manager.query(DownloadManager.Query().setFilterById(task))
         cursor?.use {
             if (it.moveToFirst()) {
@@ -93,7 +146,10 @@ internal class UpdateDownload(context: Context) {
         directory.mkdirs()
         val temp = File.createTempFile("update-", ".tmp", directory)
         try {
-            ParcelFileDescriptor.AutoCloseInputStream(manager.openDownloadedFile(id)).use { input ->
+            val stream = workerId?.let { uuid ->
+                java.io.SequenceInputStream(java.util.Collections.enumeration(parts(uuid).map { it.inputStream() }))
+            } ?: ParcelFileDescriptor.AutoCloseInputStream(manager.openDownloadedFile(id))
+            stream.use { input ->
                 temp.outputStream().use { output ->
                     val buffer = ByteArray(128 * 1024)
                     var count = 0L

@@ -36,7 +36,9 @@ fn show_progress(app: AppHandle, id: String) {
     tauri::async_runtime::spawn(async move {
         loop {
             let items = browser_downloads(app.state::<BrowserDownloads>());
-            let Some(task) = items.iter().find(|item| item.id == id) else { break };
+            let Some(task) = items.iter().find(|item| item.id == id) else {
+                break;
+            };
             let active = task.status == "downloading";
             let mut lines = Vec::new();
             let mut badge = String::new();
@@ -47,17 +49,29 @@ fn show_progress(app: AppHandle, id: String) {
                     Some(n) => format!("{}%", item.received.saturating_mul(100) / n),
                     None => "下载中".into(),
                 };
-                if badge.is_empty() { badge = label.clone(); }
+                if badge.is_empty() {
+                    badge = label.clone();
+                }
                 lines.push(format!("{} · {} · {}", item.name, label, size));
             }
-            let notice = if active { String::new() } else if task.status == "saved" {
+            let notice = if active {
+                String::new()
+            } else if task.status == "saved" {
                 format!("已保存 · {}", task.name)
-            } else { format!("下载失败 · {}", task.detail) };
+            } else {
+                format!("下载失败 · {}", task.detail)
+            };
             let _: Result<serde_json::Value, _> = tauri_plugin_autobackup_permissions::handle(&app)
-                .run_mobile_plugin_async("browserProgress", serde_json::json!({
-                    "badge":badge, "summary":lines.join("\n"), "notice":notice
-                })).await;
-            if !active { break; }
+                .run_mobile_plugin_async(
+                    "browserProgress",
+                    serde_json::json!({
+                        "badge":badge, "summary":lines.join("\n"), "notice":notice
+                    }),
+                )
+                .await;
+            if !active {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     });
@@ -329,10 +343,50 @@ pub async fn open_download_folder(app: AppHandle) -> Result<(), String> {
     #[cfg(not(mobile))]
     {
         use tauri_plugin_opener::OpenerExt;
-        let dir = app.path().download_dir().map_err(|_| "无法定位下载目录。")?;
+        let dir = app
+            .path()
+            .download_dir()
+            .map_err(|_| "无法定位下载目录。")?;
         std::fs::create_dir_all(&dir).map_err(|_| "无法访问下载目录。")?;
-        app.opener().open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        app.opener()
+            .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
             .map_err(|_| "无法打开下载目录。")?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn browser_bookmarks(
+    app: AppHandle,
+    action: String,
+    address: String,
+) -> Result<Option<Vec<String>>, String> {
+    #[cfg(mobile)]
+    {
+        if !matches!(action.as_str(), "list" | "add" | "remove")
+            || (action == "add"
+                && !Url::parse(&address)
+                    .ok()
+                    .is_some_and(|url| allowed_url(&url)))
+        {
+            return Err("无效的书签网址。".into());
+        }
+        #[derive(serde::Deserialize)]
+        struct Bookmarks {
+            items: Vec<String>,
+        }
+        let data: Bookmarks = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async(
+                "browserBookmarks",
+                serde_json::json!({"action":action,"address":address}),
+            )
+            .await
+            .map_err(|_| "无法读写书签。".to_owned())?;
+        Ok(Some(data.items))
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = (app, action, address);
+        Ok(None)
+    }
 }

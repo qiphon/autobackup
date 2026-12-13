@@ -622,3 +622,38 @@ it("后台目录可与相册并行，取消目录保留相册", async () => {
   expect(invoke).toHaveBeenCalledWith("media_backup",{folder:"AutoBackup",mode:"removeFolder"});
   expect(view.findAll(".automatic input:checked")).toHaveLength(1);
 });
+
+it("首页仅显示连接入口，凭据只在设置中可见", async () => {
+  const view = await render(App);
+  expect(view.get("#app-key").element.closest("main").style.display).toBe("none");
+  await click(view,"前往设置连接百度网盘");
+  expect(view.get("#app-key").element.closest("main").style.display).not.toBe("none");
+});
+
+it("单文件选择后上传，不修改原有的多选范围", async () => {
+  responses.select_backup_sources = { items:[{index:7,name:"demo.pdf"}] };
+  const view = await render(Files);
+  await click(view,"上传单个文件");
+  expect(invoke).toHaveBeenCalledWith("select_backup_sources",{mode:"single",append:true});
+  expect(invoke).toHaveBeenCalledWith("upload_backup_file",{folder:"AutoBackup",index:7,name:"demo.pdf"});
+  expect(view.get('input[value="files"]').element.checked).toBe(true);
+  expect(view.text()).not.toContain("上次上传完成：暂无");
+});
+
+it("自动检查时间和上传时间独立展示", async () => {
+  responses.media_backup = {mode:"images",lastCheck:1700000000000,lastUpload:0};
+  const view = await render(Files);
+  expect(view.text()).toContain("每小时");
+  expect(view.text()).toContain("2023");
+  expect(view.text()).toContain("上次上传完成：暂无");
+});
+
+it("浏览器书签保存、再次访问和删除", async () => {
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("example.org");
+  await click(view,"添加书签");
+  await click(view,"https://example.org/");
+  expect(invoke).toHaveBeenCalledWith("open_browser",{address:"https://example.org/"});
+  await click(view,"删除书签");
+  expect(view.find(".bookmark").exists()).toBe(false);
+});

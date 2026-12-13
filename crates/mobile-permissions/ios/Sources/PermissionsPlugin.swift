@@ -79,6 +79,16 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
+    private struct BookmarkArgs: Decodable { let action: String; let address: String }
+    @objc func browserBookmarks(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(BookmarkArgs.self)
+            DispatchQueue.main.async {
+                invoke.resolve(["items": BrowserViewController.bookmarks(args.action, args.address)])
+            }
+        } catch { invoke.reject("无法读取书签") }
+    }
+
     private struct BrowserProgress: Decodable {
         let badge: String
         let summary: String

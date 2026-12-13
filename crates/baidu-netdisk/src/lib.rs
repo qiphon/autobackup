@@ -2,6 +2,8 @@
 mod download;
 pub mod loopback;
 mod oauth;
+mod ranges;
+pub use ranges::parallel_download;
 mod upload;
 
 pub use oauth::{DEVICE_VERIFICATION_URL, DeviceCode, OAuthApp, Tokens};

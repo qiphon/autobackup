@@ -78,7 +78,7 @@ class BrowserArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
-    private var observing = false
+
 
     @Command
     fun mediaBackup(invoke: Invoke) {
@@ -92,17 +92,6 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 startActivityForResult(invoke, intent, "autoFolderResult")
             }
             return
-        }
-        host.runOnUiThread {
-            if (!observing) {
-                (host as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.addObserver(
-                    object : androidx.lifecycle.DefaultLifecycleObserver {
-                        override fun onStop(owner: androidx.lifecycle.LifecycleOwner) {
-                            AlbumWorker.kick(host.applicationContext)
-                        }
-                    })
-                observing = true
-            }
         }
         authWorker.execute {
             try {
@@ -209,7 +198,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
-    private fun addFloatingExit(frame: android.widget.FrameLayout, dialog: Dialog, label: String): Button {
+    private fun addFloatingExit(frame: android.widget.FrameLayout, dialog: Dialog, label: String, fullscreen: Boolean = false): Button {
         val close = Button(host).apply {
             text = label
             setOnClickListener { dialog.dismiss() }
@@ -222,11 +211,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         var originX = 0f
         var originY = 0f
         var moved = false
+        var bounds = androidx.core.graphics.Insets.NONE
         fun place(x: Float = Float.MAX_VALUE, y: Float = Float.MAX_VALUE) {
-            val left = frame.paddingLeft + margin
-            val top = frame.paddingTop + margin
-            val right = frame.width - frame.paddingRight - close.width - margin
-            val bottom = frame.height - frame.paddingBottom - close.height - margin
+            val left = bounds.left + margin
+            val top = bounds.top + margin
+            val right = frame.width - bounds.right - close.width - margin
+            val bottom = frame.height - bounds.bottom - close.height - margin
             close.x = x.coerceIn(left, right.coerceAtLeast(left))
             close.y = y.coerceIn(top, bottom.coerceAtLeast(top))
         }
@@ -239,7 +229,8 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     androidx.core.view.WindowInsetsCompat.Type.displayCutout() or
                     androidx.core.view.WindowInsetsCompat.Type.ime()
             )
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            bounds = safe
+            if (!fullscreen) view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             view.post { reposition() }
             insets
         }
@@ -277,6 +268,15 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             true
         }
         return close
+    }
+
+    @Command
+    fun browserBookmarks(invoke: Invoke) {
+        val args = invoke.parseArgs(BookmarkArgs::class.java)
+        host.runOnUiThread {
+            val urls = Bookmarks.edit(host, args.action, args.address)
+            invoke.resolve(JSObject().apply { put("items", JSONArray(urls)) })
+        }
     }
 
     private var browserMenu: BrowserMenu? = null
@@ -318,7 +318,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             frame.addView(web)
             val menu = BrowserMenu(host, web, dialog)
             browserMenu = menu
-            menu.attach(addFloatingExit(frame, dialog, "浏览器操作"))
+            menu.attach(addFloatingExit(frame, dialog, "浏览器操作", true))
             dialog.setContentView(frame)
             dialog.setOnDismissListener {
                 if (browserMenu === menu) browserMenu = null
@@ -327,7 +327,22 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 web.stopLoading()
                 web.destroy()
             }
+            dialog.window?.let { window ->
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+                if (Build.VERSION.SDK_INT >= 28) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30)
+                            android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        else android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+            }
             dialog.show()
+            dialog.window?.let { window ->
+                val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            }
             web.loadUrl(args.url)
             invoke.resolve(JSObject())
         }
@@ -533,12 +548,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun selectBackupSources(invoke: Invoke) {
         val mode = invoke.parseArgs(BackupSelectionArgs::class.java).mode
-        if (mode == "files") {
+        if (mode == "files" || mode == "single") {
             host.runOnUiThread {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, mode != "single")
                 }
                 startActivityForResult(invoke, intent, "backupFilesResult")
             }
@@ -637,10 +652,14 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private fun resolveBackupSources(invoke: Invoke, sources: List<Pair<Uri, String>>) {
         if (!invoke.parseArgs(BackupSelectionArgs::class.java).append) backupSources.clear()
+        val single = invoke.parseArgs(BackupSelectionArgs::class.java).mode == "single"
         val seen = backupSources.toHashSet()
         val items = JSONArray()
         sources.forEach { (uri, name) ->
-            if (!seen.add(uri)) return@forEach
+            if (!seen.add(uri)) {
+                if (single) items.put(JSObject().apply { put("index", backupSources.indexOf(uri)); put("name", name) })
+                return@forEach
+            }
             val index = backupSources.size
             backupSources.add(uri)
             items.put(JSObject().apply { put("index", index); put("name", name) })

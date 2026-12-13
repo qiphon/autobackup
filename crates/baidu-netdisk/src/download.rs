@@ -45,6 +45,7 @@ struct Metadata {
     path: String,
     size: u64,
     dlink: String,
+    md5: Option<String>,
 }
 
 fn permitted(url: &Url) -> bool {
@@ -158,6 +159,37 @@ impl BaiduClient {
             }
             if !response.status().is_success() {
                 return Err(Error::Http(response.status().as_u16()));
+            }
+            let tag = response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| v.starts_with('"') && v.ends_with('"'));
+            let checksum = entry
+                .md5
+                .as_deref()
+                .filter(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit()));
+            if tag.is_some() || checksum.is_some() {
+                let mut hash = md5::Context::new();
+                if crate::parallel_download(
+                    || {
+                        self.http
+                            .get(link.clone())
+                            .timeout(std::time::Duration::from_secs(3600))
+                            .header("User-Agent", "pan.baidu.com")
+                    },
+                    entry.size,
+                    tag,
+                    output,
+                    |bytes| hash.consume(bytes),
+                )? {
+                    if let Some(sum) = checksum
+                        && !sum.eq_ignore_ascii_case(&format!("{:x}", hash.finalize()))
+                    {
+                        return Err(Error::Protocol("download checksum"));
+                    }
+                    return Ok(entry.path);
+                }
             }
             let size = std::io::copy(
                 &mut std::io::Read::take(response, entry.size.saturating_add(1)),

@@ -21,7 +21,8 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         view.backgroundColor = .systemBackground
         web.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(web)
-        let safe = view.safeAreaLayoutGuide
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        let safe: UIView = view
         NSLayoutConstraint.activate([
             web.topAnchor.constraint(equalTo: safe.topAnchor),
             web.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
@@ -42,6 +43,18 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         web.navigationDelegate = self
         web.uiDelegate = self
         web.load(URLRequest(url: address))
+    }
+
+    override var prefersStatusBarHidden: Bool { true }
+
+    static func bookmarks(_ action: String = "list", _ address: String = "") -> [String] {
+        let key = "browser.bookmarks"
+        var items = UserDefaults.standard.stringArray(forKey: key) ?? []
+        if action == "list" { return items }
+        items.removeAll { $0 == address }
+        if action == "add" { items.insert(address, at: 0) }
+        UserDefaults.standard.set(items, forKey: key)
+        return items
     }
 
     private let exit = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 58, height: 58))
@@ -77,6 +90,22 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
                 return
             }
             self?.web.load(URLRequest(url: url))
+        })
+        if let url = web.url, let scheme = url.scheme, ["http","https"].contains(scheme), url.user == nil, url.password == nil {
+            let saved = Self.bookmarks().contains(url.absoluteString)
+            panel.addAction(UIAlertAction(title: saved ? "移除书签" : "收藏当前页", style: .default) { _ in
+                _ = Self.bookmarks(saved ? "remove" : "add", url.absoluteString)
+            })
+        }
+        panel.addAction(UIAlertAction(title: "我的书签", style: .default) { _ in
+            let list = UIAlertController(title: "我的书签", message: nil, preferredStyle: .alert)
+            for value in Self.bookmarks() {
+                list.addAction(UIAlertAction(title: value, style: .default) { _ in
+                    if let url = URL(string: value) { self.web.load(URLRequest(url: url)) }
+                })
+            }
+            list.addAction(UIAlertAction(title: "关闭", style: .cancel))
+            self.present(list, animated: true)
         })
         if web.canGoBack { panel.addAction(UIAlertAction(title: "后退", style: .default) { _ in self.web.goBack() }) }
         if web.canGoForward { panel.addAction(UIAlertAction(title: "前进", style: .default) { _ in self.web.goForward() }) }

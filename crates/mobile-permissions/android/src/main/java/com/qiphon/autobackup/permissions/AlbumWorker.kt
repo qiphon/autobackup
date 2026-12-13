@@ -65,10 +65,12 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             return permissions.all { c.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
         }
 
-        fun kick(c: Context) {
-            if (!prefs(c).contains("tree") && prefs(c).getString("mode", "off") == "off") return
-            WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network).build())
+        private fun hourly(c: Context) {
+            val work = PeriodicWorkRequest.Builder(AlbumWorker::class.java, 1, TimeUnit.HOURS)
+                .setConstraints(network).setInitialDelay(1, TimeUnit.HOURS).build()
+            WorkManager.getInstance(c).enqueueUniquePeriodicWork(PERIODIC,
+                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, work)
+            prefs(c).edit().putBoolean("hourly", true).apply()
         }
 
         private fun release(c: Context, tree: String?) {
@@ -103,8 +105,6 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 require(mode in listOf("images", "videos", "both", "off"))
                 if (mode != "off" && args.mode == mode) check(allowed(c, mode))
                 check(JSONObject(checkNotNull(BaiduAuthStore(c).read())).has("app"))
-                val work = PeriodicWorkRequest.Builder(AlbumWorker::class.java, 15, TimeUnit.MINUTES)
-                    .setConstraints(network).setInitialDelay(15, TimeUnit.MINUTES).build()
                 if (picked != null) {
                     c.contentResolver.takePersistableUriPermission(picked, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
@@ -112,12 +112,14 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                     .putString("generation", UUID.randomUUID().toString())
                     .putString("message", "已开启，等待联网后扫描。").commit()
                 if (previous != tree) release(c, previous)
-                WorkManager.getInstance(c).enqueueUniquePeriodicWork(PERIODIC,
-                    ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, work)
+                hourly(c)
                 WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network).build())
             }
+            if (mode == null && p.contains("generation") && !p.getBoolean("hourly", false)) hourly(c)
             return JSObject().apply {
+                put("lastCheck", p.getLong("lastCheck", 0L))
+                put("lastUpload", p.getLong("lastUpload", 0L))
                 p.getString("tree", null)?.let {
                     put("treeName", DocumentsContract.getTreeDocumentId(Uri.parse(it))
                         .substringAfterLast('/').substringAfterLast(':').ifBlank { "已授权文件夹" })
@@ -205,28 +207,38 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                     }
                     known.add(key)
                     saved++
+                    if (valid()) p.edit().putLong("lastUpload", System.currentTimeMillis()).apply()
                 } catch (_: Exception) {
                     failed++
                 } finally {
                     file.delete()
                 }
             }
+            val pending = mutableListOf<Pair<Uri, String>>()
+            fun collect(uri: Uri, name: String) {
+                check(valid())
+                pending.add(uri to name)
+            }
+            report("正在检查本地文件…")
             for (collection in collections) {
                 checkNotNull(resolver.query(collection, columns, null, null, null)).use { cursor ->
                     while (cursor.moveToNext()) {
                         if (!valid()) return Result.success()
-                        upload(ContentUris.withAppendedId(collection, cursor.getLong(0)), cursor.getString(1) ?: continue)
+                        collect(ContentUris.withAppendedId(collection, cursor.getLong(0)), cursor.getString(1) ?: continue)
                     }
                 }
             }
             if (tree != null) {
                 try {
-                    walkDocuments(c, tree, ::upload)
+                    walkDocuments(c, tree, ::collect)
                 } catch (_: SecurityException) {
                     report("文件夹权限已失效，请重新选择文件夹。")
                     return Result.success()
                 }
             }
+            if (!valid()) return Result.success()
+            if (media || mode == "off") p.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
+            for ((uri, name) in pending) upload(uri, name)
             val warning = if (!media && mode != "off") " · 缺少相册权限" else ""
             report("上次自动备份 · 上传 $saved · 跳过 $skipped · 失败 $failed$warning")
             return if (failed > 0 && runAttemptCount < 2) Result.retry() else Result.success()

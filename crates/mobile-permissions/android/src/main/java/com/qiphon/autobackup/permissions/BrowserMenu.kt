@@ -12,6 +12,28 @@ import android.widget.*
 import app.tauri.annotation.InvokeArg
 
 @InvokeArg
+class BookmarkArgs {
+    lateinit var action: String
+    lateinit var address: String
+}
+
+internal object Bookmarks {
+    fun edit(host: Activity, action: String = "list", address: String = ""): List<String> {
+        val prefs = host.getSharedPreferences("browser", 0)
+        val list = org.json.JSONArray(prefs.getString("urls", "[]") ?: "[]")
+        val urls = (0 until list.length()).map { list.getString(it) }.toMutableList()
+        if (action == "list") return urls
+        urls.remove(address)
+        val uri = Uri.parse(address)
+        if (action == "add" && uri.scheme in listOf("https","http") && !uri.host.isNullOrBlank() && uri.userInfo == null) {
+            urls.add(0, address)
+        }
+        prefs.edit().putString("urls", org.json.JSONArray(urls).toString()).apply()
+        return urls
+    }
+}
+
+@InvokeArg
 class ProgressArgs {
     lateinit var badge: String
     lateinit var summary: String
@@ -129,6 +151,28 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             item("刷新") { web.reload() }
             item("收起") {}
         })
+        val current = web.url.orEmpty()
+        fun showBookmarks() {
+            val urls = Bookmarks.edit(host)
+            if (urls.isEmpty()) {
+                Toast.makeText(host, "暂无书签", Toast.LENGTH_SHORT).show()
+                return
+            }
+            android.app.AlertDialog.Builder(host).setTitle("我的书签")
+                .setItems(urls.toTypedArray()) { _, index ->
+                    address.setText(urls[index])
+                    go()
+                }.show()
+        }
+        body.addView(LinearLayout(host).apply {
+            val saved = current in Bookmarks.edit(host)
+            addView(action(if (saved) "移除书签" else "收藏当前页") {
+                val list = Bookmarks.edit(host, if (saved) "remove" else "add", current)
+                sheet.dismiss()
+                Toast.makeText(host, if (saved) "已移除书签" else if (current in list) "已添加书签" else "此页面无法收藏", Toast.LENGTH_SHORT).show()
+            }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+            addView(action("我的书签") { showBookmarks() }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         body.addView(action("退出浏览器", true) { sheet.dismiss(); browser.dismiss() },
             LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(12) })
         sheet.setContentView(ScrollView(host).apply { addView(body) })

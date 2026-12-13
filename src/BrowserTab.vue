@@ -28,11 +28,41 @@ async function refresh() {
     error.value = "无法读取下载记录。";
   }
 }
+const bookmarks = ref<string[]>([]);
+let revision = 0;
+async function edit(action = "list", value = "") {
+  const current = ++revision;
+  try {
+    if (action === "add") {
+      value = value.trim();
+      const url = new URL(value.includes("://") ? value : "https://" + value);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw Error();
+      value = url.href;
+    }
+    const result = await invoke<string[] | null>("browser_bookmarks", {action,address:value});
+    if (current !== revision) return;
+    if (result) bookmarks.value = result;
+    else {
+      const key = "browser.bookmarks";
+      let list: string[] = JSON.parse(localStorage.getItem(key) || "[]");
+      if (action !== "list") {
+        list = list.filter(item => item !== value);
+        if (action === "add") list.unshift(value);
+        localStorage.setItem(key, JSON.stringify(list));
+      }
+      bookmarks.value = list;
+    }
+    if (action !== "list") error.value = "";
+  } catch { error.value = "无法保存或读取书签，请检查网址。"; }
+}
+function loadBookmarks() { void edit(); }
 onMounted(() => {
+  loadBookmarks();
+  window.addEventListener("focus", loadBookmarks);
   void refresh();
   timer = setInterval(refresh, 1000);
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => { clearInterval(timer); window.removeEventListener("focus", loadBookmarks); });
 
 async function openFolder() {
   error.value = "";
@@ -79,6 +109,14 @@ defineExpose({ openWindow });
         </button>
       </div>
     </form>
+    <section class="download-section">
+      <h2>我的书签<button type="button" class="secondary" :disabled="!address.trim()" @click="edit('add', address)">添加书签</button></h2>
+      <p v-if="!bookmarks.length" class="section-description">输入网址添加书签，或在手机浏览器的悬浮菜单中收藏当前页。</p>
+      <div class="bookmark" v-for="url in bookmarks" :key="url">
+        <button type="button" @click="address = url; open()">{{ url }}</button>
+        <button type="button" @click="edit('remove', url)">删除书签</button>
+      </div>
+    </section>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <section class="download-section" aria-labelledby="browser-downloads">
       <h2 id="browser-downloads"><Download :size="20" aria-hidden="true" />下载<button type="button" class="secondary" @click="openFolder">打开下载目录</button></h2>
@@ -117,4 +155,7 @@ li span { align-self:start; color:#125440; background:#e6f5ee; border-radius:1re
 li .failed { background:#fff0eb; color:#9a3219; }
 progress { grid-column:1/-1; width:100%; height:.55rem; accent-color:#11644f; margin:.4rem 0; }
 small { font-variant-numeric:tabular-nums; }
+.bookmark { display:grid; grid-template-columns:minmax(0,1fr) auto; border-top:1px solid #edf3ee; }
+.bookmark button { background:transparent; border:0; color:#125440; text-align:left; padding:.7rem .3rem; overflow-wrap:anywhere; }
+.bookmark button:last-child { color:#985235; font-size:.85rem; }
 </style>
