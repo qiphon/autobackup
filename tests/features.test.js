@@ -359,3 +359,40 @@ it("上传中可排队重传，重复点击不会重复上传，保留其他失�
   expect(calls).toEqual([1,2,3,1,2]);
   expect(view.find(".failed-file").exists()).toBe(false);
 });
+
+it("按文件名跨页去重，同批只上传一次，大小写和扩展名不同仍上传", async () => {
+  const names = ["已有.jpg", "新图.jpg", "新图.jpg", "已有.JPG", "已有.mp4"];
+  responses.select_backup_sources = { items: names.map((name, index) => ({ index, name })) };
+  responses.list_file_backups = ({offset}) => offset === 0
+    ? {files: [], has_more: true}
+    : {files: [{name:"已有.jpg", id:"5", size:50}], has_more:false};
+  const view = await render(Files);
+  await click(view, "选择文件");
+  await click(view, "备份 5 个文件");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "upload_backup_file").map(([,args]) => args.index)).toEqual([1,3,4]);
+  expect(view.text()).toContain("已跳过 2 个同名文件");
+});
+
+it("重试前复查网盘，远端已存在时移除失败项且不再上传", async () => {
+  responses.select_backup_sources = {items:[{index:1,name:"旅行.jpg"}]};
+  responses.upload_backup_file = () => { throw "响应超时"; };
+  const view = await render(Files);
+  await click(view,"选择文件");
+  await click(view,"备份 1 个文件");
+  responses.list_file_backups = {files:[], names:["旅行.jpg"], has_more:false};
+  await click(view,"重新上传");
+  expect(view.find(".failed-file").exists()).toBe(false);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "upload_backup_file")).toHaveLength(1);
+  expect(view.text()).toContain("已跳过 1 个同名文件");
+});
+
+it("读取网盘失败时保留选择，避免重复上传", async () => {
+  responses.select_backup_sources = {items:[{index:0,name:"test.jpg"}]};
+  responses.list_file_backups = () => { throw "网络异常"; };
+  const view = await render(Files);
+  await click(view,"选择文件");
+  await click(view,"备份 1 个文件");
+  expect(invoke).not.toHaveBeenCalledWith("upload_backup_file", expect.anything());
+  expect(view.text()).toContain("备份 1 个文件");
+  expect(view.text()).toContain("网络异常");
+});

@@ -13,7 +13,27 @@ pub struct BackupFile {
 #[derive(Serialize)]
 pub struct BackupPage {
     files: Vec<BackupFile>,
+    names: Vec<String>,
     has_more: bool,
+}
+
+fn stored_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let name: String = name
+        .char_indices()
+        .take_while(|(index, _)| *index < 180)
+        .map(|(_, ch)| ch)
+        .collect();
+    name.trim_matches([' ', '.']).to_owned()
 }
 
 fn display_name(path: &str) -> String {
@@ -41,6 +61,10 @@ pub async fn list_file_backups(
         let client = BaiduClient::new()?;
         let (files, has_more) =
             client.list_file_backups(&tokens.access_token, &directory, offset)?;
+        let names = files.iter().filter_map(|file| {
+            let name = file.path.rsplit('/').next()?;
+            (!name.starts_with("autobackup-config-")).then(|| display_name(&file.path))
+        }).collect();
         let files = files
             .into_iter()
             .filter(|file| {
@@ -54,7 +78,7 @@ pub async fn list_file_backups(
                 size: file.size,
             })
             .collect();
-        Ok::<_, Error>(BackupPage { files, has_more })
+        Ok::<_, Error>(BackupPage { files, names, has_more })
     })
     .await
     .map_err(|_| "读取网盘备份任务中断。".to_owned())?
@@ -94,12 +118,23 @@ pub mod android {
         app: AppHandle,
         mode: String,
     ) -> Result<serde_json::Value, String> {
-        native(
+        let mut selection: serde_json::Value = native(
             &app,
             "selectBackupSources",
             serde_json::json!({ "mode": mode }),
         )
-        .await
+        .await?;
+        if let Some(items) = selection.get_mut("items").and_then(|v| v.as_array_mut()) {
+            for item in items {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    let key = stored_name(name);
+                    if key != name {
+                        item["storedName"] = key.into();
+                    }
+                }
+            }
+        }
+        Ok(selection)
     }
 
     #[derive(Deserialize)]
@@ -124,25 +159,11 @@ pub mod android {
         )
         .await?;
         let staged = TemporaryFile(staged.path);
-        let name: String = name
-            .chars()
-            .map(|ch| {
-                if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
-                    '_'
-                } else {
-                    ch
-                }
-            })
-            .collect();
-        let name: String = name
-            .char_indices()
-            .take_while(|(index, _)| *index < 180)
-            .map(|(_, ch)| ch)
-            .collect();
+        let name = stored_name(&name);
         let path = format!(
             "{directory}/autobackup-file-{}-{}",
             Uuid::new_v4(),
-            name.trim_matches([' ', '.'])
+            name
         );
         tauri::async_runtime::spawn_blocking(move || {
             let client = BaiduClient::new()?;
@@ -224,7 +245,13 @@ pub mod android {
 
 #[cfg(test)]
 mod tests {
-    use super::display_name;
+    use super::{display_name, stored_name};
+
+    #[test]
+    fn comparison_uses_the_same_name_as_upload() {
+        assert_eq!(stored_name(" 旅行:1.jpg "), "旅行_1.jpg");
+        assert_eq!(stored_name(&"图".repeat(80)), "图".repeat(60));
+    }
 
     #[test]
     fn restores_only_generated_backup_names() {

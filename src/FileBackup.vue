@@ -3,10 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { onUnmounted, ref, watch } from "vue";
 
 type Scope = "images" | "videos" | "folder" | "files";
-type Source = { index: number; name: string };
+type Source = { index: number; name: string; storedName?: string };
 type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
-type BackupPage = { files: Backup[]; has_more: boolean };
+type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string }>();
 const android = ref(false);
@@ -95,9 +95,26 @@ function upload(queue: Source[]) {
       .filter(item => queued.value.has(item.source.index)).map(item => item.source);
     let retryBatch = queue.length === 0;
     if (retryBatch) queue = nextRetries();
-    selected.value = [];
+    const known = new Set<string>();
     try {
       while (queue.length && valid()) {
+        batch.value = undefined;
+        try {
+          for (let start = 0; ; start += 100) {
+            progress.value = "正在核对网盘文件名 · 第 " + (start / 100 + 1) + " 页";
+            const page = await invoke<BackupPage>("list_file_backups", { folder, offset: start });
+            if (!valid()) return;
+            for (const name of page.names ?? page.files.map(file => file.name)) known.add(name);
+            if (!page.has_more) break;
+          }
+        } catch (problem) {
+          if (!valid()) return;
+          queued.value.clear();
+          progress.value = "";
+          throw new Error("无法核对网盘文件名，已暂停本批上传。请重试。" + String(problem));
+        }
+        selected.value = [];
+        let skipped = 0;
         batch.value = { done: 0, total: queue.length, name: "" };
         let failed = 0;
         for (const [index, source] of queue.entries()) {
@@ -109,14 +126,20 @@ function upload(queue: Source[]) {
           batch.value.name = source.name;
           progress.value = (retryBatch ? "正在重传 " : "正在上传 ") + (index + 1) + "/" + queue.length;
           try {
-            await invoke("upload_backup_file", { folder, ...source });
+            const name = source.storedName ?? source.name;
+            if (known.has(name)) {
+              skipped++;
+            } else {
+              await invoke("upload_backup_file", { folder, index: id, name: source.name });
+              known.add(name);
+            }
             if (!valid()) return;
             if (retryBatch) problems.value = problems.value.filter(item => item.source.index !== id);
           } catch (problem) {
             if (!valid()) return;
             failed++;
             const message = String(problem).includes("could not verify the existing destination file")
-              ? "无法核验网盘已有文件。建议先查看网盘备份，重传可能产生副本。"
+              ? "无法核验网盘已有文件。重试时会先按文件名检查。"
               : String(problem);
             const existing = retryBatch && problems.value.find(item => item.source.index === id);
             if (existing) existing.message = message;
@@ -125,8 +148,8 @@ function upload(queue: Source[]) {
           retrying.value = undefined;
           batch.value.done++;
         }
-        progress.value = (retryBatch ? "本次重传成功 " : "已备份 ") + (queue.length - failed)
-          + " 个文件，失败 " + failed + " 个。";
+        progress.value = (retryBatch ? "本次重传成功 " : "已备份 ") + (queue.length - failed - skipped)
+          + " 个文件，已跳过 " + skipped + " 个同名文件，失败 " + failed + " 个。";
         queue = nextRetries();
         retryBatch = true;
       }
@@ -164,9 +187,10 @@ function download(file: Backup) {
         <ul v-if="selected.length && scope === 'files'" class="backup-files">
           <li v-for="(file, index) in selected" :key="file.index">
             <span>{{ file.name }}</span>
-            <button type="button" class="secondary" @click="selected.splice(index, 1)">移除</button>
+            <button type="button" class="secondary" :disabled="Boolean(active)" @click="selected.splice(index, 1)">移除</button>
           </li>
         </ul>
+        <small v-if="selected.length">自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
         <button v-if="selected.length" class="primary" type="button" :disabled="Boolean(active)" @click="upload(selected)">
           备份 {{ selected.length }} 个文件
         </button>
