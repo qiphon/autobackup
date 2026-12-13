@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+tools="$ANDROID_HOME/build-tools/36.0.0"
+apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
+"$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/package.txt"
+grep -F "package: name='$1' versionCode='$((100000 + GITHUB_RUN_NUMBER))'" "$RUNNER_TEMP/package.txt"
+"$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/signer.txt"
+actual=$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/signer.txt")
+expected=$(keytool -exportcert -alias androiddebugkey -storepass android \
+  -keystore "$HOME/.android/debug.keystore" | sha256sum | cut -d' ' -f1)
+[[ -n "$actual" && "$actual" == "$expected" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
+echo "Android certificate SHA-256: $actual"

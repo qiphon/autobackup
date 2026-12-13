@@ -136,12 +136,15 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 @Suppress("DEPRECATION")
                 val current = manager.getPackageInfo(host.packageName, PackageManager.GET_SIGNATURES)
                 @Suppress("DEPRECATION")
-                val matches = archive.packageName == host.packageName &&
-                    archive.versionCode > current.versionCode &&
-                    !archive.signatures.isNullOrEmpty() &&
-                    archive.signatures.contentEquals(current.signatures)
-                if (!matches) {
-                    invoke.resolve(JSObject().apply { put("message", "安装包签名或版本不匹配，无法覆盖安装。") })
+                val problem = when {
+                    archive.packageName != host.packageName -> "安装包与当前应用不同，请确认普通版或 Preview 版。"
+                    archive.versionCode <= current.versionCode -> "安装包版本不高于当前版本，请重新检查更新。"
+                    archive.signatures.isNullOrEmpty() || !archive.signatures.contentEquals(current.signatures) ->
+                        "安装包签名不同，无法覆盖。请先保留本机配置，再迁移到固定签名版。"
+                    else -> null
+                }
+                if (problem != null) {
+                    invoke.resolve(JSObject().apply { put("message", problem) })
                     return@runOnUiThread
                 }
                 if (Build.VERSION.SDK_INT >= 26 && !manager.canRequestPackageInstalls()) {

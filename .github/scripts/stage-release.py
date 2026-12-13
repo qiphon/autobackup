@@ -1,5 +1,6 @@
 """Verify each required CI package before staging files for GitHub Releases."""
 
+import os
 import hashlib
 import json
 import shutil
@@ -44,6 +45,8 @@ def manifest(output: Path, tag: str, run_id: str) -> None:
                            state="uploaded", digest="sha256:" + digest))
     release = dict(tag_name=tag, draft=False, assets=assets,
                    body=f"Build: https://github.com/qiphon/autobackup/actions/runs/{run_id}")
+    if os.environ.get("CERTIFICATE"):
+        release["body"] += " Android-SHA256=" + os.environ["CERTIFICATE"]
     (output / "updates.json").write_text(json.dumps(release))
 
 

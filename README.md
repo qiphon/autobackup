@@ -90,6 +90,8 @@ Android 确认升级后由系统下载管理器接管，支持切到后台继续
 
 Android ARM64 首次安装可能需要允许本应用安装未知来源应用。要让不同构建可以覆盖安装，在 GitHub Actions Secrets 设置 `ANDROID_DEBUG_KEYSTORE_BASE64`，值为固定的 Android 调试 keystore 的 Base64（默认 androiddebugkey 别名及 android 密码）。已安装的 APK 必须使用相同签名。请勿将签名文件提交到仓库。
 
+首次设置固定签名时，在已安装 GitHub CLI 和 JDK 的个人电脑上，进入本分支仓库执行 `bash scripts/setup-android-signing.sh`。脚本会检查已有 Secret，缺少时生成固定预览签名并上传到 GitHub Actions Secrets，随后创建一个空提交触发构建。请安全备份本地密钥。临时签名的 APK 和 AAB 文件名含 `-temporary`，仅用于测试。迁移到固定签名版时，可先安装另一包名的版本保留原应用数据。卸载会清除本地凭据和设置。之后保持包名和证书一致即可覆盖升级。
+
 Windows 使用 EXE，macOS 打开 DMG，Linux 根据系统打开 DEB、RPM 或定位 AppImage。iOS 目前发布未签名 IPA，暂不提供应用内升级。
 
 ### 应用内浏览器

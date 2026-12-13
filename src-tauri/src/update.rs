@@ -76,6 +76,12 @@ fn latest(releases: Vec<Release>, package: &str, installed: u64) -> Option<Updat
             {
                 return None;
             }
+            #[cfg(target_os = "android")]
+            if !release.body.as_deref()?.split_whitespace().any(|word| {
+                word.strip_prefix("Android-SHA256=") == option_env!("AUTOBACKUP_SIGNER")
+            }) {
+                return None;
+            }
             let prefix = format!("{REPOSITORY}/actions/runs/");
             let build = release
                 .body?
@@ -201,6 +207,10 @@ pub async fn check_update(
     }
     #[cfg(not(target_os = "android"))]
     let _ = app;
+    #[cfg(target_os = "android")]
+    if option_env!("AUTOBACKUP_SIGNER").is_none() {
+        return Err("当前安装包使用临时签名，无法覆盖升级。请先保留配置，再安装固定签名版。".into());
+    }
     let Some(package) = package() else {
         return Ok(serde_json::Value::Null);
     };

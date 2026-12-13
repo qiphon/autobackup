@@ -69,3 +69,13 @@ class ReleaseTests(unittest.TestCase):
             data = self.packages[asset["name"]].read_bytes()
             self.assertEqual(asset["size"], len(data))
             self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(data).hexdigest())
+
+    def test_signing_identity_in_manifest(self):
+        import json
+        from unittest.mock import patch
+        manifest = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".github/scripts/stage-release.py"))["manifest"]
+        stage(self.root, self.output)
+        with patch.dict("os.environ", {"CERTIFICATE": "a" * 64}):
+            manifest(self.output, "v0.1.0-preview.40", "12346")
+        body = json.loads((self.output / "updates.json").read_text())["body"]
+        self.assertIn("Android-SHA256=" + "a" * 64, body.split())
