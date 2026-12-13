@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+mod album_worker;
 mod auth_storage;
 mod baidu_auth;
 mod browser;
@@ -30,6 +32,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
             browser::open_browser,
+            browser::open_download_folder,
             update::update_info,
             update::check_update,
             update::install_update,
@@ -45,6 +48,8 @@ pub fn run() {
             config_backup::backup_configuration,
             supports_file_backup,
             file_backup::list_file_backups,
+            #[cfg(target_os = "android")]
+            album_worker::media_backup,
             #[cfg(target_os = "android")]
             file_backup::android::select_backup_sources,
             #[cfg(target_os = "android")]

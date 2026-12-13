@@ -463,3 +463,36 @@ it("系统恢复不可用时允许手动输入", async () => {
   expect(view.text()).toContain("重装恢复不可用");
   expect(view.get("#secret-key").element.required).toBe(true);
 });
+
+it("网盘按类型展示文件夹，进入后仅显示该类别并支持返回", async () => {
+  responses.list_file_backups = {files:["a.JPG","b.mp4","autobackup-config-123.json","c.pdf"].map((name,i)=>({id:String(i),name,size:1024})), has_more:false};
+  const view = await render(Files);
+  await click(view,"查看网盘备份");
+  expect(view.findAll(".folder-card")).toHaveLength(4);
+  await view.get('[aria-label="打开图片文件夹"]').trigger("click");
+  expect(view.findAll(".cloud-file").filter(row => row.isVisible())).toHaveLength(1);
+  expect(view.text()).toContain("1.0 KB");
+  await click(view,"返回文件夹");
+  expect(view.get(".folder-card").isVisible()).toBe(true);
+});
+
+it("浏览器可直接打开下载目录并提示错误", async () => {
+  const view = await render(Browser);
+  responses.open_download_folder = () => { throw "请使用文件管理器"; };
+  await click(view,"打开下载目录");
+  expect(invoke).toHaveBeenCalledWith("open_download_folder");
+  expect(view.text()).toContain("请使用文件管理器");
+});
+
+it("后台备份必须主动开启，支持按范围关闭", async () => {
+  responses.media_backup = ({ mode }) => ({ mode: mode ?? "off", message:"等待调度" });
+  const view = await render(Files);
+  expect(view.get(".automatic select").element.value).toBe("off");
+  await view.get(".automatic select").setValue("images");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("media_backup", {folder:"AutoBackup",mode:"images"});
+  expect(view.text()).toContain("等待调度");
+  await view.get(".automatic select").setValue("off");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("media_backup", {folder:"AutoBackup",mode:"off"});
+});

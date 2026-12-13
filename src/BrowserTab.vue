@@ -23,6 +23,15 @@ onMounted(() => {
 });
 onUnmounted(() => clearInterval(timer));
 
+async function openFolder() {
+  error.value = "";
+  try {
+    await invoke("open_download_folder");
+  } catch (problem) {
+    error.value = String(problem);
+  }
+}
+
 async function open() {
   if (opening.value || !address.value.trim()) return;
   opening.value = true;
@@ -61,7 +70,7 @@ defineExpose({ openWindow });
     </form>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <section class="download-section" aria-labelledby="browser-downloads">
-      <h2 id="browser-downloads"><Download :size="20" aria-hidden="true" />下载</h2>
+      <h2 id="browser-downloads"><Download :size="20" aria-hidden="true" />下载<button type="button" class="secondary" @click="openFolder">打开下载目录</button></h2>
       <p v-if="!downloads.length" class="section-description">网页下载会自动保存到设备的下载目录。</p>
       <ul v-else>
         <li v-for="download in downloads" :key="download.id">
@@ -77,7 +86,8 @@ defineExpose({ openWindow });
 <style scoped>
 .browser-panel { width: min(100%, 52rem); margin: 0 auto; padding: 1.6rem 1rem; }
 h1, h2 { display: flex; align-items: center; gap: .65rem; }
-h2 { font-size: 1.1rem; }
+h2 { font-size: 1.1rem; flex-wrap: wrap; }
+h2 button { margin-left: auto; font-size: .88rem; }
 .address-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; }
 .download-section { margin-top: 2rem; }
 ul { list-style: none; margin: 0; padding: 0; }

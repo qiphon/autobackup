@@ -97,6 +97,27 @@ final class PermissionsPlugin: Plugin {
 
     private let downloadQueue = DispatchQueue(label: "com.qiphon.autobackup.downloads")
 
+    @objc func openDownloadFolder(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            do {
+                let files = FileManager.default
+                let dir = try files.url(for: .documentDirectory, in: .userDomainMask,
+                                        appropriateFor: nil, create: true)
+                    .appendingPathComponent("Downloads", isDirectory: true)
+                try files.createDirectory(at: dir, withIntermediateDirectories: true)
+                guard let host = self.manager.viewController, host.presentedViewController == nil else {
+                    invoke.reject("请先关闭浏览器")
+                    return
+                }
+                let picker = UIDocumentPickerViewController(documentTypes: ["public.item"], in: .import)
+                picker.directoryURL = dir
+                host.present(picker, animated: true) { invoke.resolve([:]) }
+            } catch {
+                invoke.reject("无法打开下载目录")
+            }
+        }
+    }
+
     @objc func saveBrowserDownload(_ invoke: Invoke) {
         do {
             let args = try invoke.parseArgs(BrowserSaveArgs.self)

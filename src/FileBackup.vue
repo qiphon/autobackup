@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
-import { onUnmounted, ref, watch } from "vue";
+import { Folder, FileText } from "@lucide/vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 
 type Scope = "images" | "videos" | "folder" | "files";
 type Source = { index: number; name: string; storedName?: string };
@@ -10,7 +11,36 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string }>();
 const android = ref(false);
-void invoke<boolean>("supports_file_backup").then(value => { android.value = value; });
+type Schedule = { mode: string; message: string };
+const schedule = ref<Schedule>({ mode: "off", message: "" });
+const changing = ref(false);
+const scheduleError = ref("");
+let timer: ReturnType<typeof setInterval> | undefined;
+let request = 0;
+async function configure(mode?: string) {
+  if (!android.value || !mounted) return;
+  const id = ++request;
+  changing.value = mode !== undefined;
+  try {
+    const result = await invoke<Schedule>("media_backup", {folder:props.folder, mode});
+    if (id === request && result) {
+      schedule.value = result;
+      if (mode !== undefined) scheduleError.value = "";
+    }
+  } catch (e) {
+    if (id === request) scheduleError.value = String(e);
+  } finally {
+    if (id === request) changing.value = false;
+  }
+}
+void invoke<boolean>("supports_file_backup").then(value => {
+  if (!mounted || !value) return;
+  android.value = true;
+  void configure();
+  timer = setInterval(() => {
+    if (!changing.value && !document.hidden && schedule.value.mode !== "off") void configure();
+  }, 4000);
+});
 const scope = ref<Scope>("files");
 const selected = ref<Source[]>([]);
 const files = ref<Backup[]>([]);
@@ -27,11 +57,31 @@ const listingLoaded = ref(false);
 let offset = 0;
 let mounted = true;
 
-onUnmounted(() => { mounted = false; });
+onUnmounted(() => { mounted = false; clearInterval(timer); });
+
+const category = ref("");
+function kind(name: string) {
+  if (name.startsWith("autobackup-config-") && name.endsWith(".json")) return "配置";
+  if (/\.(jpg|jpeg|png|gif|webp|heic|heif|avif|bmp|dng|tiff?)$/i.test(name)) return "图片";
+  if (/\.(mp4|mov|m4v|3gp|avi|mkv|webm|flv|wmv|mpeg)$/i.test(name)) return "视频";
+  if (/\.(mp3|aac|wav|flac|ogg|m4a)$/i.test(name)) return "音频";
+  if (/\.(pdf|docx?|xlsx?|pptx?|txt|md|csv)$/i.test(name)) return "文档";
+  return "其他";
+}
+const visibleFiles = computed(() => category.value ? files.value.filter(f => kind(f.name) === category.value) : files.value);
+const folders = computed(() => ["图片","视频","音频","文档","其他","配置"].map(name =>
+  ({name, count: files.value.filter(f => kind(f.name) === name).length})).filter(f => f.count));
+function size(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  const n = Math.min(3, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return (bytes / 1024 ** n).toFixed(1) + " " + ["B","KB","MB","GB"][n];
+}
 
 watch(scope, () => { selected.value = []; problems.value = []; progress.value = ""; });
 watch(() => props.folder, () => {
   generation++;
+  category.value = "";
+  void configure(schedule.value.mode);
   queued.value.clear();
   batch.value = undefined;
   selected.value = [];
@@ -74,6 +124,7 @@ async function fetchPage(folder: string, more = false) {
   files.value = more
     ? [...files.value, ...result.files.filter(file => !files.value.some(existing => existing.id === file.id))]
     : result.files;
+  if (!more) category.value = "";
   listingLoaded.value = true;
   hasMore.value = result.has_more;
   offset = start + 100;
@@ -195,6 +246,17 @@ function download(file: Backup) {
           备份 {{ selected.length }} 个文件
         </button>
       </div>
+      <div class="automatic">
+        <label for="automatic-scope">后台自动备份</label>
+        <select id="automatic-scope" :value="schedule.mode" :disabled="changing"
+          @change="configure(($event.target as HTMLSelectElement).value)">
+          <option value="off">关闭</option>
+          <option value="images">所有图片</option>
+          <option value="videos">所有视频</option>
+          <option value="both">图片和视频</option>
+        </select>
+        <small role="status">{{ scheduleError || schedule.message || "开启后自动扫描相册，联网后上传，可能使用移动流量。" }}</small>
+      </div>
     </template>
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>
     <div v-if="active || progress" class="transfer-status" role="status">
@@ -230,13 +292,25 @@ function download(file: Backup) {
     <button class="secondary" type="button" :disabled="Boolean(active)"
       @click="task('正在读取网盘备份…', () => fetchPage(folder))">查看网盘备份</button>
     <p v-if="listingLoaded && !files.length && !hasMore">该应用目录中暂无备份文件。</p>
-    <ul v-if="files.length" class="backup-files">
-      <li v-for="file in files" :key="file.id">
-        <span>{{ file.name }} <small>{{ file.size.toLocaleString() }} B</small></span>
-        <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
-          :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
-      </li>
-    </ul>
+    <section v-if="files.length" class="cloud">
+      <div v-if="!category" class="folders">
+        <button v-for="group in folders" :key="group.name" class="folder-card"
+          :aria-label="'打开' + group.name + '文件夹'" @click="category = group.name">
+          <Folder :size="32" fill="#bfe5ce" aria-hidden="true" />
+          <strong>{{ group.name }}</strong><small>{{ group.count }} 个文件</small>
+        </button>
+      </div>
+      <div v-else class="crumb"><button type="button" @click="category = ''">返回文件夹</button> / {{ category }}</div>
+      <small v-if="hasMore">仅统计已加载的文件，加载更多可查看其他备份。</small>
+      <ul class="backup-files" v-show="category">
+        <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
+          <FileText :size="21" aria-hidden="true" />
+          <span>{{ file.name }} <small>{{ size(file.size) }}</small></span>
+          <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
+            :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
+        </li>
+      </ul>
+    </section>
     <button v-if="hasMore" class="secondary" type="button" :disabled="Boolean(active)"
       @click="task('正在读取网盘备份…', () => fetchPage(folder, true))">加载更多</button>
   </section>
@@ -267,4 +341,14 @@ progress::-webkit-progress-value { background: var(--green); border-radius: 8px;
 .failures p { margin: 4px 0; color: #775345; font-size: .82rem; line-height: 1.5; }
 .failures button { min-height: 44px; padding: 0 10px; border-radius: 10px; background: white; border: 1px solid #ebc7af; color: #903c20; font-size: .83rem; font-weight: 650; cursor: pointer; }
 .failure-header button { background: #983f21; color: white; border: none; }
+.automatic, .cloud { margin-top: 16px; }
+.automatic { background: #f1f7f4; border-radius: 14px; padding: 14px; display: grid; gap: 8px; }
+.automatic small, .cloud small { color: var(--muted); line-height: 1.55; }
+.folders { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr)); gap: 10px; }
+.folder-card { display: grid; justify-items: start; gap: 5px; padding: 15px; color: var(--green); background: #f6fbf8; border: 1px solid var(--border); border-radius: 14px; cursor: pointer; }
+.folder-card:active { background: #def2e7; }
+.crumb button { min-height: 44px; background: none; color: var(--green); border: none; font-weight: bold; cursor: pointer; }
+.cloud-file { border-bottom: 1px solid var(--border); font-size: .9rem; }
+.cloud-file span { flex: 1; }
+.cloud-file button, .cloud-file svg { flex: none; white-space: nowrap; color: var(--green); }
 </style>

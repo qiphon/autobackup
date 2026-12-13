@@ -224,6 +224,7 @@ version = "0.1.0"
 dependencies = [
  "autobackup-lan",
  "baidu-netdisk",
+ "jni",
  "keyring",
  "percent-encoding",
  "reqwest 0.12.28",

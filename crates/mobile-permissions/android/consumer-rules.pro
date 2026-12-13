@@ -1,1 +1,2 @@
 -keep class com.qiphon.autobackup.permissions.PermissionsPlugin { *; }
+-keep class com.qiphon.autobackup.permissions.AlbumWorker { *; }

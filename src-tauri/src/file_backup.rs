@@ -17,7 +17,7 @@ pub struct BackupPage {
     has_more: bool,
 }
 
-fn stored_name(name: &str) -> String {
+pub(crate) fn stored_name(name: &str) -> String {
     let name: String = name
         .chars()
         .map(|ch| {
@@ -36,7 +36,7 @@ fn stored_name(name: &str) -> String {
     name.trim_matches([' ', '.']).to_owned()
 }
 
-fn display_name(path: &str) -> String {
+pub(crate) fn display_name(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or("file");
     name.strip_prefix("autobackup-file-")
         .and_then(|rest| rest.split_at_checked(37))
@@ -166,36 +166,40 @@ pub mod android {
             name
         );
         tauri::async_runtime::spawn_blocking(move || {
-            let client = BaiduClient::new()?;
-            let mut source = File::open(&staged.0)?;
-            let mut checkpoint: Option<UploadCheckpoint> = None;
-            for attempt in 0..2 {
-                let previous = checkpoint.clone();
-                match client.upload_resumable(
-                    &tokens.access_token,
-                    &path,
-                    &mut source,
-                    4 * 1024 * 1024,
-                    previous.as_ref(),
-                    |next| {
-                        checkpoint = Some(next.clone());
-                        Ok(())
-                    },
-                ) {
-                    Ok(_) => return Ok(()),
-                    Err(Error::Transport | Error::Timeout | Error::Http(500..=599))
-                        if attempt == 0 =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            unreachable!("the final attempt returns its result")
+            transfer(&tokens.access_token, &path, &staged.0)
         })
         .await
         .map_err(|_| "文件上传任务中断。".to_owned())?
         .map_err(|error| format!("上传失败（{error}）。"))
+    }
+
+    pub(crate) fn transfer(token: &str, path: &str, local: &std::path::Path) -> Result<(), Error> {
+        let client = BaiduClient::new()?;
+        let mut source = File::open(local)?;
+        let mut checkpoint: Option<UploadCheckpoint> = None;
+        for attempt in 0..2 {
+            let previous = checkpoint.clone();
+            match client.upload_resumable(
+                token,
+                path,
+                &mut source,
+                4 * 1024 * 1024,
+                previous.as_ref(),
+                |next| {
+                    checkpoint = Some(next.clone());
+                    Ok(())
+                },
+            ) {
+                Ok(_) => return Ok(()),
+                Err(Error::Transport | Error::Timeout | Error::Http(500..=599))
+                    if attempt == 0 =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the final attempt returns its result")
     }
 
     #[derive(Deserialize)]

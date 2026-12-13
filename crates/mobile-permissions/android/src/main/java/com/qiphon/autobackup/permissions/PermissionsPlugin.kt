@@ -78,6 +78,31 @@ class BrowserArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    private var observing = false
+
+    @Command
+    fun mediaBackup(invoke: Invoke) {
+        val args = invoke.parseArgs(AlbumOptions::class.java)
+        host.runOnUiThread {
+            if (!observing) {
+                (host as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.addObserver(
+                    object : androidx.lifecycle.DefaultLifecycleObserver {
+                        override fun onStop(owner: androidx.lifecycle.LifecycleOwner) {
+                            AlbumWorker.kick(host.applicationContext)
+                        }
+                    })
+                observing = true
+            }
+        }
+        authWorker.execute {
+            try {
+                invoke.resolve(AlbumWorker.configure(host.applicationContext, args))
+            } catch (_: Exception) {
+                invoke.reject("无法配置自动备份，请先连接网盘并在备份权限中允许访问所选类别的全部媒体。")
+            }
+        }
+    }
+
     private val updateWorker = Executors.newSingleThreadExecutor()
     private val updates by lazy { UpdateDownload(host.applicationContext) }
 
@@ -293,6 +318,31 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun openDownloadFolder(invoke: Invoke) {
+        host.runOnUiThread {
+            val relative = if (Build.VERSION.SDK_INT >= 29) "Download"
+                else "Android/data/${host.packageName}/files/Download"
+            val uri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents", "primary:$relative")
+            val folder = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+            }
+            try {
+                host.startActivity(folder)
+                invoke.resolve(JSObject())
+            } catch (_: Exception) {
+                try {
+                    if (Build.VERSION.SDK_INT < 29) throw IllegalStateException()
+                    host.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                    invoke.resolve(JSObject())
+                } catch (_: Exception) {
+                    invoke.reject("请使用文件管理器打开 $relative")
+                }
+            }
+        }
+    }
+
+    @Command
     fun saveBrowserDownload(invoke: Invoke) = backupWork(invoke) {
         val args = invoke.parseArgs(BackupSaveArgs::class.java)
         val source = File(args.path)
@@ -359,6 +409,9 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         val value = invoke.parseArgs(BaiduAuthArgs::class.java).value
         authWorker.execute {
             try {
+                if (value == null || org.json.JSONObject(value).isNull("tokens")) {
+                    AlbumWorker.disable(host.applicationContext)
+                }
                 baiduAuthStore.write(value)
                 invoke.resolve(JSObject())
             } catch (_: Exception) {

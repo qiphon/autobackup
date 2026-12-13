@@ -267,3 +267,23 @@ pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String>
     }
     Ok(())
 }
+
+#[tauri::command]
+pub async fn open_download_folder(app: AppHandle) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async::<serde_json::Value>("openDownloadFolder", ())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(mobile))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let dir = app.path().download_dir().map_err(|_| "无法定位下载目录。")?;
+        std::fs::create_dir_all(&dir).map_err(|_| "无法访问下载目录。")?;
+        app.opener().open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| "无法打开下载目录。")?;
+    }
+    Ok(())
+}

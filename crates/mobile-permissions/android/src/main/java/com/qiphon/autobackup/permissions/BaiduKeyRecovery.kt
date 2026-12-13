@@ -73,7 +73,7 @@ internal class BaiduKeyRecovery(private val context: Context) {
 
     fun write(value: String?) {
         if (value == null) forgotten.createNewFile()
-        local.write(value)
+        synchronized(BaiduAuthStore::class.java) { local.write(value) }
         if (value != null) forgotten.delete()
         synchronize(value)
     }
