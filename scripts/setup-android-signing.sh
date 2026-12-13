@@ -24,7 +24,13 @@ else
       -alias androiddebugkey -keyalg RSA -keysize 3072 -validity 10000 \
       -dname 'CN=AutoBackup Android Preview' -noprompt
   fi
-  keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey >/dev/null
+  digest=$(keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
+  if ! grep -Fxq KEY_PASSWORD <<< "$existing"; then
+    printf '%s' android | gh secret set KEY_PASSWORD --repo "$repo"
+  fi
+  if ! grep -Fxq SHA_256 <<< "$existing"; then
+    printf '%s' "$digest" | gh secret set SHA_256 --repo "$repo"
+  fi
   base64 < "$key" | tr -d '\r\n' | gh secret set "$secret" --repo "$repo"
   gh secret list --repo "$repo" --json name --jq '.[].name' | grep -Fx "$secret" >/dev/null || {
     echo "无法确认签名已写入，未触发构建。密钥保存在 $key"

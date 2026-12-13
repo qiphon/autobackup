@@ -29,6 +29,15 @@ android {
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.plus(100000) ?: tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    if (!System.getenv("AUTOBACKUP_SIGNER").isNullOrBlank()) {
+        val password = requireNotNull(System.getenv("KEY_PASSWORD"))
+        signingConfigs.getByName("debug") {
+            storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
+            keyAlias = "androiddebugkey"
+            storePassword = password
+            keyPassword = password
+        }
+    }
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"

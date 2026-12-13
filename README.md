@@ -110,7 +110,7 @@ Android 确认升级后由系统下载管理器接管，支持切到后台继续
 
 Android ARM64 首次安装可能需要允许本应用安装未知来源应用。要让不同构建可以覆盖安装，在 GitHub Actions Secrets 设置 `ANDROID_DEBUG_KEYSTORE_BASE64`，值为固定的 Android 调试 keystore 的 Base64（默认 androiddebugkey 别名及 android 密码）。已安装的 APK 必须使用相同签名。请勿将签名文件提交到仓库。
 
-首次设置固定签名时，在已安装 GitHub CLI 和 JDK 的个人电脑上，进入本分支仓库执行 `bash scripts/setup-android-signing.sh`。脚本会检查已有 Secret，缺少时生成固定预览签名并上传到 GitHub Actions Secrets，随后创建一个空提交触发构建。请安全备份本地密钥。非 PR 构建缺少签名密钥时会停止，避免发布无法覆盖升级的安装包。旧版文件名含 `-temporary` 时，请先导出加密配置。迁移到固定签名版时，可先安装另一包名的版本保留原应用数据。卸载会清除本地凭据和设置。之后保持包名和证书一致即可覆盖升级。
+首次设置固定签名时，手动配置时还需添加 Actions Secrets `KEY_PASSWORD`（密钥库和私钥共用的密码）和 `SHA_256`（签名证书 SHA-256 指纹，允许冒号分隔）。已有安装用户时请保留原证书。也可在已安装 GitHub CLI 和 JDK 的个人电脑上，进入本分支仓库执行 `bash scripts/setup-android-signing.sh`。脚本会检查已有 Secret，缺少时生成固定预览签名并上传到 GitHub Actions Secrets，随后创建一个空提交触发构建。请安全备份本地密钥。非 PR 构建缺少签名配置、密码错误或指纹不匹配时会停止，避免发布无法覆盖升级的安装包。旧版文件名含 `-temporary` 时，请先导出加密配置。迁移到固定签名版时，可先安装另一包名的版本保留原应用数据。卸载会清除本地凭据和设置。之后保持包名和证书一致即可覆盖升级。
 
 只有 Android 手机时，也可以在 Termux 中安装 GitHub CLI、Git 和 JDK，取得本分支后执行相同脚本。登录有仓库 Secrets 管理权限的账号。密钥仅保存在 Termux 私有目录和 GitHub Actions Secret 中，切勿把密钥内容发到聊天、日志或仓库文件。卸载 Termux 前需另行安全备份。
 
