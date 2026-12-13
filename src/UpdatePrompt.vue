@@ -1,11 +1,72 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
-type Update = { tag: string; build: string; size: number };
+type Progress = { phase?: string; downloaded?: number; message?: string };
+type Update = Progress & { tag: string; build: string; size: number };
 const update = ref<Update>();
 const downloading = ref(false);
 const message = ref("");
+const received = ref(0);
+const background = ref(false);
+const percent = computed(() => update.value?.size
+  ? Math.min(100, Math.floor(received.value * 100 / update.value.size)) : 0);
+const mb = (bytes: number) => (bytes / 1048576).toFixed(1);
+let timer: ReturnType<typeof setInterval> | undefined;
+let polling = false;
+let session = 0;
+
+function stop() {
+  session++;
+  clearInterval(timer);
+  downloading.value = false;
+  background.value = false;
+}
+
+function watchProgress() {
+  downloading.value = true;
+  timer = setInterval(poll, 750);
+}
+
+async function poll() {
+  if (!downloading.value || polling || document.visibilityState === "hidden") return;
+  const current = session;
+  polling = true;
+  try {
+    const status = await invoke<Progress>("update_progress");
+    if (current !== session || !update.value) return;
+    if (!status?.phase || status.phase === "failed") {
+      message.value = status?.message || "下载任务已结束，请重新检查升级。";
+      stop();
+      return;
+    }
+    received.value = Math.max(0, Math.min(update.value.size, status.downloaded ?? 0));
+    message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
+      : status.phase === "pending" ? "等待系统开始下载…" : "";
+    if (status.phase === "ready" && !document.hidden) {
+      received.value = update.value.size;
+      message.value = "正在校验安装包…";
+      const result = await invoke<string>("finish_update");
+      if (result === "deferred") {
+        message.value = "已下载，等待返回应用安装。";
+        return;
+      }
+      message.value = result;
+      stop();
+    }
+  } catch (error) {
+    message.value = String(error);
+    if (background.value) stop();
+  } finally {
+    polling = false;
+  }
+}
+
+onMounted(() => document.addEventListener("visibilitychange", poll));
+onUnmounted(() => {
+  stop();
+  document.removeEventListener("visibilitychange", poll);
+});
 
 const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
@@ -30,6 +91,17 @@ async function check() {
   try {
     update.value = await invoke<Update | undefined>("check_update");
     dismissed.value = false;
+    if (update.value?.phase) {
+      background.value = true;
+      received.value = Math.max(0, update.value.downloaded ?? 0);
+      if (update.value.phase === "failed") {
+        message.value = update.value.message || "下载失败，请重新检查升级。";
+        update.value = undefined;
+        background.value = false;
+        return;
+      }
+      watchProgress();
+    }
     message.value = update.value ? "" : "未发现可用更新。";
   } catch (error) {
     message.value = typeof error === "string" ? error : "检查失败，请稍后重试。";
@@ -46,16 +118,22 @@ function later() {
 }
 
 async function install() {
+  if (update.value?.phase) { await check(); return; }
   if (!update.value || downloading.value || checking.value) return;
-  downloading.value = true;
+  received.value = 0;
+  watchProgress();
   message.value = "";
   try {
-    message.value = await invoke<string>("install_update", { build: update.value.build });
+    const result = await invoke<string>("install_update", { build: update.value.build });
+    if (result === "queued") {
+      background.value = true;
+      return;
+    }
+    message.value = result;
   } catch (error) {
     message.value = String(error);
-  } finally {
-    downloading.value = false;
   }
+  stop();
 }
 </script>
 
@@ -69,13 +147,18 @@ async function install() {
     </template>
     <template v-if="update">
       <strong>发现新版 {{ update.tag }}</strong>
-      <p>{{ (update.size / 1048576).toFixed(1) }} MB · 下载并校验后将打开安装包。</p>
+      <section v-if="downloading" class="download-progress">
+        <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
+        <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
+        <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
+      </section>
+      <p v-else>{{ mb(update.size) }} MB · 下载并校验后将打开安装包。</p>
     </template>
     <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
-    <div v-if="update">
+    <div v-if="update && !downloading">
       <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
       <button class="primary" :disabled="downloading || checking" @click="install">
-        {{ downloading ? "正在下载并校验…" : "下载并升级" }}
+        {{ update.phase ? "重新检查升级" : "下载并升级" }}
       </button>
     </div>
   </aside>
@@ -87,4 +170,9 @@ async function install() {
 .update div { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 .update button { margin: 0; }
 .update .check-upgrade { width: 100%; margin-block: 14px; }
+.download-progress { margin-top: 12px; padding: 14px; border-radius: 12px; background: #edf7f1; color: var(--green); }
+.update .download-progress div { justify-content: space-between; font-variant-numeric: tabular-nums; }
+.download-progress progress { display: block; width: 100%; height: 9px; margin: 10px 0; accent-color: var(--green); }
+.download-progress progress::-webkit-progress-bar { background: #d4e7dd; border-radius: 8px; }
+.download-progress progress::-webkit-progress-value { background: var(--green); border-radius: 8px; }
 </style>

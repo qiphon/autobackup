@@ -33,6 +33,9 @@ pub fn run() {
             update::update_info,
             update::check_update,
             update::install_update,
+            update::update_progress,
+            #[cfg(target_os = "android")]
+            update::finish_update,
             browser::browser_downloads,
             baidu_auth::baidu_start_device_auth,
             baidu_auth::baidu_open_device_page,

@@ -39,7 +39,10 @@ pub struct Update {
 }
 
 #[derive(Default)]
-pub struct Updater(tokio::sync::Mutex<Option<Update>>);
+pub struct Updater(
+    tokio::sync::Mutex<Option<Update>>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+);
 
 fn package() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -185,9 +188,21 @@ pub fn update_info(app: AppHandle) -> serde_json::Value {
 }
 
 #[tauri::command]
-pub async fn check_update(state: tauri::State<'_, Updater>) -> Result<Option<Update>, String> {
+pub async fn check_update(
+    app: AppHandle,
+    state: tauri::State<'_, Updater>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let task = android_progress(&app).await?;
+        if task.get("phase").is_some() {
+            return Ok(task);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
     let Some(package) = package() else {
-        return Ok(None);
+        return Ok(serde_json::Value::Null);
     };
     let mut pending = state.0.lock().await;
     let installed = option_env!("GITHUB_RUN_ID")
@@ -209,10 +224,49 @@ pub async fn check_update(state: tauri::State<'_, Updater>) -> Result<Option<Upd
     .await
     .map_err(|_| "检查更新中断。")??;
     *pending = update.clone();
-    Ok(update)
+    Ok(serde_json::json!(update))
 }
 
-fn fetch(update: &Update, directory: PathBuf) -> Result<PathBuf, String> {
+#[cfg(target_os = "android")]
+async fn android_progress(app: &AppHandle) -> Result<serde_json::Value, String> {
+    tauri_plugin_autobackup_permissions::handle(app)
+        .run_mobile_plugin_async("updateProgress", serde_json::json!({}))
+        .await
+        .map_err(|_| "无法读取系统下载进度。".to_owned())
+}
+
+#[tauri::command]
+pub async fn update_progress(
+    app: AppHandle,
+    state: tauri::State<'_, Updater>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        android_progress(&app).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({
+            "phase": "running",
+            "downloaded": state.1.load(std::sync::atomic::Ordering::Relaxed)
+        }))
+    }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn finish_update(app: AppHandle) -> Result<String, String> {
+    let result: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
+        .run_mobile_plugin_async("finishUpdate", serde_json::json!({}))
+        .await
+        .map_err(|_| "无法启动系统安装器，请检查安装权限。".to_owned())?;
+    Ok(result["message"].as_str().unwrap_or("已打开安装器。").to_owned())
+}
+
+#[cfg(not(target_os = "android"))]
+fn fetch(update: &Update, directory: PathBuf, downloaded: &std::sync::atomic::AtomicU64) -> Result<PathBuf, String> {
     let url = format!(
         "{REPOSITORY}/releases/download/{}/{}",
         update.tag, update.name
@@ -238,6 +292,7 @@ fn fetch(update: &Update, directory: PathBuf) -> Result<PathBuf, String> {
         if total > update.size {
             return Err("安装包大小异常。".into());
         }
+        downloaded.store(total, std::sync::atomic::Ordering::Relaxed);
         hash.update(&buffer[..count]);
         temp.write_all(&buffer[..count])
             .map_err(|_| "无法写入安装包，请检查剩余空间。")?;
@@ -262,27 +317,30 @@ pub async fn install_update(
         .filter(|u| u.build == build)
         .cloned()
         .ok_or("请重新检查更新。")?;
-    let directory = app
-        .path()
-        .app_cache_dir()
-        .map_err(|_| "无法定位更新目录。")?
-        .join("updates");
-    let path = tauri::async_runtime::spawn_blocking(move || fetch(&update, directory))
-        .await
-        .map_err(|_| "下载更新中断。")??;
     #[cfg(target_os = "android")]
     {
-        let result: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
-            .run_mobile_plugin_async("installUpdate", serde_json::json!({"path": path}))
+        let url = format!("{REPOSITORY}/releases/download/{}/{}", update.tag, update.name);
+        let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async("enqueueUpdate", serde_json::json!({
+                "url": url, "size": update.size, "digest": update.digest,
+                "tag": update.tag, "build": update.build
+            }))
             .await
-            .map_err(|_| "无法启动系统安装器，请检查安装权限。")?;
-        return Ok(result["message"]
-            .as_str()
-            .unwrap_or("已打开安装器。")
-            .to_owned());
+            .map_err(|_| "无法启动后台下载，请检查系统下载管理器。".to_owned())?;
+        Ok("queued".to_owned())
     }
     #[cfg(not(target_os = "android"))]
     {
+        let downloaded = state.1.clone();
+        downloaded.store(0, std::sync::atomic::Ordering::Relaxed);
+        let directory = app
+            .path()
+            .app_cache_dir()
+            .map_err(|_| "无法定位更新目录。")?
+            .join("updates");
+        let path = tauri::async_runtime::spawn_blocking(move || fetch(&update, directory, &downloaded))
+            .await
+            .map_err(|_| "下载更新中断。")??;
         use tauri_plugin_opener::OpenerExt;
         #[cfg(target_os = "linux")]
         if path.extension().is_some_and(|ext| ext == "AppImage") {

@@ -396,3 +396,52 @@ it("读取网盘失败时保留选择，避免重复上传", async () => {
   expect(view.text()).toContain("备份 1 个文件");
   expect(view.text()).toContain("网络异常");
 });
+
+it("恢复系统升级下载，显示百分比和大小，完成后只触发一次安装", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  responses.check_update = { tag:"v2", build:"102", size:2097152, phase:"running", downloaded:1048576 };
+  responses.update_progress = { phase:"ready", downloaded:2097152 };
+  responses.finish_update = "请确认安装";
+  const view = await render(Update);
+  expect(view.text()).toContain("50%");
+  expect(view.text()).toContain("1.0 / 2.0 MB");
+  expect(view.get("progress").element.value).toBe(1048576);
+  await vi.advanceTimersByTimeAsync(2000);
+  await flushPromises();
+  expect(view.text()).toContain("请确认安装");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "finish_update")).toHaveLength(1);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "install_update")).toBe(false);
+});
+
+it("用户确认后由系统下载，失败时显示原因并允许重试", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  responses.check_update = {tag:"v2", build:"102", size:2097152};
+  responses.install_update = "queued";
+  responses.update_progress = {phase:"failed", message:"存储空间不足"};
+  const view = await render(Update);
+  await click(view, "下载并升级");
+  expect(view.text()).toContain("后台");
+  await vi.advanceTimersByTimeAsync(1500);
+  await flushPromises();
+  expect(view.text()).toContain("存储空间不足");
+  expect(view.text()).toContain("下载并升级");
+});
+
+it("后台完成时等待回到前台再启动安装", async () => {
+  vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+  responses.check_update = {tag:"v3", build:"103", size:10, phase:"running", downloaded:5};
+  responses.update_progress = {phase:"ready",downloaded:10};
+  responses.finish_update = "已打开安装器";
+  const visibility = vi.spyOn(document,"visibilityState","get").mockReturnValue("hidden");
+  try {
+    const view = await render(Update);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "finish_update")).toBe(false);
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushPromises();
+    expect(view.text()).toContain("已打开安装器");
+  } finally {
+    visibility.mockRestore();
+  }
+});

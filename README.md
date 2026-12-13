@@ -86,6 +86,8 @@ iOS 真机安装和 TestFlight 需要 Apple 签名及配置描述文件。macOS 
 
 启动后自动查询 GitHub Releases，按 Actions 构建编号比较包含当前平台安装包的已发布版本，包含预览版。点击「下载并升级」后，应用下载并校验文件大小和 SHA-256，再调起系统安装界面。选择「稍后」可跳过本次提示。
 
+Android 确认升级后由系统下载管理器接管，支持切到后台继续下载。回到应用或重新打开时自动读取进度，显示已下载大小、总大小和百分比。下载结束后在前台校验并打开安装器。系统下载管理器需要能访问 GitHub 下载地址，VPN 分流请同时覆盖系统下载管理器。强制停止应用或清除数据可能导致任务中断。
+
 Android ARM64 首次安装可能需要允许本应用安装未知来源应用。要让不同构建可以覆盖安装，在 GitHub Actions Secrets 设置 `ANDROID_DEBUG_KEYSTORE_BASE64`，值为固定的 Android 调试 keystore 的 Base64（默认 androiddebugkey 别名及 android 密码）。已安装的 APK 必须使用相同签名。请勿将签名文件提交到仓库。
 
 Windows 使用 EXE，macOS 打开 DMG，Linux 根据系统打开 DEB、RPM 或定位 AppImage。iOS 目前发布未签名 IPA，暂不提供应用内升级。

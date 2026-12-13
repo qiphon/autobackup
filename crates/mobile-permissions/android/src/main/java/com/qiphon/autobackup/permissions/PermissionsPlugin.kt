@@ -66,11 +66,6 @@ class BaiduAuthArgs {
 }
 
 @InvokeArg
-class InstallArgs {
-    lateinit var path: String
-}
-
-@InvokeArg
 class BrowserArgs {
     lateinit var url: String
     lateinit var downloads: Channel
@@ -83,11 +78,57 @@ class BrowserArgs {
     Permission(alias = "selection", strings = [permission.READ_MEDIA_VISUAL_USER_SELECTED])
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
+    private val updateWorker = Executors.newSingleThreadExecutor()
+    private val updates by lazy { UpdateDownload(host.applicationContext) }
+
     @Command
-    fun installUpdate(invoke: Invoke) {
+    fun enqueueUpdate(invoke: Invoke) {
+        val args = invoke.parseArgs(UpdateArgs::class.java)
+        updateWorker.execute {
+            try {
+                updates.enqueue(args)
+                invoke.resolve(JSObject())
+            } catch (_: Exception) {
+                invoke.reject("请检查系统下载管理器是否已启用。")
+            }
+        }
+    }
+
+    @Command
+    fun updateProgress(invoke: Invoke) {
+        updateWorker.execute {
+            try {
+                invoke.resolve(updates.status())
+            } catch (_: Exception) {
+                invoke.reject("无法读取系统下载进度。")
+            }
+        }
+    }
+
+    @Command
+    fun finishUpdate(invoke: Invoke) {
+        updateWorker.execute {
+            try {
+                updates.verify()
+                host.runOnUiThread {
+                    if (!host.hasWindowFocus()) {
+                        invoke.resolve(JSObject().apply { put("message", "deferred") })
+                    } else {
+                        updateWorker.execute { updates.clear() }
+                        installUpdate(invoke)
+                    }
+                }
+            } catch (_: Exception) {
+                updates.clear()
+                invoke.resolve(JSObject().apply { put("message", "安装包校验或保存失败，请检查剩余空间后重新下载。") })
+            }
+        }
+    }
+
+    private fun installUpdate(invoke: Invoke) {
         host.runOnUiThread {
             try {
-                val file = File(invoke.parseArgs(InstallArgs::class.java).path).canonicalFile
+                val file = updates.apk.canonicalFile
                 check(file.parentFile == File(host.cacheDir, "updates").canonicalFile)
                 val manager = host.packageManager
                 @Suppress("DEPRECATION")
