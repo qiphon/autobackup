@@ -46,6 +46,7 @@ class AuthorizationPageArgs {
 
 @InvokeArg
 class BackupSelectionArgs {
+    var append: Boolean = false
     lateinit var mode: String
 }
 
@@ -388,6 +389,40 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     private val authWorker = Executors.newSingleThreadExecutor()
 
     @Command
+    fun localProfile(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT < 26) {
+            invoke.reject("本地配置迁移需要 Android 8 或更新版本。")
+            return
+        }
+        val exporting = invoke.parseArgs(ProfileArgs::class.java).action == "export"
+        host.runOnUiThread {
+            val intent = Intent(if (exporting) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (exporting) "application/octet-stream" else "*/*"
+                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                if (exporting) putExtra(Intent.EXTRA_TITLE, "AutoBackup.abprofile")
+            }
+            startActivityForResult(invoke, intent, "localProfileResult")
+        }
+    }
+
+    @ActivityCallback
+    fun localProfileResult(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (uri == null || result.resultCode != Activity.RESULT_OK) {
+            invoke.resolve(JSObject().apply { put("done", false) })
+            return
+        }
+        authWorker.execute {
+            try {
+                invoke.resolve(ProfileFile.transfer(host, uri, invoke.parseArgs(ProfileArgs::class.java)))
+            } catch (_: Exception) {
+                invoke.reject("无法读写配置，请检查文件、备份密码和手机存储。")
+            }
+        }
+    }
+
+    @Command
     fun baiduRecoveryStatus(invoke: Invoke) {
         invoke.resolve(JSObject().apply { put("status", baiduAuthStore.status) })
     }
@@ -540,9 +575,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     private fun resolveBackupSources(invoke: Invoke, sources: List<Pair<Uri, String>>) {
-        backupSources.clear()
+        if (!invoke.parseArgs(BackupSelectionArgs::class.java).append) backupSources.clear()
+        val seen = backupSources.toHashSet()
         val items = JSONArray()
-        sources.forEachIndexed { index, (uri, name) ->
+        sources.forEach { (uri, name) ->
+            if (!seen.add(uri)) return@forEach
+            val index = backupSources.size
             backupSources.add(uri)
             items.put(JSObject().apply { put("index", index); put("name", name) })
         }

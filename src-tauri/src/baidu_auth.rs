@@ -415,3 +415,42 @@ fn auth_error(error: Error) -> String {
     }
     .into()
 }
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn local_profile(
+    handle: AppHandle,
+    session: State<'_, AuthSession>,
+    action: String,
+    password: String,
+    folder: String,
+    include_login: bool,
+) -> Result<serde_json::Value, String> {
+    use serde_json::{Value, json};
+    let importing = action == "import";
+    if !importing && action != "export" || password.encode_utf16().count() < 10 {
+        return Err("请检查备份操作和配置密码。".into());
+    }
+    if !importing {
+        crate::config_backup::app_directory(&folder)?;
+    }
+    let mut state = session.0.lock().await;
+    if importing && !matches!(*state, AuthState::Idle | AuthState::Failed(_)) {
+        return Err("当前已有连接，请先断开后再导入。".into());
+    }
+    let result: Value = tauri_plugin_autobackup_permissions::handle(&handle)
+        .run_mobile_plugin_async("localProfile", json!({
+            "action":action, "password":password, "folder":folder, "includeLogin":include_login
+        })).await.map_err(|e| e.to_string())?;
+    if result["done"] != true { return Ok(json!({"done":false})); }
+    let folder = result["folder"].as_str().ok_or("配置中缺少目录。")?;
+    crate::config_backup::app_directory(folder)?;
+    if importing {
+        let record: SavedAuth = serde_json::from_str(result["record"].as_str().ok_or("配置缺少凭据。")?)
+            .map_err(|_| "无法读取配置中的凭据。".to_string())?;
+        auth_storage::save(&handle, Some(&record)).await?;
+        *state = AuthState::Idle;
+    }
+    // Never expose the decrypted record to the webview.
+    Ok(json!({"done":true, "folder":folder}))
+}

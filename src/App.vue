@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import LocalProfile from "./LocalProfile.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
@@ -132,6 +133,16 @@ async function reset(forget = false) {
   });
 }
 
+async function restoreProfile(folder: string) {
+  backupFolder.value = folder;
+  saveBackupFolder();
+  secretKey.value = "";
+  savedAppKey.value = null;
+  page.value = "backup";
+  restoringConnection = true;
+  try { await run(refreshStatus); } finally { restoringConnection = false; }
+}
+
 async function refreshStatus() {
   const snapshot = await invoke<AuthSnapshot>("baidu_auth_status");
   const enteringIdle = status.value !== "idle" || savedAppKey.value !== snapshot.saved_app_key;
@@ -203,6 +214,9 @@ onUnmounted(() => clearInterval(statusTimer));
       </button>
     </nav>
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
+    <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
+      :can-export="status === 'connected' || !!savedAppKey" :can-import="status === 'idle'"
+      @restored="restoreProfile" />
     <div v-show="!settingsOpen">
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />

@@ -62,12 +62,12 @@ it("首页可切换三个标签，返回时保持输入", async () => {
 it("恢复登录显示文件入口，避免重复上传配置，断开时清除凭据", async () => {
   responses.baidu_auth_status = connected;
   const view = await render(App);
-  expect(view.get("select").element.value).toBe("files");
+  expect(view.get('input[value="files"]').element.checked).toBe(true);
   expect(invoke).not.toHaveBeenCalledWith("backup_configuration", expect.anything());
   responses.baidu_auth_status = idle;
   await click(view, "断开连接");
   expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: true });
-  expect(view.find("select").exists()).toBe(false);
+  expect(view.find(".choices").exists()).toBe(false);
 });
 
 it("已保存密钥允许留空重用，用户可清除", async () => {
@@ -114,7 +114,10 @@ it("设备码等待期间可打开授权页和取消", async () => {
 it.each(["images", "videos", "folder", "files"])("选择范围 %s 后等待用户确认上传", async mode => {
   responses.select_backup_sources = { items: [{ index: 5, name: "a.jpg" }] };
   const view = await render(Files);
-  await view.get("select").setValue(mode);
+  if (mode !== "files") {
+    await view.get('input[value="files"]').setValue(false);
+    await view.get('input[value="' + mode + '"]').setValue(true);
+  }
   await view.get(".auth-form button").trigger("click");
   await flushPromises();
   expect(invoke).toHaveBeenCalledWith("select_backup_sources", { mode });
@@ -129,7 +132,7 @@ it("多选移除、部分失败、仅重试失败文件", async () => {
   responses.upload_backup_file = ({ index }) => { if (index === 1) throw "网络中断"; };
   const view = await render(Files);
   await click(view, "选择文件");
-  await click(view, "移除");
+  await view.get(".file-choice input").setValue(false);
   await click(view, "备份 2 个文件");
   expect(view.text()).toContain("网络中断");
   responses.upload_backup_file = () => {};
@@ -256,7 +259,7 @@ it("取消文件选择不会自动上传", async () => {
 it("非 Android 保留网盘列表入口", async () => {
   responses.supports_file_backup = false;
   const view = await render(Files);
-  expect(view.find("select").exists()).toBe(false);
+  expect(view.find(".choices").exists()).toBe(false);
   await click(view, "查看网盘备份");
   expect(view.text()).toContain("暂无备份文件");
 });
@@ -487,12 +490,55 @@ it("浏览器可直接打开下载目录并提示错误", async () => {
 it("后台备份必须主动开启，支持按范围关闭", async () => {
   responses.media_backup = ({ mode }) => ({ mode: mode ?? "off", message:"等待调度" });
   const view = await render(Files);
-  expect(view.get(".automatic select").element.value).toBe("off");
-  await view.get(".automatic select").setValue("images");
+  expect(view.findAll(".automatic input:checked")).toHaveLength(0);
+  await view.get(".automatic input").setValue(true);
   await flushPromises();
   expect(invoke).toHaveBeenCalledWith("media_backup", {folder:"AutoBackup",mode:"images"});
   expect(view.text()).toContain("等待调度");
-  await view.get(".automatic select").setValue("off");
+  await view.get(".automatic input").setValue(false);
   await flushPromises();
   expect(invoke).toHaveBeenCalledWith("media_backup", {folder:"AutoBackup",mode:"off"});
+});
+
+it("勾选图片和视频后合并文件，取消的文件不上传", async () => {
+  const view = await render(Files);
+  responses.select_backup_sources = ({mode}) => ({items: [{ index: mode === "images" ? 7 : 8, name: mode === "images" ? "图.jpg" : "影.mp4" }]});
+  await view.get('input[value="files"]').setValue(false);
+  await view.get('input[value="images"]').setValue(true);
+  await view.get('input[value="videos"]').setValue(true);
+  await click(view,"扫描文件");
+  expect(invoke).toHaveBeenCalledWith("select_backup_sources", {mode:"videos", append:true});
+  expect(view.findAll(".file-choice input")).toHaveLength(2);
+  await view.get(".file-choice input").setValue(false);
+  await click(view,"备份 1 个文件");
+  expect(invoke.mock.calls.filter(([cmd])=>cmd === "upload_backup_file").map(([,args])=>args.index)).toEqual([8]);
+});
+
+it("导入本地配置后重新读取凭据和目录，不把密钥或令牌写入 Web 存储", async () => {
+  const view = await render(App);
+  await click(view,"设置");
+  responses.local_profile = {folder:"照片", done:true};
+  responses.baidu_auth_status = {...idle, saved_app_key:"restored"};
+  await view.get("#profile-password").setValue("test-passphrase");
+  await click(view,"导入加密配置");
+  expect(view.get("#app-key").element.value).toBe("restored");
+  expect(view.get("#backup-folder").element.value).toBe("照片");
+  expect(view.get("#profile-password").element.value).toBe("");
+  expect(JSON.stringify(localStorage)).not.toContain("test-passphrase");
+});
+
+it("本地导出默认排除登录令牌，明确勾选后才包含", async () => {
+  responses.baidu_auth_status = connected;
+  responses.local_profile = {done:true,folder:"AutoBackup"};
+  const view = await render(App);
+  await click(view,"设置");
+  for (const includeLogin of [false,true]) {
+    await view.get("#profile-password").setValue("test-only-password");
+    if (includeLogin) await view.get(".login input").setValue(true);
+    await click(view,"导出加密配置");
+    expect(invoke).toHaveBeenCalledWith("local_profile", {
+      action:"export", password:"test-only-password", folder:"AutoBackup", includeLogin
+    });
+    expect(view.get("#profile-password").element.value).toBe("");
+  }
 });

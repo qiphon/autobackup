@@ -4,6 +4,12 @@ umask 077
 repo=qiphon/autobackup
 branch=chore/android-bootstrap
 secret=ANDROID_DEBUG_KEYSTORE_BASE64
+if [[ -n "${PREFIX:-}" && "$PREFIX" == */com.termux/files/usr ]]; then
+  if ! command -v keytool >/dev/null || ! command -v gh >/dev/null; then
+    echo "请先在 Termux 运行 pkg install gh openjdk-17"
+    exit 1
+  fi
+fi
 command -v keytool >/dev/null || { echo "需要安装 JDK。"; exit 1; }
 gh auth status --hostname github.com >/dev/null || gh auth login --hostname github.com --web
 existing=$(gh secret list --repo "$repo" --json name --jq '.[].name')
@@ -20,6 +26,10 @@ else
   fi
   keytool -exportcert -keystore "$key" -storepass android -alias androiddebugkey >/dev/null
   base64 < "$key" | tr -d '\r\n' | gh secret set "$secret" --repo "$repo"
+  gh secret list --repo "$repo" --json name --jq '.[].name' | grep -Fx "$secret" >/dev/null || {
+    echo "无法确认签名已写入，未触发构建。密钥保存在 $key"
+    exit 1
+  }
   echo "请将 $key 备份到安全位置，切勿分享或提交。"
 fi
 # The working branch can contain CI before the default branch has a workflow.

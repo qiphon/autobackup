@@ -117,11 +117,12 @@ pub mod android {
     pub async fn select_backup_sources(
         app: AppHandle,
         mode: String,
+        append: Option<bool>,
     ) -> Result<serde_json::Value, String> {
         let mut selection: serde_json::Value = native(
             &app,
             "selectBackupSources",
-            serde_json::json!({ "mode": mode }),
+            serde_json::json!({ "mode": mode, "append": append.unwrap_or(false) }),
         )
         .await?;
         if let Some(items) = selection.get_mut("items").and_then(|v| v.as_array_mut()) {

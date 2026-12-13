@@ -41,7 +41,18 @@ void invoke<boolean>("supports_file_backup").then(value => {
     if (!changing.value && !document.hidden && schedule.value.mode !== "off") void configure();
   }, 4000);
 });
-const scope = ref<Scope>("files");
+const scopes = ref<Scope[]>(["files"]);
+const choices = [
+  ["files", "指定文件"], ["folder", "指定文件夹"], ["images", "所有图片"], ["videos", "所有视频"],
+] as const;
+const excluded = ref(new Set<number>());
+const chosen = computed(() => selected.value.filter(item => !excluded.value.has(item.index)));
+const limit = ref(50);
+function toggleAuto(mode: string, checked: boolean) {
+  const other = mode === "images" ? "videos" : "images";
+  const keep = schedule.value.mode === "both" || schedule.value.mode === other;
+  void configure(checked ? (keep ? "both" : mode) : (keep ? other : "off"));
+}
 const selected = ref<Source[]>([]);
 const files = ref<Backup[]>([]);
 const problems = ref<{ source: Source; message: string }[]>([]);
@@ -77,7 +88,7 @@ function size(bytes: number) {
   return (bytes / 1024 ** n).toFixed(1) + " " + ["B","KB","MB","GB"][n];
 }
 
-watch(scope, () => { selected.value = []; problems.value = []; progress.value = ""; });
+watch(scopes, () => { excluded.value.clear(); selected.value = []; problems.value = []; progress.value = ""; });
 watch(() => props.folder, () => {
   generation++;
   category.value = "";
@@ -109,10 +120,21 @@ async function task(action: string, run: () => Promise<void>) {
 
 function select() {
   void task("正在读取文件…", async () => {
-    const result = await invoke<Selection>("select_backup_sources", { mode: scope.value });
-    if (result.cancelled) return;
-    selected.value = result.items ?? [];
-    problems.value = [];
+    const current = generation;
+    const combined = new Map<number, Source>();
+    for (const mode of scopes.value) {
+      const args = combined.size ? { mode, append:true } : { mode };
+      const result = await invoke<Selection>("select_backup_sources", args);
+      if (!mounted || generation !== current) return;
+      if (result.cancelled) continue;
+      if (!combined.size) {
+        problems.value = [];
+        excluded.value.clear();
+        limit.value = 50;
+      }
+      for (const item of result.items ?? []) combined.set(item.index, item);
+      selected.value = [...combined.values()];
+    }
     progress.value = selected.value.length ? "" : "没有找到可备份的文件。";
   });
 }
@@ -225,36 +247,42 @@ function download(file: Backup) {
     <h2 id="file-backup-heading">文件备份与下载</h2>
     <template v-if="android">
       <div class="auth-form">
-        <label for="file-backup-scope">备份范围</label>
-        <select id="file-backup-scope" v-model="scope" :disabled="Boolean(active)">
-          <option value="files">自定义上传（可多选文件）</option>
-          <option value="images">所有图片</option>
-          <option value="videos">所有视频</option>
-          <option value="folder">指定文件夹及子文件夹中的所有文件</option>
-        </select>
-        <button class="secondary" type="button" :disabled="Boolean(active)" @click="select">
-          {{ scope === "files" ? "选择文件" : scope === "folder" ? "选择文件夹" : "扫描文件" }}
+        <fieldset class="choices" :disabled="Boolean(active)">
+          <legend>备份范围 · 可多选</legend>
+          <label v-for="[mode, title] in choices" :key="mode">
+            <input type="checkbox" v-model="scopes" :value="mode" />{{ title }}
+          </label>
+        </fieldset>
+        <button class="secondary" type="button" :disabled="Boolean(active) || !scopes.length" @click="select">
+          {{ scopes.includes("files") ? "选择文件" : scopes.includes("folder") ? "选择文件夹" : "扫描文件" }}
         </button>
-        <ul v-if="selected.length && scope === 'files'" class="backup-files">
-          <li v-for="(file, index) in selected" :key="file.index">
-            <span>{{ file.name }}</span>
-            <button type="button" class="secondary" :disabled="Boolean(active)" @click="selected.splice(index, 1)">移除</button>
-          </li>
-        </ul>
-        <small v-if="selected.length">自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
-        <button v-if="selected.length" class="primary" type="button" :disabled="Boolean(active)" @click="upload(selected)">
-          备份 {{ selected.length }} 个文件
-        </button>
+        <template v-if="selected.length">
+          <label class="all"><input type="checkbox" :checked="chosen.length === selected.length"
+            :indeterminate="chosen.length > 0 && chosen.length < selected.length" :disabled="!!active"
+            @change="excluded = ($event.target as HTMLInputElement).checked ? new Set() : new Set(selected.map(f => f.index))" />
+            全选 · 已选 {{ chosen.length }} / {{ selected.length }}</label>
+          <ul class="backup-files pick-list">
+            <li v-for="file in selected.slice(0, limit)" :key="file.index">
+              <label class="file-choice"><input type="checkbox" :disabled="!!active" :checked="!excluded.has(file.index)"
+                @change="excluded.has(file.index) ? excluded.delete(file.index) : excluded.add(file.index)" />
+                <span>{{ file.name }}</span></label>
+            </li>
+          </ul>
+          <button v-if="limit < selected.length" class="secondary" @click="limit += 50">显示更多文件</button>
+          <small>自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
+          <button class="primary" type="button" :disabled="!!active || !chosen.length" @click="upload(chosen)">
+            备份 {{ chosen.length }} 个文件
+          </button>
+        </template>
       </div>
       <div class="automatic">
-        <label for="automatic-scope">后台自动备份</label>
-        <select id="automatic-scope" :value="schedule.mode" :disabled="changing"
-          @change="configure(($event.target as HTMLSelectElement).value)">
-          <option value="off">关闭</option>
-          <option value="images">所有图片</option>
-          <option value="videos">所有视频</option>
-          <option value="both">图片和视频</option>
-        </select>
+        <fieldset class="choices" :disabled="changing">
+          <legend>后台自动备份</legend>
+          <label v-for="[mode,title] in choices.slice(2)" :key="mode">
+            <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
+              @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
+          </label>
+        </fieldset>
         <small role="status">{{ scheduleError || schedule.message || "开启后自动扫描相册，联网后上传，可能使用移动流量。" }}</small>
       </div>
     </template>
@@ -351,4 +379,13 @@ progress::-webkit-progress-value { background: var(--green); border-radius: 8px;
 .cloud-file { border-bottom: 1px solid var(--border); font-size: .9rem; }
 .cloud-file span { flex: 1; }
 .cloud-file button, .cloud-file svg { flex: none; white-space: nowrap; color: var(--green); }
+.choices { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+.choices legend { padding: 0 0 10px; font-weight: 700; font-size: .9rem; }
+.choices label, .file-choice, .all { display: flex; flex: 1; align-items: center; gap: 7px; min-height: 44px; cursor: pointer; }
+.choices label { padding: 8px; border: 1px solid var(--border); background: white; border-radius: 10px; }
+.choices label:has(:checked) { background: #e5f5ec; border-color: var(--green); color: var(--green); }
+.file-backup input[type=checkbox] { flex: none; width: 19px; height: 19px; margin: 0; accent-color: var(--green); }
+.pick-list { max-height: 32vh; overflow: auto; margin: 0; }
+.pick-list li { padding: 0; border-bottom: 1px solid var(--border); }
+.file-choice { min-width: 0; font-weight: 500; }
 </style>

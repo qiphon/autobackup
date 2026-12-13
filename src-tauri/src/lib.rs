@@ -51,6 +51,8 @@ pub fn run() {
             #[cfg(target_os = "android")]
             album_worker::media_backup,
             #[cfg(target_os = "android")]
+            baidu_auth::local_profile,
+            #[cfg(target_os = "android")]
             file_backup::android::select_backup_sources,
             #[cfg(target_os = "android")]
             file_backup::android::upload_backup_file,
