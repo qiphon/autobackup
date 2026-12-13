@@ -11,6 +11,8 @@ pub struct Download {
     name: String,
     status: &'static str,
     detail: String,
+    received: u64,
+    total: Option<u64>,
 }
 
 #[derive(Default)]
@@ -27,6 +29,38 @@ pub fn browser_downloads(downloads: State<'_, BrowserDownloads>) -> Vec<Download
         .lock()
         .map(|items| items.clone())
         .unwrap_or_default()
+}
+
+#[cfg(mobile)]
+fn show_progress(app: AppHandle, id: String) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let items = browser_downloads(app.state::<BrowserDownloads>());
+            let Some(task) = items.iter().find(|item| item.id == id) else { break };
+            let active = task.status == "downloading";
+            let mut lines = Vec::new();
+            let mut badge = String::new();
+            for item in items.iter().filter(|item| item.status == "downloading") {
+                let size = format!("{:.1} MB", item.received as f64 / 1048576.0);
+                let label = match item.total {
+                    Some(n) if item.received >= n => "保存中".into(),
+                    Some(n) => format!("{}%", item.received.saturating_mul(100) / n),
+                    None => "下载中".into(),
+                };
+                if badge.is_empty() { badge = label.clone(); }
+                lines.push(format!("{} · {} · {}", item.name, label, size));
+            }
+            let notice = if active { String::new() } else if task.status == "saved" {
+                format!("已保存 · {}", task.name)
+            } else { format!("下载失败 · {}", task.detail) };
+            let _: Result<serde_json::Value, _> = tauri_plugin_autobackup_permissions::handle(&app)
+                .run_mobile_plugin_async("browserProgress", serde_json::json!({
+                    "badge":badge, "summary":lines.join("\n"), "notice":notice
+                })).await;
+            if !active { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    });
 }
 
 fn queue_download(
@@ -59,6 +93,8 @@ fn queue_download(
                     .unwrap_or_else(|| "网页文件".into()),
                 status: "downloading",
                 detail: String::new(),
+                received: 0,
+                total: None,
             },
         );
         let at_capacity = items
@@ -75,12 +111,24 @@ fn queue_download(
         {
             items.remove(index);
         }
+        #[cfg(mobile)]
+        show_progress(app.clone(), id.clone());
         if at_capacity {
             return;
         }
     }
     tauri::async_runtime::spawn(async move {
-        let result = save_download(&app, url, name, cookie, user_agent).await;
+        let tracking = records.clone();
+        let key = id.clone();
+        let report = move |bytes: u64, total: Option<u64>| {
+            if let Ok(mut items) = tracking.lock()
+                && let Some(item) = items.iter_mut().find(|item| item.id == key)
+            {
+                item.total = total;
+                item.received = if bytes == 0 { 0 } else { item.received + bytes };
+            }
+        };
+        let result = save_download(&app, url, name, cookie, user_agent, report).await;
         if let Ok(mut items) = records.lock() {
             if let Some(item) = items.iter_mut().find(|item| item.id == id) {
                 match result {
@@ -105,6 +153,7 @@ async fn save_download(
     name: Option<String>,
     cookie: Option<String>,
     user_agent: Option<String>,
+    report: impl Fn(u64, Option<u64>) + Sync + Send + 'static,
 ) -> Result<(String, String), String> {
     #[cfg(mobile)]
     let directory = app.path().app_cache_dir();
@@ -113,7 +162,7 @@ async fn save_download(
     let directory = directory.map_err(|_| "无法定位下载目录。")?;
     let staged = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         std::fs::create_dir_all(&directory).map_err(|_| "无法创建下载目录。")?;
-        let (file, name) = download(url, name, cookie, user_agent, &directory)?;
+        let (file, name) = download(url, name, cookie, user_agent, &directory, &report)?;
         #[cfg(mobile)]
         return Ok((file, name));
         #[cfg(not(mobile))]

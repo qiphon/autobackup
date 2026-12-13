@@ -79,6 +79,23 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
+    private struct BrowserProgress: Decodable {
+        let badge: String
+        let summary: String
+        let notice: String
+    }
+
+    @objc func browserProgress(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(BrowserProgress.self)
+            DispatchQueue.main.async {
+                let browser = self.manager.viewController?.presentedViewController as? BrowserViewController
+                browser?.update(badge: args.badge, summary: args.summary, notice: args.notice)
+                invoke.resolve([:])
+            }
+        } catch { invoke.reject("无法更新下载进度") }
+    }
+
     @objc func openBrowser(_ invoke: Invoke) {
         do {
             let args = try invoke.parseArgs(BrowserArgs.self)

@@ -19,44 +19,72 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        let toolbar = UIToolbar()
-        toolbar.items = [
-            UIBarButtonItem(title: "后退", style: .plain, target: self, action: #selector(back)),
-            UIBarButtonItem(title: "刷新", style: .plain, target: self, action: #selector(reload)),
-            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
-            UIBarButtonItem(title: "关闭", style: .done, target: self, action: #selector(close))
-        ]
-        let layout = UIStackView(arrangedSubviews: [toolbar, web])
-        layout.axis = .vertical
-        layout.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(layout)
+        web.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(web)
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            layout.topAnchor.constraint(equalTo: safe.topAnchor),
-            layout.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
-            layout.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            layout.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 44)
+            web.topAnchor.constraint(equalTo: safe.topAnchor),
+            web.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            web.bottomAnchor.constraint(equalTo: safe.bottomAnchor)
         ])
-        let exit = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 116, height: 46))
-        exit.browser = self
-        exit.setTitle("退出浏览器", for: .normal)
-        exit.backgroundColor = .systemBlue
-        exit.layer.cornerRadius = 23
-        exit.addTarget(exit, action: #selector(BrowserExitButton.closePage), for: .touchUpInside)
+        exit.setTitle("•••", for: .normal)
+        exit.titleLabel?.font = .boldSystemFont(ofSize: 14)
+        exit.accessibilityLabel = "浏览器操作"
+        exit.backgroundColor = UIColor(red: 0.06, green: 0.33, blue: 0.26, alpha: 1)
+        exit.layer.cornerRadius = 29
+        exit.addTarget(self, action: #selector(menu), for: .touchUpInside)
         exit.addGestureRecognizer(UIPanGestureRecognizer(target: exit,
             action: #selector(BrowserExitButton.drag(_:))))
-        exit.center = CGPoint(x: view.bounds.maxX - 74, y: view.bounds.midY)
-        exit.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin, .flexibleBottomMargin]
+        exit.center = CGPoint(x: view.bounds.maxX - 48, y: view.bounds.maxY - 90)
+        exit.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin]
         view.addSubview(exit)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.load(URLRequest(url: address))
     }
 
-    @objc private func back() { web.goBack() }
-    @objc private func reload() { web.reload() }
-    @objc private func close() { dismiss(animated: true) }
+    private let exit = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 58, height: 58))
+    private weak var activeMenu: UIAlertController?
+    private var progress = ""
+
+    func update(badge: String, summary: String, notice: String) {
+        exit.setTitle(badge.isEmpty ? "•••" : badge, for: .normal)
+        progress = [summary, notice].filter { !$0.isEmpty }.joined(separator: "\n")
+        activeMenu?.message = progress
+    }
+
+    @objc private func menu() {
+        let panel = UIAlertController(title: "浏览器操作", message: progress, preferredStyle: .alert)
+        activeMenu = panel
+        panel.addTextField { field in
+            field.text = self.web.url?.absoluteString
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.clearButtonMode = .always
+        }
+        panel.addAction(UIAlertAction(title: "前往", style: .default) { [weak self, weak panel] _ in
+            let raw = panel?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let url = URL(string: raw.contains("://") ? raw : "https://" + raw),
+                  let host = url.host?.lowercased(), !host.isEmpty,
+                  ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                  url.user == nil, url.password == nil,
+                  !["tauri.localhost", "asset.localhost", "ipc.localhost"].contains(host),
+                  !(["localhost", "127.0.0.1", "[::1]"].contains(host) && url.port == 1420)
+            else {
+                self?.progress = "请输入有效的 HTTP 或 HTTPS 网址"
+                self?.menu()
+                return
+            }
+            self?.web.load(URLRequest(url: url))
+        })
+        if web.canGoBack { panel.addAction(UIAlertAction(title: "后退", style: .default) { _ in self.web.goBack() }) }
+        if web.canGoForward { panel.addAction(UIAlertAction(title: "前进", style: .default) { _ in self.web.goForward() }) }
+        panel.addAction(UIAlertAction(title: "刷新", style: .default) { _ in self.web.reload() })
+        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in self.dismiss(animated: true) })
+        panel.addAction(UIAlertAction(title: "收起", style: .cancel))
+        present(panel, animated: true)
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

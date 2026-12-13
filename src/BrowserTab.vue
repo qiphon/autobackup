@@ -3,7 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { onMounted, onUnmounted, ref } from "vue";
 import { ArrowRight, Download, Globe } from "@lucide/vue";
 
-type DownloadRecord = { id: string; name: string; status: "downloading" | "saved" | "failed"; detail: string };
+type DownloadRecord = { id: string; name: string; status: "downloading" | "saved" | "failed"; detail: string; received: number; total: number | null };
+function size(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / 1048576).toFixed(1) + " MB";
+}
+function label(d: DownloadRecord) {
+  if (d.status === "saved") return "已保存";
+  if (d.status === "failed") return "下载失败";
+  if (d.total == null) return "正在下载";
+  return d.received >= d.total ? "正在保存" : Math.floor(d.received * 100 / d.total) + "%";
+}
 const address = ref("");
 const opening = ref(false);
 const error = ref("");
@@ -75,7 +86,11 @@ defineExpose({ openWindow });
       <ul v-else>
         <li v-for="download in downloads" :key="download.id">
           <strong>{{ download.name }}</strong>
-          <span>{{ download.status === "saved" ? "已保存" : download.status === "failed" ? "下载失败" : "正在下载" }}</span>
+          <span :class="download.status">{{ label(download) }}</span>
+          <template v-if="download.status === 'downloading'">
+            <progress :aria-label="download.name" :value="download.total ? download.received : undefined" :max="download.total || 1"></progress>
+            <small>{{ size(download.received) }}{{ download.total ? " / " + size(download.total) : "" }}</small>
+          </template>
           <small v-if="download.detail">{{ download.detail }}</small>
         </li>
       </ul>
@@ -84,13 +99,22 @@ defineExpose({ openWindow });
 </template>
 
 <style scoped>
-.browser-panel { width: min(100%, 52rem); margin: 0 auto; padding: 1.6rem 1rem; }
+.browser-panel { width: min(100%, 52rem); margin: 0 auto; padding: 1rem 0; }
 h1, h2 { display: flex; align-items: center; gap: .65rem; }
 h2 { font-size: 1.1rem; flex-wrap: wrap; }
 h2 button { margin-left: auto; font-size: .88rem; }
 .address-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; }
-.download-section { margin-top: 2rem; }
+.download-section { margin-top: 1rem; }
 ul { list-style: none; margin: 0; padding: 0; }
 li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem 1rem; padding: .8rem 0; border-bottom: 1px solid #8884; overflow-wrap: anywhere; }
 small { grid-column: 1 / -1; opacity: .8; }
+h1 { color:#124c3c; font-size:1.4rem; margin:0 0 1rem; }
+form, .download-section { padding:1rem; background:white; border:1px solid #dce8e1; border-radius:20px; box-shadow:0 5px 16px #10463708; }
+h2 { margin:0 0 .65rem; }
+.field { min-width:0; }
+li:last-child { border:0; }
+li span { align-self:start; color:#125440; background:#e6f5ee; border-radius:1rem; padding:.2rem .6rem; font-size:.8rem; font-weight:600; }
+li .failed { background:#fff0eb; color:#9a3219; }
+progress { grid-column:1/-1; width:100%; height:.55rem; accent-color:#11644f; margin:.4rem 0; }
+small { font-variant-numeric:tabular-nums; }
 </style>

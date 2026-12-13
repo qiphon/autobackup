@@ -12,7 +12,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.LinearLayout
 import app.tauri.plugin.Channel
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -200,7 +199,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
-    private fun addFloatingExit(frame: android.widget.FrameLayout, dialog: Dialog, label: String) {
+    private fun addFloatingExit(frame: android.widget.FrameLayout, dialog: Dialog, label: String): Button {
         val close = Button(host).apply {
             text = label
             setOnClickListener { dialog.dismiss() }
@@ -267,6 +266,18 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             }
             true
         }
+        return close
+    }
+
+    private var browserMenu: BrowserMenu? = null
+
+    @Command
+    fun browserProgress(invoke: Invoke) {
+        val args = invoke.parseArgs(ProgressArgs::class.java)
+        host.runOnUiThread {
+            browserMenu?.update(args)
+            invoke.resolve(JSObject())
+        }
     }
 
     @Command
@@ -291,24 +302,18 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     put("cookie", CookieManager.getInstance().getCookie(url))
                     put("name", URLUtil.guessFileName(url, disposition, mime))
                 })
-                android.widget.Toast.makeText(host, "下载任务已提交，返回浏览器标签可查看状态", android.widget.Toast.LENGTH_SHORT).show()
-            }
-            val toolbar = LinearLayout(host).apply {
-                addView(Button(host).apply { text = "后退"; setOnClickListener { if (web.canGoBack()) web.goBack() } })
-                addView(Button(host).apply { text = "刷新"; setOnClickListener { web.reload() } })
-                addView(Button(host).apply { text = "关闭"; setOnClickListener { dialog.dismiss() } })
-            }
-            val layout = LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(toolbar)
-                addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+                android.widget.Toast.makeText(host, "开始下载，轻触悬浮按钮查看进度", android.widget.Toast.LENGTH_SHORT).show()
             }
             val frame = android.widget.FrameLayout(host)
-            frame.addView(layout)
-            addFloatingExit(frame, dialog, "退出浏览器")
+            frame.addView(web)
+            val menu = BrowserMenu(host, web, dialog)
+            browserMenu = menu
+            menu.attach(addFloatingExit(frame, dialog, "浏览器操作"))
             dialog.setContentView(frame)
             dialog.setOnDismissListener {
-                layout.removeView(web)
+                if (browserMenu === menu) browserMenu = null
+                menu.close()
+                frame.removeView(web)
                 web.stopLoading()
                 web.destroy()
             }

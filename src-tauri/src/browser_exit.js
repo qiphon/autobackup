@@ -3,7 +3,8 @@
   function attach() {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = "退出浏览器";
+    button.textContent = "•••";
+    button.setAttribute("aria-label", "浏览器操作");
     button.style.cssText = "position:fixed;right:calc(16px + env(safe-area-inset-right, 0px));bottom:calc(16px + env(safe-area-inset-bottom, 0px));z-index:2147483647;padding:12px 18px;border:0;border-radius:24px;color:white;background:#125440;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
     let start;
     let dragged = false;
@@ -27,8 +28,45 @@
       if (dragged) move(start.left + dx, start.top + dy);
     };
     button.onlostpointercapture = () => { start = undefined; };
+    const panel = document.createElement("dialog");
+    panel.style.cssText = "width:min(410px,84vw);border:none;border-radius:20px;background:white;color:#125440;padding:20px";
+    const root = document.createElement("div");
+    panel.append(root);
+    const menu = root.attachShadow({mode:"closed"});
+    const heading = document.createElement("strong");
+    heading.textContent = "浏览器操作";
+    const input = document.createElement("input");
+    input.setAttribute("aria-label", "网址");
+    input.style.cssText = "display:block;width:100%;box-sizing:border-box;margin:14px 0;padding:12px;border-radius:12px;border:1px solid #abcac0;font-size:16px";
+    menu.append(heading, input);
+    function go() {
+      const raw = input.value.trim();
+      try {
+        const url = new URL(raw.includes("://") ? raw : "https://" + raw);
+        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw Error();
+        location.assign(url.href);
+        panel.close();
+      } catch { input.setCustomValidity("请输入有效的 HTTP 或 HTTPS 网址"); input.reportValidity(); }
+    }
+    input.oninput = () => input.setCustomValidity("");
+    input.onkeydown = e => { if (e.key === "Enter") go(); };
+    for (const [title, action] of [
+      ["前往", go], ["后退", () => history.back()], ["前进", () => history.forward()],
+      ["刷新", () => location.reload()], ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
+    ]) {
+      const item = document.createElement("button");
+      item.textContent = title;
+      item.style.cssText = "border:none;border-radius:12px;padding:12px;margin:3px;background:#125440;color:white;cursor:pointer";
+      item.onclick = () => { if (action !== go) panel.close(); action(); };
+      menu.append(item);
+    }
+    document.documentElement.append(panel);
     button.onclick = event => {
-      if (!dragged || event.detail === 0) location.assign("https://exit.autobackup.invalid/");
+      if (dragged && event.detail !== 0) return;
+      input.value = location.href;
+      input.setCustomValidity("");
+      panel.showModal();
+      input.select();
     };
     window.addEventListener("resize", () => move(button.offsetLeft, button.offsetTop));
     document.documentElement.appendChild(button);

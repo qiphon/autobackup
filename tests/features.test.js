@@ -585,3 +585,18 @@ it("本地导出包含手动备份范围",async () => {
   await click(view,"导出加密配置");
   expect(invoke).toHaveBeenCalledWith("local_profile",expect.objectContaining({scopes:["files","images"]}));
 });
+
+it("浏览器区分确定进度、未知长度和文件落盘", async () => {
+  responses.browser_downloads = [
+    { id:"1", name:"a.zip", status:"downloading", received:524288, total:2097152 },
+    { id:"2", name:"b.mp4", status:"downloading", received:1048576, total:null },
+    { id:"3", name:"c.pdf", status:"downloading", received:256, total:256 },
+  ];
+  const view = await render(Browser);
+  const rows = view.findAll("li");
+  expect(rows[0].text()).toContain("25%");
+  expect(rows[0].get("progress").element.position).toBe(.25);
+  expect(rows[1].get("progress").element.position).toBe(-1);
+  expect(rows[1].text()).toContain("1.0 MB");
+  expect(rows[2].text()).toContain("正在保存");
+});
