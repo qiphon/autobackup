@@ -542,3 +542,46 @@ it("本地导出默认排除登录令牌，明确勾选后才包含", async () =
     expect(view.get("#profile-password").element.value).toBe("");
   }
 });
+
+it("已连接时仍能恢复历史配置，恢复范围并刷新自动备份状态", async () => {
+  responses.baidu_auth_status = connected;
+  responses.profile_history = ["1765000000000"];
+  const view = await render(App);
+  await click(view,"设置");
+  expect(view.text()).toContain("恢复历史备份");
+  expect(view.text()).toContain("导入加密配置");
+  responses.local_profile = {done:true, folder:"旧目录", scopes:["videos","folder"], mode:"both", hasLogin:true};
+  await view.get("#profile-password").setValue("history-test-pass");
+  await click(view,"恢复此备份");
+  expect(invoke).toHaveBeenCalledWith("local_profile",expect.objectContaining({action:"history",historyId:"1765000000000"}));
+  expect(view.get("#connected-backup-folder").element.value).toBe("旧目录");
+  expect(view.get('.choices input[value="videos"]').element.checked).toBe(true);
+  expect(view.get('.choices input[value="files"]').element.checked).toBe(false);
+  expect(invoke).toHaveBeenCalledWith("media_backup", {folder:"旧目录",mode:"both"});
+  expect(view.get("#profile-password").element.value).toBe("");
+});
+
+it("历史备份取消或密码错误时保留现有配置", async () => {
+  responses.baidu_auth_status = connected;
+  const view = await render(App);
+  await click(view,"设置");
+  for (const result of [{done:false}, () => { throw "密码错误"; }]) {
+    responses.local_profile = result;
+    await view.get("#profile-password").setValue("history-test-pass");
+    await click(view,"导入加密配置");
+    expect(view.get("#connected-backup-folder").element.value).toBe("AutoBackup");
+    expect(view.get("#profile-password").element.value).toBe("");
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "baidu_reset_auth")).toBe(false);
+  }
+});
+
+it("本地导出包含手动备份范围",async () => {
+  responses.baidu_auth_status = connected;
+  responses.local_profile = {done:true,folder:"AutoBackup"};
+  const view = await render(App);
+  await view.get('.choices input[value="images"]').setValue(true);
+  await click(view,"设置");
+  await view.get("#profile-password").setValue("history-test-pass");
+  await click(view,"导出加密配置");
+  expect(invoke).toHaveBeenCalledWith("local_profile",expect.objectContaining({scopes:["files","images"]}));
+});

@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { Folder, FileText } from "@lucide/vue";
 import { computed, onUnmounted, ref, watch } from "vue";
 
-type Scope = "images" | "videos" | "folder" | "files";
+import { readScopes, saveScopes, type Scope } from "./profileSettings";
+const emit = defineEmits<{ working: [busy:boolean] }>();
 type Source = { index: number; name: string; storedName?: string };
 type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
@@ -15,6 +16,7 @@ type Schedule = { mode: string; message: string };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
 const changing = ref(false);
 const scheduleError = ref("");
+const pendingMode = ref(localStorage.getItem("autobackup.pending-mode"));
 let timer: ReturnType<typeof setInterval> | undefined;
 let request = 0;
 async function configure(mode?: string) {
@@ -25,7 +27,11 @@ async function configure(mode?: string) {
     const result = await invoke<Schedule>("media_backup", {folder:props.folder, mode});
     if (id === request && result) {
       schedule.value = result;
-      if (mode !== undefined) scheduleError.value = "";
+      if (mode !== undefined) {
+        scheduleError.value = "";
+        pendingMode.value = null;
+        localStorage.removeItem("autobackup.pending-mode");
+      }
     }
   } catch (e) {
     if (id === request) scheduleError.value = String(e);
@@ -36,12 +42,13 @@ async function configure(mode?: string) {
 void invoke<boolean>("supports_file_backup").then(value => {
   if (!mounted || !value) return;
   android.value = true;
-  void configure();
+  const pending = pendingMode.value;
+  void configure(pending && ["images","videos","both"].includes(pending) ? pending : undefined);
   timer = setInterval(() => {
     if (!changing.value && !document.hidden && schedule.value.mode !== "off") void configure();
   }, 4000);
 });
-const scopes = ref<Scope[]>(["files"]);
+const scopes = ref<Scope[]>(readScopes() ?? ["files"]);
 const choices = [
   ["files", "指定文件"], ["folder", "指定文件夹"], ["images", "所有图片"], ["videos", "所有视频"],
 ] as const;
@@ -68,7 +75,8 @@ const listingLoaded = ref(false);
 let offset = 0;
 let mounted = true;
 
-onUnmounted(() => { mounted = false; clearInterval(timer); });
+watch([active, changing], () => emit("working", !!active.value || changing.value));
+onUnmounted(() => { emit("working", false); mounted = false; clearInterval(timer); });
 
 const category = ref("");
 function kind(name: string) {
@@ -88,11 +96,11 @@ function size(bytes: number) {
   return (bytes / 1024 ** n).toFixed(1) + " " + ["B","KB","MB","GB"][n];
 }
 
-watch(scopes, () => { excluded.value.clear(); selected.value = []; problems.value = []; progress.value = ""; });
+watch(scopes, () => { saveScopes(scopes.value); excluded.value.clear(); selected.value = []; problems.value = []; progress.value = ""; });
 watch(() => props.folder, () => {
   generation++;
   category.value = "";
-  void configure(schedule.value.mode);
+  if (mounted) void configure(schedule.value.mode);
   queued.value.clear();
   batch.value = undefined;
   selected.value = [];
@@ -283,6 +291,8 @@ function download(file: Backup) {
               @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
           </label>
         </fieldset>
+        <button v-if="pendingMode && scheduleError" class="secondary" type="button"
+          :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
         <small role="status">{{ scheduleError || schedule.message || "开启后自动扫描相册，联网后上传，可能使用移动流量。" }}</small>
       </div>
     </template>

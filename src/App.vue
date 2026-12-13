@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import { saveScopes, type ProfileResult } from "./profileSettings";
 import LocalProfile from "./LocalProfile.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
@@ -106,6 +107,7 @@ async function run(action: () => Promise<void>) {
 async function start() {
   await run(async () => {
     saveBackupFolder();
+    if (savedAppKey.value !== appKey.value.trim()) localStorage.removeItem("autobackup.pending-mode");
     try {
       await invoke("baidu_start_device_auth", {
         appKey: appKey.value,
@@ -125,7 +127,7 @@ async function reset(forget = false) {
   await run(async () => {
     const clear = forget || status.value === "connected";
     await invoke("baidu_reset_auth", { forget: clear });
-    if (clear) appKey.value = "";
+    if (clear) { appKey.value = ""; localStorage.removeItem("autobackup.pending-mode"); }
     secretKey.value = "";
     status.value = "idle";
     userCode.value = null;
@@ -133,8 +135,17 @@ async function reset(forget = false) {
   });
 }
 
-async function restoreProfile(folder: string) {
-  backupFolder.value = folder;
+const profileRevision = ref(0);
+const fileBusy = ref(false);
+async function restoreProfile(profile: ProfileResult) {
+  if (profile.scopes) saveScopes(profile.scopes);
+  if (profile.mode && profile.mode !== "off") localStorage.setItem("autobackup.pending-mode", profile.mode);
+  else localStorage.removeItem("autobackup.pending-mode");
+  status.value = "idle";
+  profileRevision.value++;
+  backupPath.value = "";
+  backupError.value = "";
+  backupFolder.value = profile.folder;
   saveBackupFolder();
   secretKey.value = "";
   savedAppKey.value = null;
@@ -213,10 +224,11 @@ onUnmounted(() => clearInterval(statusTimer));
         <Settings :size="16" aria-hidden="true" />设置
       </button>
     </nav>
-    <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
-      :can-export="status === 'connected' || !!savedAppKey" :can-import="status === 'idle'"
+      :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
+      :blocked="busy || backupRunning || fileBusy"
       @restored="restoreProfile" />
+    <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen">
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />
@@ -300,7 +312,7 @@ onUnmounted(() => clearInterval(statusTimer));
         </template>
 
         <template v-else>
-          <FileBackup :folder="savedBackupFolder" />
+          <FileBackup :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />
           <h1 id="auth-heading">百度网盘已连接</h1>
           <p class="section-description">授权已保存在本机，下次打开会自动恢复。</p>
           <div role="status">

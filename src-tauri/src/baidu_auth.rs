@@ -418,6 +418,25 @@ fn auth_error(error: Error) -> String {
 
 #[cfg(target_os = "android")]
 #[tauri::command]
+pub async fn profile_history(handle: AppHandle) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct History { items: Vec<String> }
+    let history: History = tauri_plugin_autobackup_permissions::handle(&handle)
+        .run_mobile_plugin_async("profileHistory", ()).await
+        .map_err(|_| "无法读取本机备份记录。".to_owned())?;
+    Ok(history.items)
+}
+
+#[cfg(target_os = "android")]
+#[derive(serde::Deserialize)]
+struct ProfileSettings {
+    scopes: Vec<String>,
+    mode: String,
+    lan: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
 pub async fn local_profile(
     handle: AppHandle,
     session: State<'_, AuthSession>,
@@ -425,32 +444,63 @@ pub async fn local_profile(
     password: String,
     folder: String,
     include_login: bool,
+    scopes: Option<Vec<String>>,
+    history_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     use serde_json::{Value, json};
-    let importing = action == "import";
-    if !importing && action != "export" || password.encode_utf16().count() < 10 {
+    use crate::lan_sharing;
+    let importing = matches!(action.as_str(), "import" | "history");
+    if (!importing && action != "export") || password.encode_utf16().count() < 10 {
         return Err("请检查备份操作和配置密码。".into());
     }
-    if !importing {
+    let settings = if importing { None } else {
         crate::config_backup::app_directory(&folder)?;
-    }
-    let mut state = session.0.lock().await;
-    if importing && !matches!(*state, AuthState::Idle | AuthState::Failed(_)) {
-        return Err("当前已有连接，请先断开后再导入。".into());
-    }
+        Some(json!({
+            "scopes": scopes.unwrap_or_else(|| vec!["files".to_owned()]),
+            "lan": lan_sharing::saved_name(&handle)?,
+        }).to_string())
+    };
     let result: Value = tauri_plugin_autobackup_permissions::handle(&handle)
         .run_mobile_plugin_async("localProfile", json!({
-            "action":action, "password":password, "folder":folder, "includeLogin":include_login
+            "action":action, "password":password, "folder":folder, "includeLogin":include_login,
+            "historyId":history_id, "settings":settings,
         })).await.map_err(|e| e.to_string())?;
     if result["done"] != true { return Ok(json!({"done":false})); }
     let folder = result["folder"].as_str().ok_or("配置中缺少目录。")?;
     crate::config_backup::app_directory(folder)?;
-    if importing {
-        let record: SavedAuth = serde_json::from_str(result["record"].as_str().ok_or("配置缺少凭据。")?)
-            .map_err(|_| "无法读取配置中的凭据。".to_string())?;
-        auth_storage::save(&handle, Some(&record)).await?;
-        *state = AuthState::Idle;
+    if !importing {
+        return Ok(json!({"done":true, "folder":folder, "remembered":result["remembered"]}));
     }
-    // Never expose the decrypted record to the webview.
-    Ok(json!({"done":true, "folder":folder}))
+    let record: SavedAuth = serde_json::from_str(result["record"].as_str().ok_or("配置缺少凭据。")?)
+        .map_err(|_| "无法读取配置中的凭据。".to_string())?;
+    let settings = result["settings"].as_str().map(serde_json::from_str::<ProfileSettings>)
+        .transpose().map_err(|_| "配置选项损坏。")?;
+    if let Some(s) = &settings {
+        if !matches!(s.mode.as_str(), "images" | "videos" | "both" | "off")
+            || s.scopes.len() > 4
+            || s.scopes.iter().any(|v| !matches!(v.as_str(), "images" | "videos" | "files" | "folder"))
+            || s.lan.as_deref().is_some_and(|v| !autobackup_lan::sharing::valid_name(v))
+        { return Err("配置选项无效。".into()); }
+    }
+    let mut state = session.0.lock().await;
+    if matches!(*state, AuthState::Device { .. }) {
+        return Err("请先取消正在进行的设备码授权。".into());
+    }
+    let previous = lan_sharing::saved_name(&handle)?;
+    let plugin = tauri_plugin_autobackup_permissions::handle(&handle);
+    let _: Value = plugin.run_mobile_plugin_async("mediaBackup", json!({"folder":folder,"mode":"off"}))
+        .await.map_err(|_| "无法暂停旧的后台备份。".to_owned())?;
+    if let Some(s) = &settings {
+        lan_sharing::restore_name(&handle, s.lan.as_deref())?;
+    }
+    if let Err(error) = auth_storage::save(&handle, Some(&record)).await {
+        if settings.is_some() { let _ = lan_sharing::restore_name(&handle, previous.as_deref()); }
+        return Err(error);
+    }
+    *state = AuthState::Idle;
+    Ok(json!({
+        "done":true, "folder":folder, "hasLogin":record.tokens.is_some(),
+        "scopes":settings.as_ref().map(|s| &s.scopes),
+        "mode":settings.as_ref().map(|s| &s.mode)
+    }))
 }

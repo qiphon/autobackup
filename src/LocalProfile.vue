@@ -1,25 +1,48 @@
 <script setup lang="ts">
 import { ref, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-const props = defineProps<{ folder:string; canExport:boolean; canImport:boolean }>();
-const emit = defineEmits<{ restored:[folder:string] }>();
+import { readScopes, type ProfileResult } from "./profileSettings";
+
+const props = defineProps<{ folder:string; canExport:boolean; pending:boolean; blocked:boolean }>();
+const emit = defineEmits<{ restored:[profile:ProfileResult] }>();
 const available = ref(false);
+const history = ref<string[]>([]);
 const password = ref("");
 const includeLogin = ref(false);
 const message = ref("");
 const busy = ref(false);
-onMounted(async () => { available.value = await invoke<boolean>("supports_file_backup"); });
-async function transfer(action:"export"|"import") {
-  if (busy.value) return;
+async function refresh() {
+  try { history.value = (await invoke<string[]>("profile_history")) ?? []; }
+  catch { message.value = "本机历史记录读取失败，仍可从文件恢复。"; }
+}
+onMounted(async () => {
+  available.value = await invoke<boolean>("supports_file_backup");
+  if (available.value) await refresh();
+});
+async function transfer(action:"export"|"import"|"history", historyId?:string) {
+  if (busy.value || props.pending || props.blocked) return;
+  if (password.value.length < 10) {
+    message.value = "请先输入导出时设置的配置文件密码，至少 10 个字符。";
+    return;
+  }
   busy.value = true;
-  message.value = "请选择本地文件…";
+  message.value = action === "history" ? "正在读取历史备份…" : "请选择本地文件…";
   try {
-    const result = await invoke<{done:boolean;folder:string}>("local_profile", {
+    const scopes = readScopes();
+    const result = await invoke<ProfileResult>("local_profile", {
       action, password:password.value, folder:props.folder, includeLogin:includeLogin.value,
+      ...(historyId ? {historyId} : {}),
+      ...(action === "export" && scopes ? {scopes} : {}),
     });
-    if (!result.done) { message.value = "已取消。"; return; }
-    if (action === "import") emit("restored", result.folder);
-    message.value = action === "export" ? "加密配置已保存。请妥善保管文件和密码。" : "已恢复本地配置，请关闭设置查看网盘连接状态。";
+    if (!result.done) { message.value = "已取消，未更改当前配置。"; return; }
+    if (action === "export") {
+      message.value = result.remembered === false ? "已导出文件，本机历史副本保存失败。" : "加密配置已保存，请妥善保管文件和密码。";
+      await refresh();
+    } else {
+      emit("restored", result);
+      message.value = (result.hasLogin ? "已读取密钥和令牌，请查看网盘连接状态。" : "已恢复应用密钥，未包含令牌，请重新授权。")
+        + (result.scopes ? "已读取备份范围和局域网设置。" : "旧备份不含其他设置，后台备份已暂停。");
+    }
   } catch (e) {
     message.value = String(e);
   } finally {
@@ -30,24 +53,40 @@ async function transfer(action:"export"|"import") {
 </script>
 <template>
   <section v-if="available" class="profile">
-    <strong>本地配置与迁移</strong>
-    <p>卸载前导出到手机「下载」或「文档」。重装后选择原文件并输入同一密码，即可恢复应用密钥和网盘目录。</p>
-    <label for="profile-password">配置文件密码（至少 10 个字符）</label>
-    <input id="profile-password" type="password" v-model="password" autocomplete="off" :disabled="busy" />
-    <label v-if="canExport" class="login"><input type="checkbox" v-model="includeLogin" :disabled="busy" />在加密文件中包含登录令牌</label>
-    <p v-if="includeLogin">持有文件和密码的人可能访问网盘。断开连接不会删除已导出的文件，令牌过期后需重新授权。</p>
-    <div>
-      <button class="primary" v-if="canExport" :disabled="busy || password.length < 10" @click="transfer('export')">导出加密配置</button>
-      <button class="secondary" v-if="canImport" :disabled="busy || password.length < 10" @click="transfer('import')">导入加密配置</button>
+    <h2>恢复历史备份</h2>
+    <p>读取本地 .abprofile 文件或选择下方历史记录。预览后确认恢复，无需先断开网盘。</p>
+    <label for="profile-password">配置文件密码</label>
+    <input id="profile-password" type="password" placeholder="导出时设置的密码，至少 10 个字符"
+      v-model="password" autocomplete="off" :disabled="busy" />
+    <p v-if="pending || blocked">请先结束授权或当前备份任务。</p>
+    <button class="primary" :disabled="pending || busy || blocked" @click="transfer('import')">导入加密配置</button>
+    <p v-if="message" role="status" class="notice">{{ message }}</p>
+    <h3>本机历史 · {{ history.length }}</h3>
+    <p v-if="!history.length">暂无历史记录。旧版或重装前的备份请从「下载」或「文档」导入。</p>
+    <div v-for="id in history" :key="id" class="history-row">
+      <time>{{ new Date(Number(id)).toLocaleString("zh-CN", { hour12:false }) }}</time>
+      <button class="secondary" :disabled="pending || busy || blocked" @click="transfer('history', id)">恢复此备份</button>
     </div>
-    <p role="status" v-if="message">{{ message }}</p>
+    <template v-if="canExport">
+      <h3>创建本地备份</h3>
+      <p>使用上方密码保存 App Key、Secret Key、网盘目录、备份范围、后台模式和局域网用户名。本机保留最近 10 份加密副本，卸载前请另存到共享目录。</p>
+      <label class="login"><input type="checkbox" v-model="includeLogin" :disabled="busy" />在加密文件中包含登录令牌</label>
+      <p v-if="includeLogin">持有文件和密码的人可能访问网盘。断开连接不会删除已导出的文件，令牌过期后需重新授权。</p>
+      <button class="secondary" :disabled="pending || busy || blocked || password.length < 10" @click="transfer('export')">导出加密配置</button>
+    </template>
   </section>
 </template>
 <style scoped>
-.profile { background:white; border:1px solid var(--border); border-radius:16px; padding:16px; }
-p { color:var(--muted); font-size:.88rem; line-height:1.6; }
+.profile { background:white; border:1px solid var(--border); border-radius:16px; padding:16px; margin-bottom:16px; }
+h2,h3 { font-size:1rem; margin:0; }
+h3 { margin-top:20px; border-top:1px solid var(--border); padding-top:16px; }
+p,time { color:var(--muted); font-size:.88rem; line-height:1.6; }
+.notice { padding:10px; border-radius:10px; color:var(--green); background:#eef7f2; overflow-wrap:anywhere; }
 #profile-password { font:inherit; width:100%; min-height:46px; border:1px solid var(--border); border-radius:10px; padding:10px; }
-.login, .profile div { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.login, .history-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:space-between; }
+.login { justify-content:flex-start; }
 .login input { width:20px; height:20px; accent-color:var(--green); }
-button { flex:1; white-space:nowrap; margin-top:12px; }
+button { white-space:nowrap; margin-top:12px; }
+.profile > button { width:100%; }
+.history-row button { font-size:.85rem; padding:8px; min-height:44px; }
 </style>

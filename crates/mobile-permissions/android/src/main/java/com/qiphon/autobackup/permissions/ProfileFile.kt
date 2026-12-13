@@ -5,6 +5,7 @@ import android.net.Uri
 import app.tauri.annotation.InvokeArg
 import app.tauri.plugin.JSObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -19,6 +20,8 @@ class ProfileArgs {
     lateinit var password: String
     lateinit var folder: String
     var includeLogin = false
+    var historyId: String? = null
+    var settings: String? = null
 }
 
 internal object ProfileFile {
@@ -55,32 +58,65 @@ internal object ProfileFile {
             bytes.copyOfRange(start + 16, start + 28), bytes.copyOfRange(start + 28, bytes.size))
     }
 
-    fun transfer(c: Context, uri: Uri, args: ProfileArgs): JSObject {
-        require(uri.scheme == "content")
+    private fun directory(c: Context) = File(c.noBackupFilesDir, "profile-history")
+    private val idPattern = Regex("[0-9]{13}")
+
+    fun history(c: Context): List<String> = directory(c).list().orEmpty()
+        .filter { idPattern.matches(it) }.sortedDescending()
+
+    private fun remember(c: Context, bytes: ByteArray): Boolean = runCatching {
+        val dir = directory(c)
+        dir.mkdirs()
+        val temp = File.createTempFile("profile", ".tmp", dir)
+        try {
+            temp.writeBytes(bytes)
+            check(temp.renameTo(File(dir, System.currentTimeMillis().toString())))
+        } finally { temp.delete() }
+        history(c).drop(10).forEach { File(dir, it).delete() }
+        true
+    }.getOrDefault(false)
+
+    fun transfer(c: Context, uri: Uri?, args: ProfileArgs): JSObject {
         val resolver = c.contentResolver
         val result = JSObject()
         if (args.action == "export") {
+            require(uri != null && uri.scheme == "content")
             val record = JSONObject(checkNotNull(BaiduAuthStore(c).read()))
             if (!args.includeLogin) record.put("tokens", JSONObject.NULL).put("expires_at", 0)
+            val settings = JSONObject(requireNotNull(args.settings))
+            val mode = c.getSharedPreferences("album-sync", Context.MODE_PRIVATE).getString("mode", "off")
+            settings.put("mode", mode)
             val payload = JSONObject().put("folder", args.folder).put("record", record)
+                .put("settings", settings).put("version", 2)
             val data = encrypt(args.password, payload.toString().toByteArray())
             checkNotNull(resolver.openOutputStream(uri, "wt")).use { it.write(data) }
+            result.put("remembered", remember(c, data))
             result.put("folder", args.folder)
         } else {
+            val input = if (args.action == "history") {
+                val id = requireNotNull(args.historyId)
+                require(idPattern.matches(id))
+                File(directory(c), id).inputStream()
+            } else {
+                require(uri != null && uri.scheme == "content")
+                checkNotNull(resolver.openInputStream(uri))
+            }
             val bytes = ByteArrayOutputStream()
-            checkNotNull(resolver.openInputStream(uri)).use { input ->
+            input.use {
                 val block = ByteArray(8192)
                 while (true) {
-                    val count = input.read(block)
+                    val count = it.read(block)
                     if (count < 0) break
                     require(bytes.size() + count <= limit)
                     bytes.write(block, 0, count)
                 }
             }
-            val data = decrypt(args.password, bytes.toByteArray())
-            val payload = JSONObject(data.toString(Charsets.UTF_8))
+            val encrypted = bytes.toByteArray()
+            val payload = JSONObject(decrypt(args.password, encrypted).toString(Charsets.UTF_8))
+            require(payload.optInt("version", 1) in 1..2)
             result.put("folder", payload.getString("folder"))
             result.put("record", payload.getJSONObject("record").toString())
+            payload.optJSONObject("settings")?.let { result.put("settings", it.toString()) }
         }
         result.put("done", true)
         return result

@@ -389,18 +389,30 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     private val authWorker = Executors.newSingleThreadExecutor()
 
     @Command
+    fun profileHistory(invoke: Invoke) {
+        authWorker.execute {
+            invoke.resolve(JSObject().apply { put("items", JSONArray(ProfileFile.history(host))) })
+        }
+    }
+
+    @Command
     fun localProfile(invoke: Invoke) {
         if (Build.VERSION.SDK_INT < 26) {
             invoke.reject("本地配置迁移需要 Android 8 或更新版本。")
             return
         }
-        val exporting = invoke.parseArgs(ProfileArgs::class.java).action == "export"
+        val args = invoke.parseArgs(ProfileArgs::class.java)
+        if (args.action == "history") {
+            processProfile(invoke, null)
+            return
+        }
+        val exporting = args.action == "export"
         host.runOnUiThread {
             val intent = Intent(if (exporting) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = if (exporting) "application/octet-stream" else "*/*"
                 putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-                if (exporting) putExtra(Intent.EXTRA_TITLE, "AutoBackup.abprofile")
+                if (exporting) putExtra(Intent.EXTRA_TITLE, "AutoBackup-${System.currentTimeMillis()}.abprofile")
             }
             startActivityForResult(invoke, intent, "localProfileResult")
         }
@@ -413,9 +425,44 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             invoke.resolve(JSObject().apply { put("done", false) })
             return
         }
+        processProfile(invoke, uri)
+    }
+
+    private fun processProfile(invoke: Invoke, uri: Uri?) {
         authWorker.execute {
             try {
-                invoke.resolve(ProfileFile.transfer(host, uri, invoke.parseArgs(ProfileArgs::class.java)))
+                val args = invoke.parseArgs(ProfileArgs::class.java)
+                val result = ProfileFile.transfer(host, uri, args)
+                if (args.action == "export") {
+                    invoke.resolve(result)
+                    return@execute
+                }
+                val record = org.json.JSONObject(result.getString("record"))
+                val app = record.getJSONObject("app")
+                val key = app.getString("client_id")
+                require(key.isNotBlank() && app.getString("client_secret").isNotBlank())
+                val login = if (record.isNull("tokens")) "未包含登录令牌，恢复后需重新授权" else "包含登录令牌，过期时需重新授权"
+                val settings = if (result.has("settings")) org.json.JSONObject(result.getString("settings")) else null
+                val scopeLabels = mapOf("images" to "所有图片", "videos" to "所有视频",
+                    "folder" to "指定文件夹", "files" to "指定文件", "both" to "图片和视频", "off" to "关闭")
+                val summary = if (settings == null) "旧版配置不含备份范围和局域网设置。" else {
+                    val scopes = settings.getJSONArray("scopes")
+                    val names = (0 until scopes.length()).map { scopeLabels[scopes.getString(it)] }.joinToString("、")
+                    val mode = scopeLabels[settings.getString("mode")]
+                    "备份范围：${names.ifEmpty { "未选择" }}\n后台自动备份：$mode\n局域网用户名：" +
+                        (if (settings.isNull("lan")) "未设置" else settings.getString("lan"))
+                }
+                val message = "App Key：••••${key.takeLast(4)}，含 Secret Key\n$login\n网盘目录：${result.getString("folder")}\n$summary\n\n将替换当前凭据。已开启的后台备份会按恢复后的设置运行。"
+                host.runOnUiThread {
+                    fun cancel() = invoke.resolve(JSObject().apply { put("done", false) })
+                    if (host.isFinishing || host.isDestroyed) { cancel(); return@runOnUiThread }
+                    android.app.AlertDialog.Builder(host).setTitle("确认恢复历史备份？")
+                        .setMessage(message)
+                        .setNegativeButton("取消") { _, _ -> cancel() }
+                        .setOnCancelListener { cancel() }
+                        .setPositiveButton("确认恢复") { _, _ -> invoke.resolve(result) }
+                        .show()
+                }
             } catch (_: Exception) {
                 invoke.reject("无法读写配置，请检查文件、备份密码和手机存储。")
             }

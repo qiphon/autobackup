@@ -43,6 +43,23 @@ pub(crate) fn saved_name(app: &AppHandle) -> Result<Option<String>, String> {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn restore_name(app: &AppHandle, name: Option<&str>) -> Result<(), String> {
+    let path = name_path(app)?;
+    if let Some(value) = name {
+        if !valid_name(value) { return Err("备份中的局域网用户名无效。".into()); }
+        std::fs::create_dir_all(path.parent().ok_or("无法保存用户名。")?)
+            .map_err(|_| "无法保存用户名。")?;
+        std::fs::write(path, value).map_err(|_| "无法保存用户名。".to_owned())
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("无法清除旧用户名。".into()),
+        }
+    }
+}
+
 #[cfg(mobile)]
 async fn native<T: serde::de::DeserializeOwned>(
     app: &AppHandle,
