@@ -42,6 +42,10 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            src-tauri/gen/android/**/*.gradle*
+            crates/mobile-permissions/android/build.gradle.kts
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -70,7 +74,18 @@ jobs:
           else
             echo "::warning::Configure ANDROID_DEBUG_KEYSTORE_BASE64 for upgrades across preview builds"
           fi
-      - run: npm run tauri android build -- --debug --apk --aab --target aarch64
+      - name: Build Android packages with limited dependency retries
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npm run tauri android build -- --debug --apk --aab --target aarch64 2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eq 'Received status code (429|502|503|504)|Read timed out' "$RUNNER_TEMP/android-build.log"; then
+              exit 1
+            fi
+            sleep "$((attempt * 30))"
+          done
       - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
       - uses: actions/upload-artifact@v6
         with:
