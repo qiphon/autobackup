@@ -83,6 +83,16 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun mediaBackup(invoke: Invoke) {
         val args = invoke.parseArgs(AlbumOptions::class.java)
+        if (args.mode == "pickFolder") {
+            host.runOnUiThread {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                }
+                startActivityForResult(invoke, intent, "autoFolderResult")
+            }
+            return
+        }
         host.runOnUiThread {
             if (!observing) {
                 (host as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.addObserver(
@@ -594,6 +604,24 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @ActivityCallback
+    fun autoFolderResult(invoke: Invoke, result: ActivityResult) {
+        val tree = result.data?.data
+        val args = invoke.parseArgs(AlbumOptions::class.java)
+        authWorker.execute {
+            try {
+                if (result.resultCode != Activity.RESULT_OK || tree == null) {
+                    args.mode = null
+                    invoke.resolve(AlbumWorker.configure(host, args))
+                } else {
+                    invoke.resolve(AlbumWorker.configure(host, args, tree))
+                }
+            } catch (_: Exception) {
+                invoke.reject("无法持续读取此文件夹，请选择手机本地的其他文件夹。")
+            }
+        }
+    }
+
+    @ActivityCallback
     fun backupFolderResult(invoke: Invoke, result: ActivityResult) {
         val tree = result.data?.data
         if (result.resultCode != Activity.RESULT_OK || tree == null) {
@@ -602,26 +630,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
         backupWork(invoke) {
             val sources = mutableListOf<Pair<Uri, String>>()
-            val root = DocumentsContract.getTreeDocumentId(tree)
-            val remaining = ArrayDeque<String>().apply { add(root) }
-            val seen = mutableSetOf(root)
-            val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (remaining.isNotEmpty()) {
-                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, remaining.removeFirst())
-                checkNotNull(host.contentResolver.query(children, columns, null, null, null)).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getString(0)
-                        if (!seen.add(id)) continue
-                        if (cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            remaining.add(id)
-                        } else {
-                            sources.add(DocumentsContract.buildDocumentUriUsingTree(tree, id) to
-                                (cursor.getString(1) ?: "file"))
-                        }
-                    }
-                }
-            }
+            walkDocuments(host, tree) { uri, name -> sources.add(uri to name) }
             resolveBackupSources(invoke, sources)
         }
     }

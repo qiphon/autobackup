@@ -3,6 +3,9 @@ package com.qiphon.autobackup.permissions
 import android.Manifest.permission
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.MediaStore
@@ -14,6 +17,29 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal fun walkDocuments(c: Context, tree: Uri, visit: (Uri, String) -> Unit) {
+    val root = DocumentsContract.getTreeDocumentId(tree)
+    val remaining = ArrayDeque<String>().apply { add(root) }
+    val seen = mutableSetOf(root)
+    val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+    while (remaining.isNotEmpty()) {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, remaining.removeFirst())
+        checkNotNull(c.contentResolver.query(children, columns, null, null, null)).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)
+                if (!seen.add(id)) continue
+                if (cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    remaining.add(id)
+                } else {
+                    visit(DocumentsContract.buildDocumentUriUsingTree(tree, id),
+                        (cursor.getString(1) ?: "file"))
+                }
+            }
+        }
+    }
+}
 
 @InvokeArg
 class AlbumOptions {
@@ -40,37 +66,62 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
         }
 
         fun kick(c: Context) {
-            if (prefs(c).getString("mode", "off") == "off") return
+            if (!prefs(c).contains("tree") && prefs(c).getString("mode", "off") == "off") return
             WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network).build())
         }
 
+        private fun release(c: Context, tree: String?) {
+            if (tree != null) runCatching {
+                c.contentResolver.releasePersistableUriPermission(Uri.parse(tree), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
         fun disable(c: Context) {
+            release(c, prefs(c).getString("tree", null))
             prefs(c).edit().clear().commit()
             val manager = WorkManager.getInstance(c)
             manager.cancelUniqueWork(PERIODIC)
             manager.cancelUniqueWork(NOW)
         }
 
-        fun configure(c: Context, args: AlbumOptions): JSObject {
+        fun configure(c: Context, args: AlbumOptions, picked: Uri? = null): JSObject {
             val p = prefs(c)
-            val mode = args.mode
-            if (mode == "off") disable(c)
+            val previous = p.getString("tree", null)
+            val tree = when (args.mode) {
+                "pickFolder" -> requireNotNull(picked).toString()
+                "removeFolder", "off" -> null
+                else -> previous
+            }
+            val mode = when (args.mode) {
+                "pickFolder", "removeFolder" -> p.getString("mode", "off") ?: "off"
+                "mediaOff" -> "off"
+                else -> args.mode
+            }
+            if (mode == "off" && tree == null) disable(c)
             else if (mode != null) {
-                require(mode in listOf("images", "videos", "both"))
-                check(allowed(c, mode)) { "请先在备份权限中允许访问所选类别的全部媒体。" }
+                require(mode in listOf("images", "videos", "both", "off"))
+                if (mode != "off" && args.mode == mode) check(allowed(c, mode))
                 check(JSONObject(checkNotNull(BaiduAuthStore(c).read())).has("app"))
                 val work = PeriodicWorkRequest.Builder(AlbumWorker::class.java, 15, TimeUnit.MINUTES)
                     .setConstraints(network).setInitialDelay(15, TimeUnit.MINUTES).build()
-                p.edit().putString("mode", mode).putString("folder", args.folder)
+                if (picked != null) {
+                    c.contentResolver.takePersistableUriPermission(picked, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                p.edit().putString("tree", tree).putString("mode", mode).putString("folder", args.folder)
                     .putString("generation", UUID.randomUUID().toString())
                     .putString("message", "已开启，等待联网后扫描。").commit()
+                if (previous != tree) release(c, previous)
                 WorkManager.getInstance(c).enqueueUniquePeriodicWork(PERIODIC,
                     ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, work)
                 WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network).build())
             }
             return JSObject().apply {
+                p.getString("tree", null)?.let {
+                    put("treeName", DocumentsContract.getTreeDocumentId(Uri.parse(it))
+                        .substringAfterLast('/').substringAfterLast(':').ifBlank { "已授权文件夹" })
+                }
                 put("mode", p.getString("mode", "off"))
                 put("message", p.getString("message", ""))
             }
@@ -97,8 +148,9 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
         try {
             val c = applicationContext
             val mode = p.getString("mode", "off") ?: return Result.success()
-            if (mode !in listOf("images", "videos", "both")) return Result.success()
-            if (!allowed(c, mode)) {
+            val tree = p.getString("tree", null)?.let { Uri.parse(it) }
+            val media = mode != "off" && allowed(c, mode)
+            if (!media && tree == null) {
                 report("缺少相册权限，请在下方管理访问。")
                 return Result.success()
             }
@@ -127,7 +179,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             } while (page.getBoolean("more"))
             val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val videos = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            val collections = when (mode) {
+            val collections = if (!media) emptyList() else when (mode) {
                 "images" -> listOf(images)
                 "videos" -> listOf(videos)
                 else -> listOf(images, videos)
@@ -137,35 +189,46 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             var saved = 0
             var skipped = 0
             var failed = 0
+            fun upload(uri: Uri, name: String) {
+                check(valid())
+                val key = call("name") { put("name", name) }.getString("name")
+                if (known.contains(key)) { skipped++; return }
+                report("后台上传 · 已完成 $saved · $name")
+                val file = File.createTempFile("album-", ".tmp", c.cacheDir)
+                try {
+                    checkNotNull(resolver.openInputStream(uri)).use { input ->
+                        file.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    check(file.length() > 0)
+                    call("upload") {
+                        put("token", token); put("path", file.absolutePath); put("name", name)
+                    }
+                    known.add(key)
+                    saved++
+                } catch (_: Exception) {
+                    failed++
+                } finally {
+                    file.delete()
+                }
+            }
             for (collection in collections) {
                 checkNotNull(resolver.query(collection, columns, null, null, null)).use { cursor ->
                     while (cursor.moveToNext()) {
                         if (!valid()) return Result.success()
-                        val name = cursor.getString(1) ?: continue
-                        val key = call("name") { put("name", name) }.getString("name")
-                        if (known.contains(key)) { skipped++; continue }
-                        val uri = ContentUris.withAppendedId(collection, cursor.getLong(0))
-                        report("后台上传 · 已完成 $saved · $name")
-                        val file = File.createTempFile("album-", ".tmp", c.cacheDir)
-                        try {
-                            checkNotNull(resolver.openInputStream(uri)).use { input ->
-                                file.outputStream().use { output -> input.copyTo(output) }
-                            }
-                            check(file.length() > 0)
-                            call("upload") {
-                                put("token", token); put("path", file.absolutePath); put("name", name)
-                            }
-                            known.add(key)
-                            saved++
-                        } catch (_: Exception) {
-                            failed++
-                        } finally {
-                            file.delete()
-                        }
+                        upload(ContentUris.withAppendedId(collection, cursor.getLong(0)), cursor.getString(1) ?: continue)
                     }
                 }
             }
-            report("上次自动备份 · 上传 $saved · 跳过 $skipped · 失败 $failed")
+            if (tree != null) {
+                try {
+                    walkDocuments(c, tree, ::upload)
+                } catch (_: SecurityException) {
+                    report("文件夹权限已失效，请重新选择文件夹。")
+                    return Result.success()
+                }
+            }
+            val warning = if (!media && mode != "off") " · 缺少相册权限" else ""
+            report("上次自动备份 · 上传 $saved · 跳过 $skipped · 失败 $failed$warning")
             return if (failed > 0 && runAttemptCount < 2) Result.retry() else Result.success()
         } catch (_: Exception) {
             report("后台备份中断，请检查网络、存储和授权。系统将重试。")

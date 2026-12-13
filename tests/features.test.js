@@ -600,3 +600,25 @@ it("浏览器区分确定进度、未知长度和文件落盘", async () => {
   expect(rows[1].text()).toContain("1.0 MB");
   expect(rows[2].text()).toContain("正在保存");
 });
+
+it("任意类型文件均进入上传队列", async () => {
+  const view = await render(Files);
+  const names = ["合同.pdf","存档.7z","录音.flac","app.apk","LICENSE"];
+  responses.select_backup_sources = {items:names.map((name,index)=>({name,index}))};
+  await click(view,"选择文件");
+  await click(view,"备份 5 个文件");
+  expect(invoke.mock.calls.filter(([cmd])=>cmd === "upload_backup_file").map(([,args])=>args.name)).toEqual(names);
+});
+
+it("后台目录可与相册并行，取消目录保留相册", async () => {
+  responses.media_backup = ({mode}) => ({mode:"images", treeName:mode==="pickFolder" ? "工作资料" : null, message:""});
+  const view = await render(Files);
+  await view.get('.automatic input[value="tree"]').setValue(true);
+  await flushPromises();
+  expect(view.text()).toContain("工作资料");
+  expect(view.findAll(".automatic input:checked")).toHaveLength(2);
+  await view.get('.automatic input[value="tree"]').setValue(false);
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("media_backup",{folder:"AutoBackup",mode:"removeFolder"});
+  expect(view.findAll(".automatic input:checked")).toHaveLength(1);
+});

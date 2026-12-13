@@ -12,7 +12,7 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string }>();
 const android = ref(false);
-type Schedule = { mode: string; message: string };
+type Schedule = { mode: string; message: string; treeName?: string };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
 const changing = ref(false);
 const scheduleError = ref("");
@@ -45,12 +45,12 @@ void invoke<boolean>("supports_file_backup").then(value => {
   const pending = pendingMode.value;
   void configure(pending && ["images","videos","both"].includes(pending) ? pending : undefined);
   timer = setInterval(() => {
-    if (!changing.value && !document.hidden && schedule.value.mode !== "off") void configure();
+    if (!changing.value && !document.hidden && (schedule.value.mode !== "off" || schedule.value.treeName)) void configure();
   }, 4000);
 });
 const scopes = ref<Scope[]>(readScopes() ?? ["files"]);
 const choices = [
-  ["files", "指定文件"], ["folder", "指定文件夹"], ["images", "所有图片"], ["videos", "所有视频"],
+  ["files", "任意文件"], ["folder", "文件夹内所有文件"], ["images", "所有图片"], ["videos", "所有视频"],
 ] as const;
 const excluded = ref(new Set<number>());
 const chosen = computed(() => selected.value.filter(item => !excluded.value.has(item.index)));
@@ -58,7 +58,8 @@ const limit = ref(50);
 function toggleAuto(mode: string, checked: boolean) {
   const other = mode === "images" ? "videos" : "images";
   const keep = schedule.value.mode === "both" || schedule.value.mode === other;
-  void configure(checked ? (keep ? "both" : mode) : (keep ? other : "off"));
+  const next = checked ? (keep ? "both" : mode) : (keep ? other : "off");
+  void configure(next === "off" && schedule.value.treeName ? "mediaOff" : next);
 }
 const selected = ref<Source[]>([]);
 const files = ref<Backup[]>([]);
@@ -290,10 +291,18 @@ function download(file: Backup) {
             <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
               @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
           </label>
+          <label>
+            <input type="checkbox" value="tree" :checked="!!schedule.treeName"
+              @change="configure(($event.target as HTMLInputElement).checked ? 'pickFolder' : 'removeFolder')" />
+            指定文件夹内所有文件
+          </label>
         </fieldset>
+        <button v-if="schedule.treeName" type="button" class="secondary" :disabled="changing"
+          @click="configure('pickFolder')">更换文件夹 · {{ schedule.treeName }}</button>
+        <small>包含子目录中的文档、音频、压缩包等所有类型。联网后自动上传，可能使用移动流量。同名文件只上传一次。</small>
         <button v-if="pendingMode && scheduleError" class="secondary" type="button"
           :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
-        <small role="status">{{ scheduleError || schedule.message || "开启后自动扫描相册，联网后上传，可能使用移动流量。" }}</small>
+        <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
       </div>
     </template>
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>

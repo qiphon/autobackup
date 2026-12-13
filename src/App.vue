@@ -242,8 +242,8 @@ onUnmounted(() => clearInterval(statusTimer));
           <div class="art-tile art-cloud"><CloudUpload :size="59" :stroke-width="1.4" /></div>
         </div>
         <div class="intro-copy">
-          <p>相册备份</p>
-          <h2>照片与视频<br />备份到百度网盘</h2>
+          <p>文件备份</p>
+          <h2>照片、视频和文件<br />备份到百度网盘</h2>
         </div>
       </aside>
 
