@@ -64,7 +64,7 @@ async function install() {
       <strong>设置 · 软件更新</strong>
       <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
       <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
-      <button v-else class="secondary" :disabled="checking || downloading" @click="check">检查更新</button>
+      <button class="primary check-upgrade" :disabled="checking || downloading || info?.supported === false" @click="check">检查升级</button>
     </template>
     <template v-if="update">
       <strong>发现新版 {{ update.tag }}</strong>
@@ -85,4 +85,5 @@ async function install() {
 .update p { font-size: .9rem; color: var(--muted); }
 .update div { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 .update button { margin: 0; }
+.update .check-upgrade { width: 100%; margin-block: 14px; }
 </style>

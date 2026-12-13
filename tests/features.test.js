@@ -280,8 +280,8 @@ it("离线检查更新时不阻塞主界面", async () => {
 
 it("浏览器标签在局域网旁，点击立即打开，退出后可重新打开输入的网址", async () => {
   const view = await render(App);
-  expect(view.findAll("nav button").map(button => button.text()).slice(-2))
-    .toEqual(["局域网互传", "浏览器"]);
+  expect(view.findAll("nav button").map(button => button.text()).slice(-3))
+    .toEqual(["局域网互传", "浏览器", "设置"]);
   await click(view, "浏览器");
   expect(invoke).toHaveBeenCalledWith("open_browser", { address: "https://www.baidu.com/" });
   await view.get("#browser-address").setValue("example.org");
@@ -292,15 +292,15 @@ it("浏览器标签在局域网旁，点击立即打开，退出后可重新打�
 it("设置显示构建号，手动检查可从失败重试到发现新版", async () => {
   responses.update_info = { version: "0.1.0", number: "28", supported: true };
   const view = await render(App);
-  await view.get('[aria-label="设置"]').trigger("click");
+  await click(view, "设置");
   await flushPromises();
   expect(view.text()).toContain("当前版本 v0.1.0 · 构建 #28");
   expect(view.text()).toContain("未发现可用更新");
   responses.check_update = () => { throw "网络异常"; };
-  await click(view, "检查更新");
+  await click(view, "检查升级");
   expect(view.text()).toContain("网络异常");
   responses.check_update = { tag: "v0.1.0-preview.29", build: "29", size: 100 };
-  await click(view, "检查更新");
+  await click(view, "检查升级");
   expect(view.text()).toContain("发现新版 v0.1.0-preview.29");
   await click(view, "稍后");
   expect(view.find("#update-settings").exists()).toBe(false);

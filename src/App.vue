@@ -19,6 +19,7 @@ const status = ref<AuthStatus>("idle");
 const settingsOpen = ref(false);
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function openBrowserTab() {
+  settingsOpen.value = false;
   page.value = "browser";
   await nextTick();
   await browserTab.value?.openWindow();
@@ -179,18 +180,20 @@ onUnmounted(() => clearInterval(statusTimer));
         <span class="connection-dot"></span>
         {{ status === "connected" ? "已连接" : status === "pending" ? "等待授权" : "未连接" }}
       </p>
-      <button type="button" class="settings-toggle" aria-label="设置" :aria-expanded="settingsOpen"
-        aria-controls="update-settings" @click="settingsOpen = !settingsOpen">
-        <Settings :size="21" aria-hidden="true" />
-      </button>
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
-      <button type="button" :aria-current="page === 'backup' ? 'page' : undefined" @click="page = 'backup'">相册备份</button>
-      <button type="button" :aria-current="page === 'lan' ? 'page' : undefined" @click="page = 'lan'">局域网互传</button>
-      <button type="button" :aria-current="page === 'browser' ? 'page' : undefined" @click="openBrowserTab">浏览器</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'">相册备份</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'">局域网互传</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab">浏览器</button>
+      <button type="button" class="settings-tab" aria-label="设置" :aria-expanded="settingsOpen"
+        :aria-current="settingsOpen ? 'page' : undefined" aria-controls="update-settings"
+        @click="settingsOpen = !settingsOpen">
+        <Settings :size="16" aria-hidden="true" />设置
+      </button>
     </nav>
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
+    <div v-show="!settingsOpen">
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
@@ -298,6 +301,7 @@ onUnmounted(() => clearInterval(statusTimer));
         <BackupPermissions />
       </section>
     </main>
+    </div>
   </div>
 </template>
 
@@ -316,7 +320,7 @@ onUnmounted(() => clearInterval(statusTimer));
 body { margin: 0; min-width: 280px; }
 button, input { font: inherit; }
 .workspace > .auth:only-child { grid-column: 1 / -1; justify-content: flex-start; }
-.app-navigation { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin-bottom: 14px; }
+.app-navigation { display: grid; grid-template-columns: 1fr 1.25fr .85fr .85fr; gap: 5px; margin-bottom: 14px; }
 .app-navigation button { padding: 9px 2px; font-size: clamp(12px, 3.7vw, 16px); border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
 .app-navigation button[aria-current] { background: var(--green); color: white; }
 button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
@@ -333,8 +337,8 @@ button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
   align-items: center;
 }
 
-.settings-toggle { display: grid; place-items: center; width: 44px; height: 44px; margin-left: 8px; color: var(--green); background: white; border: 1px solid var(--border); border-radius: 12px; cursor: pointer; }
-.settings-toggle[aria-expanded=true] { background: var(--green); color: white; }
+.settings-tab { display: flex; align-items: center; justify-content: center; gap: 4px; }
+@media (max-width: 340px) { .settings-tab svg { display: none; } }
 .topbar .connection { margin-left: auto; }
 .topbar { flex-wrap: wrap; justify-content: space-between; margin-bottom: 25px; }
 .brand { gap: 11px; font-size: 1.2rem; letter-spacing: -0.04em; font-weight: 760; }
