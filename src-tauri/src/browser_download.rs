@@ -272,7 +272,7 @@ pub(crate) fn download(
         {
             return Ok((file, filename(&name)));
         }
-        report(0, length); // Discard partial ranges before restarting.
+        report(0, Some(length)); // Discard partial ranges before restarting.
         file.as_file_mut()
             .set_len(0)
             .and_then(|_| file.rewind())
