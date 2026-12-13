@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import LocalProfile from "./LocalProfile.vue";
 import FileBackup from "./FileBackup.vue";
@@ -52,7 +53,14 @@ const backupPath = ref("");
 const backupError = ref("");
 let backupRequested = false;
 
-async function backupConfiguration() {
+const includeBookmarks = ref(false);
+async function manualBackup() {
+  saveBackupFolder();
+  const include = includeBookmarks.value;
+  includeBookmarks.value = false;
+  await backupConfiguration(include);
+}
+async function backupConfiguration(withBookmarks = false) {
   if (status.value !== "connected") return;
   backupRequested = true;
   if (backupRunning.value) return;
@@ -63,7 +71,9 @@ async function backupConfiguration() {
       backupPath.value = "";
       backupError.value = "";
       try {
-        const path = await invoke<string>("backup_configuration", { folder: backupFolder.value });
+        const options = withBookmarks ? {bookmarks: await updateBookmarks()} : {};
+        withBookmarks = false;
+        const path = await invoke<string>("backup_configuration", { folder: backupFolder.value, ...options });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
         if (status.value === "connected") {
@@ -328,11 +338,14 @@ onUnmounted(() => clearInterval(statusTimer));
             <p v-else-if="backupPath">配置已备份到 {{ backupPath }}</p>
           </div>
           <p v-if="backupError" class="error" role="alert">{{ backupError }}</p>
-          <form class="auth-form" @submit.prevent="saveBackupFolder(); backupConfiguration()">
+          <form class="auth-form" @submit.prevent="manualBackup">
             <label for="connected-backup-folder">网盘应用目录名</label>
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
+            <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
+              本次备份包含浏览器书签</label>
+            <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>
             <button class="secondary" :disabled="backupRunning || fileBusy" type="submit">备份配置</button>
           </form>
           <button class="secondary disconnect" type="button" :disabled="busy || fileBusy" @click="reset()">断开连接</button>
@@ -549,4 +562,6 @@ button:disabled { opacity: 0.62; cursor: wait; }
 @media (prefers-reduced-motion: reduce) {
   .spin { animation: none; }
 }
+.bookmark-option { display:flex; align-items:center; gap:8px; }
+.bookmark-option input { width:20px; height:20px; accent-color:#125440; }
 </style>

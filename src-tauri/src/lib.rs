@@ -33,6 +33,7 @@ pub fn run() {
             baidu_auth::baidu_auth_status,
             browser::open_browser,
             browser::browser_bookmarks,
+            browser::bookmark_title,
             browser::open_download_folder,
             update::update_info,
             update::check_update,

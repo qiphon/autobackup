@@ -274,8 +274,10 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     fun browserBookmarks(invoke: Invoke) {
         val args = invoke.parseArgs(BookmarkArgs::class.java)
         host.runOnUiThread {
-            val urls = Bookmarks.edit(host, args.action, args.address)
-            invoke.resolve(JSObject().apply { put("items", JSONArray(urls)) })
+            try {
+                val items = Bookmarks.edit(host, args.action, args.address, args.title, args.imported)
+                invoke.resolve(JSObject().apply { put("items", Bookmarks.json(items)) })
+            } catch (_: Exception) { invoke.reject("无法读写书签") }
         }
     }
 
@@ -482,7 +484,8 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     "备份范围：${names.ifEmpty { "未选择" }}\n后台自动备份：$mode\n局域网用户名：" +
                         (if (settings.isNull("lan")) "未设置" else settings.getString("lan"))
                 }
-                val message = "App Key：••••${key.takeLast(4)}，含 Secret Key\n$login\n网盘目录：${result.getString("folder")}\n$summary\n\n将替换当前凭据。已开启的后台备份会按恢复后的设置运行。"
+                val bookmarks = settings?.optJSONArray("bookmarks")?.let { "\n浏览器书签：${it.length()} 条，合并并保留本机同名网址" }.orEmpty()
+                val message = "App Key：••••${key.takeLast(4)}，含 Secret Key\n$login\n网盘目录：${result.getString("folder")}\n$summary$bookmarks\n\n将替换当前凭据。已开启的后台备份会按恢复后的设置运行。"
                 host.runOnUiThread {
                     fun cancel() = invoke.resolve(JSObject().apply { put("done", false) })
                     if (host.isFinishing || host.isDestroyed) { cancel(); return@runOnUiThread }

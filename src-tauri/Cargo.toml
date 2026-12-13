@@ -1,6 +1,6 @@
 [package]
 name = "autobackup"
-version = "0.1.0"
+version = "1.0.0"
 description = "Photo backup for Baidu Netdisk"
 edition = "2024"
 publish = false

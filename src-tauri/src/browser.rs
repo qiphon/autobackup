@@ -355,38 +355,81 @@ pub async fn open_download_folder(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+}
+
+pub fn validate_bookmarks(items: &[Bookmark]) -> Result<(), String> {
+    if items.iter().any(|b| b.title.chars().count() > 120 ||
+        !Url::parse(&b.url).ok().is_some_and(|url| allowed_url(&url))) {
+        return Err("书签包含无效网址或标题。".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn browser_bookmarks(
-    app: AppHandle,
-    action: String,
-    address: String,
-) -> Result<Option<Vec<String>>, String> {
+    app: AppHandle, action: String, address: String, title: String, imported: Vec<Bookmark>,
+) -> Result<Option<Vec<Bookmark>>, String> {
     #[cfg(mobile)]
     {
-        if !matches!(action.as_str(), "list" | "add" | "remove")
-            || (action == "add"
-                && !Url::parse(&address)
-                    .ok()
-                    .is_some_and(|url| allowed_url(&url)))
-        {
+        if !matches!(action.as_str(), "list" | "add" | "rename" | "remove" | "merge")
+            || (matches!(action.as_str(), "add" | "rename")
+                && !Url::parse(&address).ok().is_some_and(|url| allowed_url(&url))) {
             return Err("无效的书签网址。".into());
         }
+        validate_bookmarks(&imported)?;
         #[derive(serde::Deserialize)]
-        struct Bookmarks {
-            items: Vec<String>,
-        }
+        struct Bookmarks { items: Vec<Bookmark> }
         let data: Bookmarks = tauri_plugin_autobackup_permissions::handle(&app)
-            .run_mobile_plugin_async(
-                "browserBookmarks",
-                serde_json::json!({"action":action,"address":address}),
-            )
-            .await
-            .map_err(|_| "无法读写书签。".to_owned())?;
+            .run_mobile_plugin_async("browserBookmarks", serde_json::json!({
+                "action":action,"address":address,"title":title,
+                "imported":serde_json::json!(imported).to_string()
+            }))
+            .await.map_err(|_| "无法读写书签。".to_owned())?;
         Ok(Some(data.items))
     }
     #[cfg(not(mobile))]
     {
-        let _ = (app, action, address);
+        let _ = (app, action, address, title, imported);
         Ok(None)
     }
+}
+
+fn document_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")? + 6;
+    if !lower[start..].starts_with('>') && !lower[start..].starts_with(char::is_whitespace) {
+        return None;
+    }
+    let body = &html[start + html[start..].find('>')? + 1..];
+    let text = &body[..body.to_ascii_lowercase().find("</title>")?];
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&#39;", "'").replace("&amp;", "&").chars().take(120).collect())
+}
+
+// Only for explicitly entered addresses. Never send browser cookies or fetch imported URLs.
+#[tauri::command]
+pub async fn bookmark_title(address: String) -> Option<String> {
+    use std::io::Read;
+    let url = Url::parse(&address).ok().filter(allowed_url)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none()).build().ok()?;
+        let response = client.get(url).send().ok()?;
+        if !response.status().is_success() { return None; }
+        let mut head = Vec::new();
+        response.take(128 * 1024).read_to_end(&mut head).ok()?;
+        document_title(&String::from_utf8_lossy(&head))
+    }).await.ok().flatten()
+}
+
+#[test]
+fn extracts_title_and_ignores_incomplete_documents() {
+    assert_eq!(document_title("<TITLE lang='zh'> 文档 &amp; 资料 </TITLE>").as_deref(), Some("文档 & 资料"));
+    assert_eq!(document_title("<title>missing"), None);
 }

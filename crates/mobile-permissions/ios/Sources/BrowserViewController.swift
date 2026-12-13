@@ -47,14 +47,49 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     override var prefersStatusBarHidden: Bool { true }
 
-    static func bookmarks(_ action: String = "list", _ address: String = "") -> [String] {
+    static func bookmarks(_ action: String = "list", _ address: String = "", _ title: String = "",
+                          _ imported: [[String:String]] = []) -> [[String:String]] {
         let key = "browser.bookmarks"
-        var items = UserDefaults.standard.stringArray(forKey: key) ?? []
+        let prefs = UserDefaults.standard
+        var items = prefs.array(forKey: key) as? [[String:String]] ??
+            (prefs.stringArray(forKey: key) ?? []).map { ["url": $0, "title": ""] }
         if action == "list" { return items }
-        items.removeAll { $0 == address }
-        if action == "add" { items.insert(address, at: 0) }
-        UserDefaults.standard.set(items, forKey: key)
+        if let index = items.firstIndex(where: { $0["url"] == address }) {
+            if action == "remove" { items.remove(at: index) }
+            else if action == "rename" || (action == "add" && items[index]["title"] == "") {
+                items[index]["title"] = title
+            }
+        } else if action == "add" {
+            items.insert(["url":address, "title":title], at: 0)
+        }
+        if action == "merge" {
+            var seen = Set(items.compactMap { $0["url"] })
+            for item in imported {
+                if let url = item["url"], seen.insert(url).inserted { items.append(item) }
+            }
+        }
+        prefs.set(items, forKey: key)
         return items
+    }
+
+    private func editBookmark(_ url: URL, _ existing: String?) {
+        let editor = UIAlertController(title: existing == nil ? "添加书签" : "编辑书签", message: url.host, preferredStyle: .alert)
+        editor.addTextField { field in
+            field.text = existing?.isEmpty == false ? existing : self.web.title ?? url.host
+            field.clearButtonMode = .always
+        }
+        editor.addAction(UIAlertAction(title: "保存", style: .default) { [weak editor] _ in
+            let text = editor?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            _ = Self.bookmarks(existing == nil ? "add" : "rename", url.absoluteString,
+                               String((text.isEmpty ? (url.host ?? "") : text).prefix(120)))
+        })
+        if existing != nil {
+            editor.addAction(UIAlertAction(title: "删除书签", style: .destructive) { _ in
+                _ = Self.bookmarks("remove", url.absoluteString)
+            })
+        }
+        editor.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(editor, animated: true)
     }
 
     private let exit = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 58, height: 58))
@@ -92,17 +127,18 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             self?.web.load(URLRequest(url: url))
         })
         if let url = web.url, let scheme = url.scheme, ["http","https"].contains(scheme), url.user == nil, url.password == nil {
-            let saved = Self.bookmarks().contains(url.absoluteString)
-            panel.addAction(UIAlertAction(title: saved ? "移除书签" : "收藏当前页", style: .default) { _ in
-                _ = Self.bookmarks(saved ? "remove" : "add", url.absoluteString)
+            let saved = Self.bookmarks().first { $0["url"] == url.absoluteString }?["title"]
+            panel.addAction(UIAlertAction(title: saved == nil ? "收藏当前页" : "编辑书签", style: .default) { _ in
+                self.editBookmark(url, saved)
             })
         }
         panel.addAction(UIAlertAction(title: "我的书签", style: .default) { _ in
             let list = UIAlertController(title: "我的书签", message: nil, preferredStyle: .alert)
-            for value in Self.bookmarks() {
-                list.addAction(UIAlertAction(title: value, style: .default) { _ in
-                    if let url = URL(string: value) { self.web.load(URLRequest(url: url)) }
-                })
+            for item in Self.bookmarks() {
+                guard let value = item["url"], let url = URL(string:value) else { continue }
+                let name = item["title"] ?? ""
+                let label = name.isEmpty ? value : name + " · " + (url.host ?? "")
+                list.addAction(UIAlertAction(title: label, style: .default) { _ in self.web.load(URLRequest(url: url)) })
             }
             list.addAction(UIAlertAction(title: "关闭", style: .cancel))
             self.present(list, animated: true)

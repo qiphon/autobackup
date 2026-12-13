@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
-import { onMounted, onUnmounted, ref } from "vue";
-import { ArrowRight, Download, Globe } from "@lucide/vue";
+import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { ArrowRight, Download, Globe, BookmarkPlus, BookMarked, Pencil, Trash2, Search, FileUp } from "@lucide/vue";
 
 type DownloadRecord = { id: string; name: string; status: "downloading" | "saved" | "failed"; detail: string; received: number; total: number | null };
 function size(bytes: number) {
@@ -28,32 +29,53 @@ async function refresh() {
     error.value = "无法读取下载记录。";
   }
 }
-const bookmarks = ref<string[]>([]);
+const bookmarks = ref<Bookmark[]>([]);
+const query = ref("");
+const editing = ref("");
+const draft = ref("");
+const saving = ref(false);
+const notice = ref("");
+const filtered = computed(() => bookmarks.value.filter(b =>
+  (b.title + " " + b.url).toLowerCase().includes(query.value.trim().toLowerCase())));
+function host(url: string) { return new URL(url).host; }
 let revision = 0;
-async function edit(action = "list", value = "") {
+async function edit(action = "list", value = "", imported: Bookmark[] = []) {
+  if (saving.value) return;
   const current = ++revision;
+  if (action !== "list") { saving.value = true; notice.value = ""; error.value = ""; }
   try {
+    let title = "";
     if (action === "add") {
       value = value.trim();
-      const url = new URL(value.includes("://") ? value : "https://" + value);
-      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw Error();
-      value = url.href;
-    }
-    const result = await invoke<string[] | null>("browser_bookmarks", {action,address:value});
-    if (current !== revision) return;
-    if (result) bookmarks.value = result;
-    else {
-      const key = "browser.bookmarks";
-      let list: string[] = JSON.parse(localStorage.getItem(key) || "[]");
-      if (action !== "list") {
-        list = list.filter(item => item !== value);
-        if (action === "add") list.unshift(value);
-        localStorage.setItem(key, JSON.stringify(list));
+      value = validateUrl(value.includes("://") ? value : "https://" + value).href;
+      if (!bookmarks.value.some(b => b.url === value)) {
+        try { title = (await invoke<string>("bookmark_title", {address:value}) || "").trim().slice(0,120); }
+        catch { /* Keep the URL usable even offline. */ }
       }
-      bookmarks.value = list;
+      query.value = "";
     }
-    if (action !== "list") error.value = "";
+    if (action === "rename") {
+      title = draft.value.trim();
+      if (!title) { error.value = "请输入书签名称。"; return; }
+    }
+    const result = await updateBookmarks(action,value,title,imported);
+    if (current !== revision) return;
+    if (action === "merge") notice.value = "已导入 " + (result.length - bookmarks.value.length) + " 条新书签，已有书签保留。";
+    bookmarks.value = result;
+    if (action !== "list") editing.value = "";
   } catch { error.value = "无法保存或读取书签，请检查网址。"; }
+  finally { if (current === revision) saving.value = false; }
+}
+async function importBookmarks(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 4 * 1024 * 1024) throw Error();
+    const items = parseBookmarks(JSON.parse(await file.text()).bookmarks);
+    await edit("merge", "", items);
+  } catch { error.value = "请选择含书签的网盘配置 JSON 文件。"; }
 }
 function loadBookmarks() { void edit(); }
 onMounted(() => {
@@ -109,13 +131,34 @@ defineExpose({ openWindow });
         </button>
       </div>
     </form>
-    <section class="download-section">
-      <h2>我的书签<button type="button" class="secondary" :disabled="!address.trim()" @click="edit('add', address)">添加书签</button></h2>
-      <p v-if="!bookmarks.length" class="section-description">输入网址添加书签，或在手机浏览器的悬浮菜单中收藏当前页。</p>
-      <div class="bookmark" v-for="url in bookmarks" :key="url">
-        <button type="button" @click="address = url; open()">{{ url }}</button>
-        <button type="button" @click="edit('remove', url)">删除书签</button>
+    <section class="download-section shelf">
+      <h2><BookMarked :size="20" />我的书签<span class="count">{{ bookmarks.length }}</span>
+        <button type="button" class="secondary" :disabled="saving || !address.trim()" @click="edit('add', address)">
+          <BookmarkPlus :size="17" />添加书签
+        </button>
+      </h2>
+      <label v-if="bookmarks.length" class="filter"><Search :size="17" />
+        <input v-model="query" type="search" placeholder="搜索名称或网址" aria-label="搜索书签" />
+      </label>
+      <p v-if="!bookmarks.length" class="empty">收藏常用网站，下次一点就能打开。<br>也可在手机悬浮菜单中收藏当前页。</p>
+      <p v-else-if="!filtered.length" class="empty">没有匹配的书签</p>
+      <div class="bookmark" v-for="b in filtered" :key="b.url">
+        <template v-if="editing === b.url">
+          <input class="rename" aria-label="书签名称" v-model="draft" maxlength="120" @keydown.enter.prevent="edit('rename', b.url)" @keydown.esc="editing = ''" />
+          <button class="save" :disabled="saving || !draft.trim()" @click="edit('rename', b.url)">保存名称</button>
+          <button @click="editing = ''">取消</button>
+        </template>
+        <template v-else>
+          <button class="visit" :title="b.url" @click="address = b.url; open()">
+            <span class="avatar" :data-letter="host(b.url).replace(/^www\./,'').charAt(0).toUpperCase()" aria-hidden="true"></span>
+            <span class="meta"><strong>{{ b.title || b.url }}</strong><small v-if="b.title">{{ host(b.url) }}</small></span>
+          </button>
+          <button aria-label="编辑名称" :disabled="saving" @click="editing = b.url; draft = b.title || host(b.url)"><Pencil :size="17" /><span class="sr">编辑名称</span></button>
+          <button aria-label="删除书签" :disabled="saving" @click="edit('remove', b.url)"><Trash2 :size="17" /><span class="sr">删除书签</span></button>
+        </template>
       </div>
+      <p v-if="notice" role="status">{{ notice }}</p>
+      <label class="import"><FileUp :size="16"/>从网盘配置导入书签<input type="file" accept=".json,application/json" @change="importBookmarks" :disabled="saving" /></label>
     </section>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <section class="download-section" aria-labelledby="browser-downloads">
@@ -150,12 +193,36 @@ h1 { color:#124c3c; font-size:1.4rem; margin:0 0 1rem; }
 form, .download-section { padding:1rem; background:white; border:1px solid #dce8e1; border-radius:20px; box-shadow:0 5px 16px #10463708; }
 h2 { margin:0 0 .65rem; }
 .field { min-width:0; }
+.address-bar .primary, form > label { margin-top:0; }
+.shelf .filter:focus-within { outline:2px solid #347c65; }
+.bookmark button { cursor:pointer; }
 li:last-child { border:0; }
 li span { align-self:start; color:#125440; background:#e6f5ee; border-radius:1rem; padding:.2rem .6rem; font-size:.8rem; font-weight:600; }
 li .failed { background:#fff0eb; color:#9a3219; }
 progress { grid-column:1/-1; width:100%; height:.55rem; accent-color:#11644f; margin:.4rem 0; }
 small { font-variant-numeric:tabular-nums; }
-.bookmark { display:grid; grid-template-columns:minmax(0,1fr) auto; border-top:1px solid #edf3ee; }
-.bookmark button { background:transparent; border:0; color:#125440; text-align:left; padding:.7rem .3rem; overflow-wrap:anywhere; }
-.bookmark button:last-child { color:#985235; font-size:.85rem; }
+.shelf h2 { gap:.4rem; color:#124c3c; }
+.shelf h2 button { min-height:42px; padding:.5rem .7rem; }
+.count { background:#e4f3ea; padding:.12rem .5rem; border-radius:1rem; font-size:.8rem; }
+.filter, .import, .visit { display:flex; align-items:center; gap:.7rem; }
+.filter { padding:0 .8rem; border-radius:14px; background:#f2f7f4; color:#527165; }
+.filter input, .rename { width:100%; min-width:0; background:transparent; font:inherit; border:0; padding:.8rem 0; }
+.rename { border-bottom:2px solid #125440; }
+.empty { padding:1.5rem .25rem; text-align:center; color:var(--muted); line-height:1.8; font-size:.9rem; }
+.bookmark { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; padding:.55rem 0; border-bottom:1px solid #eaf1ec; }
+.bookmark button { min-width:44px; min-height:44px; padding:0; border:0; background:transparent; color:#43685b; font-size:.86rem; }
+.bookmark .save { padding:0 .45rem; }
+.bookmark .visit { text-align:left; justify-content:flex-start; min-width:0; }
+.avatar::before { content:attr(data-letter); }
+.avatar { flex:none; display:grid; place-items:center; width:42px; height:42px; border-radius:14px; background:#dff3e7; color:#125440; font:bold 18px system-ui; }
+.bookmark:nth-of-type(3n+2) .avatar { background:#e6edfd; color:#415b8d; }
+.bookmark:nth-of-type(3n) .avatar { background:#fff0d7; color:#84591b; }
+.meta { min-width:0; display:grid; gap:.2rem; }
+.meta strong, .meta small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.meta strong { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow-wrap:anywhere; line-height:1.35; white-space:normal; font-size:.97rem; color:#172e26; }
+.meta small { font-size:.8rem; font-weight:400; }
+.import { position:relative; color:#25644d; font-size:.85rem; min-height:44px; margin-top:.4rem; justify-content:center; cursor:pointer; }
+.import input { position:absolute; inset:0; opacity:0; width:100%; cursor:pointer; }
+.import:focus-within { outline:2px solid #125440; }
+.sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 </style>

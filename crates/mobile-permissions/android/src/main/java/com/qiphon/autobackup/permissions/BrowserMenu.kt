@@ -15,21 +15,47 @@ import app.tauri.annotation.InvokeArg
 class BookmarkArgs {
     lateinit var action: String
     lateinit var address: String
+    lateinit var title: String
+    lateinit var imported: String
 }
 
+internal data class Bookmark(val url: String, val title: String)
+
 internal object Bookmarks {
-    fun edit(host: Activity, action: String = "list", address: String = ""): List<String> {
+    fun json(items: List<Bookmark>) = org.json.JSONArray().apply {
+        for (item in items) put(org.json.JSONObject().put("url", item.url).put("title", item.title))
+    }
+
+    fun edit(host: Activity, action: String = "list", address: String = "", title: String = "",
+             imported: String = "[]"): List<Bookmark> {
         val prefs = host.getSharedPreferences("browser", 0)
-        val list = org.json.JSONArray(prefs.getString("urls", "[]") ?: "[]")
-        val urls = (0 until list.length()).map { list.getString(it) }.toMutableList()
-        if (action == "list") return urls
-        urls.remove(address)
-        val uri = Uri.parse(address)
-        if (action == "add" && uri.scheme in listOf("https","http") && !uri.host.isNullOrBlank() && uri.userInfo == null) {
-            urls.add(0, address)
+        val list = org.json.JSONArray(prefs.getString("items", null) ?: prefs.getString("urls", "[]") ?: "[]")
+        val items = linkedMapOf<String, Bookmark>()
+        fun add(url: String, name: String) {
+            val uri = Uri.parse(url)
+            if (uri.scheme in listOf("https","http") && !uri.host.isNullOrBlank() && uri.userInfo == null && url !in items) {
+                items[url] = Bookmark(url, name.trim().take(120))
+            }
         }
-        prefs.edit().putString("urls", org.json.JSONArray(urls).toString()).apply()
-        return urls
+        if (action == "add") add(address, title)
+        for (i in 0 until list.length()) {
+            val obj = list.optJSONObject(i)
+            val url = obj?.getString("url") ?: list.getString(i)
+            if (action == "remove" && address == url) continue
+            val name = if (action == "rename" && address == url) title else obj?.optString("title").orEmpty()
+            if (action == "add" && address == url && !name.isBlank()) items.remove(url)
+            add(url, name)
+        }
+        if (action == "merge") {
+            val extra = org.json.JSONArray(imported)
+            for (i in 0 until extra.length()) {
+                val obj = extra.getJSONObject(i)
+                add(obj.getString("url"), obj.getString("title"))
+            }
+        }
+        val result = items.values.toList()
+        if (action != "list") prefs.edit().putString("items", json(result).toString()).remove("urls").apply()
+        return result
     }
 }
 
@@ -152,24 +178,98 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             item("收起") {}
         })
         val current = web.url.orEmpty()
-        fun showBookmarks() {
-            val urls = Bookmarks.edit(host)
-            if (urls.isEmpty()) {
-                Toast.makeText(host, "暂无书签", Toast.LENGTH_SHORT).show()
-                return
+        fun nameDialog(url: String, initial: String, adding: Boolean) {
+            val input = EditText(host).apply {
+                setText(initial)
+                setSelectAllOnFocus(true)
+                setSingleLine(true)
+                filters = arrayOf(android.text.InputFilter.LengthFilter(120))
+                hint = "书签名称"
             }
-            android.app.AlertDialog.Builder(host).setTitle("我的书签")
-                .setItems(urls.toTypedArray()) { _, index ->
-                    address.setText(urls[index])
-                    go()
-                }.show()
+            val builder = android.app.AlertDialog.Builder(host)
+                .setTitle(if (adding) "添加书签" else "编辑书签")
+                .setMessage(Uri.parse(url).host)
+                .setView(LinearLayout(host).apply {
+                    setPadding(dp(20), dp(8), dp(20), 0)
+                    addView(input, LinearLayout.LayoutParams(-1, -2))
+                })
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存") { _, _ ->
+                    val title = input.text.toString().trim().ifBlank { initial }
+                    val items = Bookmarks.edit(host, if (adding) "add" else "rename", url, title)
+                    sheet.dismiss()
+                    Toast.makeText(host, if (items.any { it.url == url }) "书签已保存" else "此页面无法收藏", Toast.LENGTH_SHORT).show()
+                }
+            if (!adding) builder.setNeutralButton("删除书签") { _, _ ->
+                Bookmarks.edit(host, "remove", url)
+                sheet.dismiss()
+            }
+            builder.show()
+        }
+        fun showBookmarks() {
+            val items = Bookmarks.edit(host)
+            val list = LinearLayout(host).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+            }
+            val dialog = android.app.AlertDialog.Builder(host).setTitle("我的书签  ·  " + items.size)
+                .setView(ScrollView(host).apply { addView(list) }).setNegativeButton("关闭", null).create()
+            if (items.isEmpty()) list.addView(TextView(host).apply {
+                text = "暂无书签，在菜单中选择「收藏当前页」即可添加。"
+                setPadding(dp(8), dp(16), dp(8), dp(16))
+            })
+            for (item in items) {
+                val domain = Uri.parse(item.url).host ?: item.url
+                val name = item.title.ifBlank { domain }
+                val row = LinearLayout(host).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(10), dp(4), dp(10))
+                    setOnClickListener {
+                        dialog.dismiss()
+                        address.setText(item.url)
+                        go()
+                    }
+                }
+                row.addView(TextView(host).apply {
+                    text = domain.removePrefix("www.").take(1).uppercase()
+                    gravity = Gravity.CENTER
+                    setTextColor(green)
+                    textSize = 18f
+                    background = tile(Color.parseColor("#DEF3E6"), 14)
+                }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                row.addView(LinearLayout(host).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), 0, dp(4), 0)
+                    addView(TextView(host).apply {
+                        text = name
+                        textSize = 16f
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setTextColor(green)
+                        maxLines = 2
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    addView(TextView(host).apply {
+                        text = domain
+                        textSize = 12f
+                        setTextColor(Color.DKGRAY)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(action("编辑") {
+                    dialog.dismiss()
+                    nameDialog(item.url, name, false)
+                }, LinearLayout.LayoutParams(dp(52), dp(44)))
+                list.addView(row)
+            }
+            dialog.show()
         }
         body.addView(LinearLayout(host).apply {
-            val saved = current in Bookmarks.edit(host)
-            addView(action(if (saved) "移除书签" else "收藏当前页") {
-                val list = Bookmarks.edit(host, if (saved) "remove" else "add", current)
-                sheet.dismiss()
-                Toast.makeText(host, if (saved) "已移除书签" else if (current in list) "已添加书签" else "此页面无法收藏", Toast.LENGTH_SHORT).show()
+            val saved = Bookmarks.edit(host).find { it.url == current }
+            addView(action(if (saved != null) "编辑书签" else "收藏当前页") {
+                val title = saved?.title?.takeIf { it.isNotBlank() } ?: web.title?.takeIf { it.isNotBlank() }
+                    ?: Uri.parse(current).host ?: current
+                nameDialog(current, title, saved == null)
             }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
             addView(action("我的书签") { showBookmarks() }, LinearLayout.LayoutParams(0, dp(48), 1f))
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })

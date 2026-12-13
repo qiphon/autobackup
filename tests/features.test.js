@@ -657,3 +657,46 @@ it("浏览器书签保存、再次访问和删除", async () => {
   await click(view,"删除书签");
   expect(view.find(".bookmark").exists()).toBe(false);
 });
+
+it("旧书签可改名，重新打开和重复收藏时保留名称", async () => {
+  localStorage.setItem("browser.bookmarks",JSON.stringify(["https://example.org/"]));
+  const view = await render(Browser);
+  await click(view,"编辑名称");
+  await view.get(".bookmark input").setValue("工作资料");
+  await click(view,"保存名称");
+  const next = await render(Browser);
+  await next.get("#browser-address").setValue("example.org");
+  await click(next,"添加书签");
+  expect(next.findAll(".bookmark")).toHaveLength(1);
+  expect(next.get(".bookmark").text()).toContain("工作资料");
+});
+
+it("新书签读取网页标题，支持按名称过滤", async () => {
+  responses.bookmark_title = "项目文档";
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("example.org/docs");
+  await click(view,"添加书签");
+  expect(view.get(".bookmark").text()).toContain("项目文档");
+  await view.get('input[type="search"]').setValue("不存在");
+  expect(view.find(".bookmark").exists()).toBe(false);
+});
+
+it("明确勾选后才将书签写入网盘配置", async () => {
+  responses.baidu_auth_status = connected;
+  responses.browser_bookmarks = [{url:"https://example.org/", title:"文档"}];
+  const view = await render(App);
+  await click(view,"设置");
+  await view.get("#include-bookmarks").setValue(true);
+  await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder:"AutoBackup", bookmarks:responses.browser_bookmarks});
+});
+
+it("从配置合并书签时保留本机重命名，并拒绝脚本链接", async () => {
+  const {updateBookmarks,parseBookmarks} = await import("../src/bookmarks");
+  const first = {url:"https://example.org/",title:"本机"};
+  await updateBookmarks("add",first.url,first.title);
+  const extra = {url:"https://example.org/2",title:"新增"};
+  expect(await updateBookmarks("merge","","",[{...first,title:"旧名称"},extra,extra])).toEqual([first,extra]);
+  expect(() => parseBookmarks([{url:"javascript:alert(1)",title:"bad"}])).toThrow();
+});

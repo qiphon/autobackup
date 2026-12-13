@@ -4,7 +4,7 @@ mod tests {
 
     #[test]
     fn backup_only_serializes_supported_preferences() {
-        let content = configuration("device_code", Some("手机".into())).unwrap();
+        let content = configuration("device_code", Some("手机".into()), None).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&content).unwrap();
         assert_eq!(
             value,
@@ -14,6 +14,18 @@ mod tests {
                 "lan_display_name": "手机"
             })
         );
+    }
+
+    #[test]
+    fn manual_backup_keeps_bookmark_title_and_address() {
+        let item = crate::browser::Bookmark {
+            title: "我的文档".to_owned(),
+            url: "https://example.org/docs".to_owned(),
+        };
+        let body = configuration("device_code", None, Some(vec![item])).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["bookmarks"][0]["title"], "我的文档");
+        assert_eq!(value["bookmarks"][0]["url"], "https://example.org/docs");
     }
 
     #[test]
@@ -44,11 +56,14 @@ struct Preferences {
     schema_version: u32,
     authorization_mode: &'static str,
     lan_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
 }
 
-fn configuration(mode: &'static str, name: Option<String>) -> serde_json::Result<Vec<u8>> {
+fn configuration(mode: &'static str, name: Option<String>, bookmarks: Option<Vec<crate::browser::Bookmark>>) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec_pretty(&Preferences {
-        schema_version: 1,
+        schema_version: if bookmarks.is_some() { 2 } else { 1 },
+        bookmarks,
         authorization_mode: mode,
         lan_display_name: name,
     })
@@ -79,12 +94,14 @@ pub async fn backup_configuration(
     auth: State<'_, AuthSession>,
     upload: State<'_, ConfigUpload>,
     folder: String,
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
 ) -> Result<String, String> {
     let path = backup_path(&folder, Uuid::new_v4())?;
     let _guard = upload.0.try_lock().map_err(|_| "配置备份正在上传。")?;
     let (tokens, mode) = auth.config_backup_credentials(&app).await?;
     let name = lan_sharing::saved_name(&app)?;
-    let content = configuration(mode, name).map_err(|_| "无法生成配置备份。")?;
+    crate::browser::validate_bookmarks(bookmarks.as_deref().unwrap_or_default())?;
+    let content = configuration(mode, name, bookmarks).map_err(|_| "无法生成配置备份。")?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = BaiduClient::new().map_err(|error| error.to_string())?;
         client

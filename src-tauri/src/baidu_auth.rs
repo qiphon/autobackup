@@ -430,6 +430,7 @@ pub async fn profile_history(handle: AppHandle) -> Result<Vec<String>, String> {
 #[cfg(target_os = "android")]
 #[derive(serde::Deserialize)]
 struct ProfileSettings {
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
     scopes: Vec<String>,
     mode: String,
     lan: Option<String>,
@@ -456,6 +457,7 @@ pub async fn local_profile(
     let settings = if importing { None } else {
         crate::config_backup::app_directory(&folder)?;
         Some(json!({
+            "bookmarks": crate::browser::browser_bookmarks(handle.clone(), "list".into(), String::new(), String::new(), vec![]).await?,
             "scopes": scopes.unwrap_or_else(|| vec!["files".to_owned()]),
             "lan": lan_sharing::saved_name(&handle)?,
         }).to_string())
@@ -476,6 +478,7 @@ pub async fn local_profile(
     let settings = result["settings"].as_str().map(serde_json::from_str::<ProfileSettings>)
         .transpose().map_err(|_| "配置选项损坏。")?;
     if let Some(s) = &settings {
+        crate::browser::validate_bookmarks(s.bookmarks.as_deref().unwrap_or_default())?;
         if !matches!(s.mode.as_str(), "images" | "videos" | "both" | "off")
             || s.scopes.len() > 4
             || s.scopes.iter().any(|v| !matches!(v.as_str(), "images" | "videos" | "files" | "folder"))
@@ -498,6 +501,11 @@ pub async fn local_profile(
         return Err(error);
     }
     *state = AuthState::Idle;
+    drop(state);
+    if let Some(items) = settings.as_ref().and_then(|s| s.bookmarks.as_ref()) {
+        crate::browser::browser_bookmarks(handle.clone(), "merge".into(), String::new(), String::new(), items.clone()).await
+            .map_err(|_| "凭据已恢复，但浏览器书签合并失败。".to_string())?;
+    }
     Ok(json!({
         "done":true, "folder":folder, "hasLogin":record.tokens.is_some(),
         "scopes":settings.as_ref().map(|s| &s.scopes),
