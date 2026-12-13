@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 PACKAGES = {
+    "android-arm64-preview": (".apk",),
     "android-arm64-debug": (".apk",),
     "android-arm64-debug-aab": (".aab",),
     "ios-arm64-simulator": (".zip",),

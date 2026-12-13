@@ -50,6 +50,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
       - run: npm ci
+      - run: npm test
       - name: Restore stable Android preview signing key
         if: github.event_name != 'pull_request'
         env:
@@ -73,6 +74,22 @@ jobs:
         with:
           name: autobackup-android-arm64-debug-aab
           path: src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
+          if-no-files-found: error
+
+      - name: Build parallel Android preview with separate app data
+        env:
+          AUTOBACKUP_PREVIEW: "1"
+        run: |
+          set -euo pipefail
+          sed -i "s/AutoBackup/AutoBackup Preview/g" src-tauri/gen/android/app/src/main/res/values/strings.xml
+          npm run tauri android build -- --debug --apk --target aarch64
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/preview.txt"
+          grep -F "package: name='com.qiphon.autobackup.preview'" "$RUNNER_TEMP/preview.txt"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-android-arm64-preview
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
   ios:

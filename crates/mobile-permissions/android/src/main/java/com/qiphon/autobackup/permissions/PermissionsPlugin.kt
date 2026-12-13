@@ -143,18 +143,35 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         var originX = 0f
         var originY = 0f
         var moved = false
-        fun position(x: Float, y: Float) {
-            close.x = x.coerceIn(0f, (frame.width - close.width).coerceAtLeast(0).toFloat())
-            close.y = y.coerceIn(0f, (frame.height - close.height).coerceAtLeast(0).toFloat())
+        fun place(x: Float = Float.MAX_VALUE, y: Float = Float.MAX_VALUE) {
+            val left = frame.paddingLeft + margin
+            val top = frame.paddingTop + margin
+            val right = frame.width - frame.paddingRight - close.width - margin
+            val bottom = frame.height - frame.paddingBottom - close.height - margin
+            close.x = x.coerceIn(left, right.coerceAtLeast(left))
+            close.y = y.coerceIn(top, bottom.coerceAtLeast(top))
         }
-        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (moved) position(close.x, close.y)
-            else position(frame.width - close.width - margin, margin * 3)
+        fun reposition() {
+            if (moved) place(close.x, close.y) else place()
         }
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
+            val safe = insets.getInsets(
+                androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                    androidx.core.view.WindowInsetsCompat.Type.displayCutout() or
+                    androidx.core.view.WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            view.post { reposition() }
+            insets
+        }
+        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reposition() }
+        close.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reposition() }
+        close.bringToFront()
         var dragging = false
         close.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    view.parent.requestDisallowInterceptTouchEvent(true)
                     startX = event.rawX
                     startY = event.rawY
                     originX = view.x
@@ -167,10 +184,16 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     if (dragging || dx * dx + dy * dy > slop * slop) {
                         dragging = true
                         moved = true
-                        position(originX + dx, originY + dy)
+                        place(originX + dx, originY + dy)
                     }
                 }
-                android.view.MotionEvent.ACTION_UP -> if (!dragging) view.performClick()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    view.parent.requestDisallowInterceptTouchEvent(false)
+                    if (!dragging && event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        view.performClick()
+                    }
+                    dragging = false
+                }
             }
             true
         }

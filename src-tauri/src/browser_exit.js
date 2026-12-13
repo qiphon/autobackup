@@ -4,11 +4,12 @@
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "退出浏览器";
-    button.style.cssText = "position:fixed;right:16px;top:45%;z-index:2147483647;padding:12px 18px;border:0;border-radius:24px;color:white;background:#125440;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
+    button.style.cssText = "position:fixed;right:calc(16px + env(safe-area-inset-right, 0px));bottom:calc(16px + env(safe-area-inset-bottom, 0px));z-index:2147483647;padding:12px 18px;border:0;border-radius:24px;color:white;background:#125440;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
     let start;
     let dragged = false;
     function move(x, y) {
       button.style.right = "auto";
+      button.style.bottom = "auto";
       button.style.left = Math.max(0, Math.min(innerWidth - button.offsetWidth, x)) + "px";
       button.style.top = Math.max(0, Math.min(innerHeight - button.offsetHeight, y)) + "px";
     }

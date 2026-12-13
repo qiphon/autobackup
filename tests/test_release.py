@@ -16,6 +16,7 @@ class ReleaseTests(unittest.TestCase):
         self.packages = {}
         for platform, extensions in {
             "android-arm64-debug": ["apk"],
+            "android-arm64-preview": ["apk"],
             "android-arm64-debug-aab": ["aab"],
             "ios-arm64-simulator": ["zip"],
             "ios-arm64-unsigned-ipa": ["ipa"],

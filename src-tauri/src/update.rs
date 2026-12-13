@@ -43,6 +43,9 @@ pub struct Updater(tokio::sync::Mutex<Option<Update>>);
 
 fn package() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("android", "aarch64") if option_env!("AUTOBACKUP_PREVIEW") == Some("1") => {
+            Some("autobackup-android-arm64-preview.apk")
+        }
         ("android", "aarch64") => Some("autobackup-android-arm64-debug.apk"),
         ("windows", "x86_64") => Some("autobackup-windows-x64.exe"),
         ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.dmg"),

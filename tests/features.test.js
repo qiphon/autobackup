@@ -320,3 +320,15 @@ it("首页右上角可直接打开升级设置，返回后 Secret Key 保持明�
   expect(field.element.inputMode).toBe("text");
   expect(field.element.value).toBe("Example-123");
 });
+
+it.each([idle, connected])("首页两种连接状态都能直接进入升级设置 $status", async state => {
+  responses.baidu_auth_status = state;
+  const view = await render(App);
+  expect(view.get(".header-settings").text()).toContain("设置");
+  if (state === idle) {
+    expect(view.get('label[for="secret-key"]').text()).toContain("明文");
+    expect(view.find('input[type="password"]').exists()).toBe(false);
+  }
+  await view.get(".header-settings").trigger("click");
+  expect(view.get(".check-upgrade").text()).toBe("检查升级");
+});

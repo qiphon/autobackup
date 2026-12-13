@@ -18,6 +18,9 @@ type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: strin
 const status = ref<AuthStatus>("idle");
 const buildNumber = import.meta.env.VITE_BUILD_NUMBER;
 const settingsOpen = ref(false);
+watch(settingsOpen, open => {
+  if (open && document.scrollingElement) document.scrollingElement.scrollTop = 0;
+}, { flush: "post" });
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function openBrowserTab() {
   settingsOpen.value = false;
@@ -239,7 +242,7 @@ onUnmounted(() => clearInterval(statusTimer));
                 autocomplete="off" autocapitalize="off" spellcheck="false" />
             </div>
 
-            <label for="secret-key">Secret Key</label>
+            <label for="secret-key">Secret Key（明文输入）</label>
             <div class="field">
               <KeyRound :size="18" class="field-icon" aria-hidden="true" />
               <input id="secret-key" v-model="secretKey" type="text" inputmode="text" autocorrect="off"
@@ -333,7 +336,7 @@ button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 .app-shell {
   width: min(100%, 1120px);
   margin-inline: auto;
-  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+  padding: 8px max(20px, env(safe-area-inset-right))
     max(32px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
 }
 
@@ -351,7 +354,7 @@ button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
   min-height: 44px; padding: 0 14px; border: none; border-radius: 12px;
   background: var(--green); color: white; font-weight: 700; cursor: pointer;
 }
-.topbar { gap: 8px; }
+.topbar { gap: 8px; position: sticky; top: 0; z-index: 5; background: #f6faf7; padding-block: max(8px, env(safe-area-inset-top)) 8px; }
 .topbar .connection { margin-left: auto; }
 @media (max-width: 430px) {
   .topbar .connection { order: 1; margin-left: 0; }

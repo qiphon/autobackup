@@ -20,6 +20,10 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.qiphon.autobackup"
+        if (System.getenv("AUTOBACKUP_PREVIEW") == "1") {
+            applicationId = "com.qiphon.autobackup.preview"
+            versionNameSuffix = "-preview"
+        }
         minSdk = 24
         targetSdk = 37
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.plus(100000) ?: tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
