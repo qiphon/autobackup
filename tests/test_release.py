@@ -53,3 +53,19 @@ class ReleaseTests(unittest.TestCase):
     def test_ambiguous(self):
         self.apk.with_name("duplicate.apk").write_bytes(b"extra")
         self.assert_rejected()
+
+    def test_update_manifest_matches_staged_apks(self):
+        import hashlib
+        import json
+        manifest = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".github/scripts/stage-release.py"))["manifest"]
+        stage(self.root, self.output)
+        manifest(self.output, "v0.1.0-preview.35", "12345")
+        release = json.loads((self.output / "updates.json").read_text())
+        self.assertEqual(release["tag_name"], "v0.1.0-preview.35")
+        self.assertEqual(release["body"], "Build: https://github.com/qiphon/autobackup/actions/runs/12345")
+        self.assertFalse(release["draft"])
+        self.assertEqual(len(release["assets"]), len(self.packages))
+        for asset in release["assets"]:
+            data = self.packages[asset["name"]].read_bytes()
+            self.assertEqual(asset["size"], len(data))
+            self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(data).hexdigest())

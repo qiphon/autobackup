@@ -240,6 +240,7 @@ jobs:
             gh release create "$tag" "${flags[@]}" --draft --title "AutoBackup $tag" \
               --notes "Android debug APK/AAB; unsigned iOS IPA and iOS simulator ZIP; macOS, Windows and Linux installers. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           fi
+          python3 .github/scripts/stage-release.py --manifest release-assets "$tag" "$GITHUB_RUN_ID"
           for file in release-assets/*; do
             name="${file##*/}"
             if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx -- "$name" >/dev/null; then

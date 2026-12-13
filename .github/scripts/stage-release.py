@@ -1,5 +1,7 @@
 """Verify each required CI package before staging files for GitHub Releases."""
 
+import hashlib
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -31,5 +33,22 @@ def stage(downloads: Path, output: Path) -> None:
         shutil.copyfile(source, output / name)
 
 
+def manifest(output: Path, tag: str, run_id: str) -> None:
+    assets = []
+    for path in sorted(output.iterdir()):
+        if path.name == "updates.json":
+            continue
+        with path.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        assets.append(dict(name=path.name, size=path.stat().st_size,
+                           state="uploaded", digest="sha256:" + digest))
+    release = dict(tag_name=tag, draft=False, assets=assets,
+                   body=f"Build: https://github.com/qiphon/autobackup/actions/runs/{run_id}")
+    (output / "updates.json").write_text(json.dumps(release))
+
+
 if __name__ == "__main__":
-    stage(Path(sys.argv[1]), Path(sys.argv[2]))
+    if sys.argv[1] == "--manifest":
+        manifest(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
+    else:
+        stage(Path(sys.argv[1]), Path(sys.argv[2]))

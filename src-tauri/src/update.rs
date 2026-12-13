@@ -9,7 +9,7 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const REPOSITORY: &str = "https://github.com/qiphon/autobackup";
-const API: &str = "https://api.github.com/repos/qiphon/autobackup/releases?per_page=50";
+const API: &str = "https://api.github.com/repos/qiphon/autobackup/releases?per_page=5";
 
 #[derive(Deserialize)]
 struct Release {
@@ -114,6 +114,67 @@ fn client(timeout: u64) -> Result<Client, String> {
         .map_err(|_| "无法启动更新检查。".into())
 }
 
+fn request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        return "连接或读取超时".into();
+    }
+    if let Some(status) = error.status() {
+        return format!("HTTP {}", status.as_u16());
+    }
+    let mut cause = std::error::Error::source(&error);
+    while let Some(err) = cause {
+        let reason = err.to_string().to_lowercase();
+        if reason.contains("dns") || reason.contains("lookup address") {
+            return "DNS 域名解析失败".into();
+        }
+        if reason.contains("certificate") || reason.contains("tls") {
+            return "TLS 或证书验证失败".into();
+        }
+        cause = err.source();
+    }
+    "网络连接失败".into()
+}
+
+fn metadata(http: &Client, url: &str) -> Result<Vec<u8>, String> {
+    let response = http.get(url).send().map_err(request_error)?;
+    let status = response.status().as_u16();
+    if status == 429 || (status == 403 && (response.headers().get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0") || response.headers().contains_key("retry-after")))
+    {
+        return Err(format!("请求限流 HTTP {status}，请稍后重试"));
+    }
+    let response = response.error_for_status().map_err(request_error)?;
+    let mut bytes = Vec::new();
+    response.take(2_000_001).read_to_end(&mut bytes)
+        .map_err(|_| "读取响应超时或中断".to_string())?;
+    if bytes.len() > 2_000_000 {
+        return Err("更新信息过大".into());
+    }
+    Ok(bytes)
+}
+
+fn feed_tag(feed: &str) -> Option<&str> {
+    let entry = feed.split_once("<entry>")?.1.split_once("</entry>")?.0;
+    let prefix = format!("href=\"{REPOSITORY}/releases/tag/");
+    let tag = entry.split_once(prefix.as_str())?.1.split_once('"')?.0;
+    (tag.starts_with('v') && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)))
+        .then_some(tag)
+}
+
+fn fallback(http: &Client, package: &str, installed: u64) -> Result<Option<Update>, String> {
+    let bytes = metadata(http, &format!("{REPOSITORY}/releases.atom"))?;
+    let feed = String::from_utf8_lossy(&bytes);
+    let tag = feed_tag(&feed).ok_or("无法识别发布列表")?;
+    let url = format!("{REPOSITORY}/releases/download/{tag}/updates.json");
+    let release: Release = serde_json::from_slice(&metadata(http, &url)?)
+        .map_err(|_| "更新清单格式错误")?;
+    if release.tag_name != tag {
+        return Err("更新清单版本不匹配".into());
+    }
+    let item = latest(vec![release], package, 0).ok_or("没有可校验的安装包")?;
+    Ok((item.build.parse::<u64>().unwrap_or(0) > installed).then_some(item))
+}
+
 #[tauri::command]
 pub fn update_info(app: AppHandle) -> serde_json::Value {
     serde_json::json!({
@@ -133,13 +194,17 @@ pub async fn check_update(state: tauri::State<'_, Updater>) -> Result<Option<Upd
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let update = tauri::async_runtime::spawn_blocking(move || {
-        let releases = client(25)?
-            .get(API)
-            .send()
-            .and_then(|res| res.error_for_status())
-            .and_then(|res| res.json::<Vec<Release>>())
-            .map_err(|_| "无法检查 GitHub 更新，请稍后重试。".to_string())?;
-        Ok::<_, String>(latest(releases, package, installed))
+        let http = client(12)?;
+        let primary = metadata(&http, API).and_then(|data| {
+            serde_json::from_slice::<Vec<Release>>(&data)
+                .map_err(|_| "返回的更新数据格式异常".to_string())
+        });
+        match primary {
+            Ok(releases) => Ok(latest(releases, package, installed)),
+            Err(reason) => fallback(&http, package, installed).map_err(|backup| {
+                format!("api.github.com：{reason}。GitHub 备用检查：{backup}。请检查 AutoBackup 的 VPN 分流。")
+            }),
+        }
     })
     .await
     .map_err(|_| "检查更新中断。")??;
@@ -239,6 +304,15 @@ pub async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_accepts_only_repository_tags() {
+        let feed = format!(r#"<entry><link href="{REPOSITORY}/releases/tag/v0.1.0-preview.35"/></entry>"#);
+        assert_eq!(feed_tag(&feed), Some("v0.1.0-preview.35"));
+        assert_eq!(feed_tag(&feed.replace("qiphon", "other")), None);
+        assert_eq!(feed_tag(&feed.replace("v0.1", "v../x")), None);
+        assert_eq!(feed_tag("<html>login</html>"), None);
+    }
 
     fn release(build: u64) -> Release {
         Release {

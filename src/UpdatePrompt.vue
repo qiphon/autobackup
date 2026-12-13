@@ -25,6 +25,7 @@ watch(() => props.expanded, async expanded => {
 async function check() {
   if (checking.value || downloading.value) return;
   checking.value = true;
+  update.value = undefined;
   message.value = "正在检查更新…";
   try {
     update.value = await invoke<Update | undefined>("check_update");
@@ -70,7 +71,7 @@ async function install() {
       <strong>发现新版 {{ update.tag }}</strong>
       <p>{{ (update.size / 1048576).toFixed(1) }} MB · 下载并校验后将打开安装包。</p>
     </template>
-    <p v-if="message && info?.supported !== false">{{ message }}</p>
+    <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
     <div v-if="update">
       <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
       <button class="primary" :disabled="downloading || checking" @click="install">

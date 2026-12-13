@@ -182,7 +182,7 @@ onUnmounted(() => clearInterval(statusTimer));
       </div>
       <p class="connection" role="status" :data-state="status">
         <span class="connection-dot"></span>
-        {{ status === "connected" ? "已连接" : status === "pending" ? "等待授权" : "未连接" }}
+        网盘{{ status === "connected" ? "已连接" : status === "pending" ? "等待授权" : "未连接" }}
       </p>
       <button type="button" class="header-settings" aria-controls="update-settings"
         :aria-expanded="settingsOpen" @click="settingsOpen = !settingsOpen">
