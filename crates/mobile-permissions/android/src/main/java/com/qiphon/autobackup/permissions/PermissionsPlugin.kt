@@ -334,25 +334,36 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         invoke.resolve(JSObject().apply { put("location", location) })
     }
 
-    private val baiduAuthStore by lazy { BaiduAuthStore(host.applicationContext) }
+    private val baiduAuthStore by lazy { BaiduKeyRecovery(host.applicationContext) }
+    private val authWorker = Executors.newSingleThreadExecutor()
+
+    @Command
+    fun baiduRecoveryStatus(invoke: Invoke) {
+        invoke.resolve(JSObject().apply { put("status", baiduAuthStore.status) })
+    }
 
     @Command
     fun readBaiduAuth(invoke: Invoke) {
-        try {
-            val value = baiduAuthStore.read()
-            invoke.resolve(JSObject().apply { if (value != null) put("value", value) })
-        } catch (_: Exception) {
-            invoke.reject("无法读取安全凭据")
+        authWorker.execute {
+            try {
+                val value = baiduAuthStore.read()
+                invoke.resolve(JSObject().apply { if (value != null) put("value", value) })
+            } catch (_: Exception) {
+                invoke.reject("无法读取安全凭据")
+            }
         }
     }
 
     @Command
     fun writeBaiduAuth(invoke: Invoke) {
-        try {
-            baiduAuthStore.write(invoke.parseArgs(BaiduAuthArgs::class.java).value)
-            invoke.resolve(JSObject())
-        } catch (_: Exception) {
-            invoke.reject("无法更新安全凭据")
+        val value = invoke.parseArgs(BaiduAuthArgs::class.java).value
+        authWorker.execute {
+            try {
+                baiduAuthStore.write(value)
+                invoke.resolve(JSObject())
+            } catch (_: Exception) {
+                invoke.reject("无法更新安全凭据")
+            }
         }
     }
 

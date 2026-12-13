@@ -13,7 +13,7 @@ import {
 } from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
-type AuthSnapshot = { status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null };
+type AuthSnapshot = { recovery?: string; status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null };
 
 const status = ref<AuthStatus>("idle");
 const buildNumber = import.meta.env.VITE_BUILD_NUMBER;
@@ -32,6 +32,7 @@ async function openBrowserTab() {
 const page = ref<"backup" | "lan" | "browser">("backup");
 const appKey = ref("");
 const secretKey = ref("");
+const recovery = ref<string>();
 const savedAppKey = ref<string | null>(null);
 let nextConnectedCheck = 0;
 let restoringConnection = true;
@@ -137,6 +138,7 @@ async function refreshStatus() {
   status.value = snapshot.status;
   userCode.value = snapshot.user_code;
   savedAppKey.value = snapshot.saved_app_key;
+  recovery.value = snapshot.recovery;
   errorMessage.value = snapshot.error ?? "";
   if (snapshot.status === "connected") {
     appKey.value = "";
@@ -234,6 +236,9 @@ onUnmounted(() => clearInterval(statusTimer));
         <template v-if="status === 'idle'">
           <h1 id="auth-heading">连接百度网盘</h1>
           <p class="section-description">输入在百度网盘开放平台创建的应用凭据。</p>
+          <p v-if="recovery === 'restored' && savedAppKey" class="guidance" role="status">
+            已自动恢复 App Key 和 Secret Key。密钥无需重填，请重新获取设备授权码。
+          </p>
           <form class="auth-form" @submit.prevent="start">
             <label for="app-key">App Key</label>
             <div class="field">
@@ -306,6 +311,10 @@ onUnmounted(() => clearInterval(statusTimer));
           <LockKeyhole :size="15" aria-hidden="true" />
           密钥和令牌保存在本机的系统凭据库中
         </p>
+        <p v-if="recovery === 'saved'" class="field-hint">已保存同机恢复副本。重装恢复需要开启系统备份，并使用相同包名和签名。断开连接会清除副本。</p>
+        <p v-else-if="recovery === 'temporary'" class="field-hint">当前为临时签名版。同机恢复需要开启系统备份并重装同一签名的安装包，换构建前请自行保留密钥。</p>
+        <p v-else-if="recovery === 'unavailable'" class="field-hint">重装恢复不可用。请检查 Google Play 服务和系统备份，或手动输入密钥。</p>
+        <p v-else-if="recovery === 'clear_failed'" class="error" role="alert">本机凭据已清除，但系统恢复副本未确认删除。请恢复 Google Play 服务后重启应用重试。</p>
         <BackupPermissions />
       </section>
     </main>

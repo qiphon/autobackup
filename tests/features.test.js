@@ -445,3 +445,21 @@ it("后台完成时等待回到前台再启动安装", async () => {
     visibility.mockRestore();
   }
 });
+
+it("重装恢复应用密钥后直接沿用，界面不回显 Secret Key", async () => {
+  responses.baidu_auth_status = { ...idle, saved_app_key: "restored-app", recovery: "restored" };
+  const view = await render(App);
+  expect(view.text()).toContain("已自动恢复 App Key 和 Secret Key");
+  expect(view.get("#app-key").element.value).toBe("restored-app");
+  expect(view.get("#secret-key").element.value).toBe("");
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("baidu_start_device_auth", {appKey:"restored-app",secretKey:""});
+});
+
+it("系统恢复不可用时允许手动输入", async () => {
+  responses.baidu_auth_status = {...idle, recovery:"unavailable"};
+  const view = await render(App);
+  expect(view.text()).toContain("重装恢复不可用");
+  expect(view.get("#secret-key").element.required).toBe(true);
+});

@@ -187,6 +187,8 @@ pub struct AuthSnapshot {
     error: Option<String>,
     user_code: Option<String>,
     saved_app_key: Option<String>,
+    #[cfg(target_os = "android")]
+    recovery: Option<String>,
 }
 
 #[tauri::command]
@@ -242,7 +244,21 @@ pub async fn baidu_auth_status(
     } else {
         None
     };
+    #[cfg(target_os = "android")]
+    let recovery = tauri_plugin_autobackup_permissions::handle(&handle)
+        .run_mobile_plugin_async::<serde_json::Value>("baiduRecoveryStatus", ())
+        .await
+        .ok()
+        .and_then(|result| result["status"].as_str().map(str::to_owned));
+    #[cfg(target_os = "android")]
+    let recovery = if recovery.as_deref() == Some("saved") && option_env!("AUTOBACKUP_SIGNER").is_none() {
+        Some("temporary".to_owned())
+    } else {
+        recovery
+    };
     Ok(AuthSnapshot {
+        #[cfg(target_os = "android")]
+        recovery,
         status,
         error: error.or(renewal_error).or(storage_error),
         user_code,
