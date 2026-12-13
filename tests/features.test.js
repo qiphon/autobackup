@@ -332,3 +332,30 @@ it.each([idle, connected])("首页两种连接状态都能直接进入升级设�
   await view.get(".header-settings").trigger("click");
   expect(view.get(".check-upgrade").text()).toBe("检查升级");
 });
+
+it("上传中可排队重传，重复点击不会重复上传，保留其他失败项", async () => {
+  responses.select_backup_sources = { items: [1,2,3].map(index => ({ index, name: index + ".jpg" })) };
+  const calls = [];
+  let finish;
+  responses.upload_backup_file = ({ index }) => {
+    calls.push(index);
+    if (index === 3) return new Promise(resolve => { finish = resolve; });
+    if (calls.length <= 2) throw "could not verify the existing destination file";
+  };
+  const view = await render(Files);
+  await click(view, "选择文件");
+  await click(view, "备份 3 个文件");
+  expect(view.text()).toContain("无法核验");
+  expect(view.get("progress").element.value).toBe(2);
+  await click(view, "重新上传");
+  expect(view.text()).toContain("已排队");
+  expect(calls).toEqual([1,2,3]);
+  finish();
+  await flushPromises();
+  expect(calls).toEqual([1,2,3,1]);
+  expect(view.findAll(".failed-file")).toHaveLength(1);
+  expect(view.get(".failed-file").text()).toContain("2.jpg");
+  await click(view, "重新上传");
+  expect(calls).toEqual([1,2,3,1,2]);
+  expect(view.find(".failed-file").exists()).toBe(false);
+});

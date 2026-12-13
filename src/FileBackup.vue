@@ -15,6 +15,10 @@ const scope = ref<Scope>("files");
 const selected = ref<Source[]>([]);
 const files = ref<Backup[]>([]);
 const problems = ref<{ source: Source; message: string }[]>([]);
+const queued = ref(new Set<number>());
+const retrying = ref<number>();
+const batch = ref<{ done: number; total: number; name: string }>();
+let generation = 0;
 const active = ref("");
 const progress = ref("");
 const error = ref("");
@@ -27,6 +31,9 @@ onUnmounted(() => { mounted = false; });
 
 watch(scope, () => { selected.value = []; problems.value = []; progress.value = ""; });
 watch(() => props.folder, () => {
+  generation++;
+  queued.value.clear();
+  batch.value = undefined;
   selected.value = [];
   problems.value = [];
   files.value = [];
@@ -72,22 +79,62 @@ async function fetchPage(folder: string, more = false) {
   offset = start + 100;
 }
 
+function retry(sources: Source[]) {
+  for (const source of sources) {
+    if (retrying.value !== source.index) queued.value.add(source.index);
+  }
+  if (!active.value) upload([]);
+}
+
 function upload(queue: Source[]) {
   void task("正在上传文件…", async () => {
     const folder = props.folder;
+    const current = generation;
+    const valid = () => mounted && current === generation;
+    const nextRetries = () => problems.value
+      .filter(item => queued.value.has(item.source.index)).map(item => item.source);
+    let retryBatch = queue.length === 0;
+    if (retryBatch) queue = nextRetries();
     selected.value = [];
-    problems.value = [];
-    for (const [index, source] of queue.entries()) {
-      if (!mounted || folder !== props.folder) return;
-      progress.value = `正在上传 ${index + 1}/${queue.length} · ${source.name}`;
-      try {
-        await invoke("upload_backup_file", { folder, ...source });
-      } catch (problem) {
-        problems.value.push({ source, message: String(problem) });
+    try {
+      while (queue.length && valid()) {
+        batch.value = { done: 0, total: queue.length, name: "" };
+        let failed = 0;
+        for (const [index, source] of queue.entries()) {
+          const id = source.index;
+          if (retryBatch) {
+            queued.value.delete(id);
+            retrying.value = id;
+          }
+          batch.value.name = source.name;
+          progress.value = (retryBatch ? "正在重传 " : "正在上传 ") + (index + 1) + "/" + queue.length;
+          try {
+            await invoke("upload_backup_file", { folder, ...source });
+            if (!valid()) return;
+            if (retryBatch) problems.value = problems.value.filter(item => item.source.index !== id);
+          } catch (problem) {
+            if (!valid()) return;
+            failed++;
+            const message = String(problem).includes("could not verify the existing destination file")
+              ? "无法核验网盘已有文件。建议先查看网盘备份，重传可能产生副本。"
+              : String(problem);
+            const existing = retryBatch && problems.value.find(item => item.source.index === id);
+            if (existing) existing.message = message;
+            else problems.value.push({ source, message });
+          }
+          retrying.value = undefined;
+          batch.value.done++;
+        }
+        progress.value = (retryBatch ? "本次重传成功 " : "已备份 ") + (queue.length - failed)
+          + " 个文件，失败 " + failed + " 个。";
+        queue = nextRetries();
+        retryBatch = true;
       }
+    } finally {
+      batch.value = undefined;
+      retrying.value = undefined;
     }
-    progress.value = `已备份 ${queue.length - problems.value.length} 个文件，失败 ${problems.value.length} 个。`;
-    if (mounted && folder === props.folder) await fetchPage(folder);
+    if (valid()) await fetchPage(folder);
   });
 }
 
@@ -123,17 +170,39 @@ function download(file: Backup) {
         <button v-if="selected.length" class="primary" type="button" :disabled="Boolean(active)" @click="upload(selected)">
           备份 {{ selected.length }} 个文件
         </button>
-        <button v-if="problems.length && !active" class="secondary" type="button"
-          @click="upload(problems.map(item => item.source))">重试失败的文件</button>
       </div>
     </template>
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>
-    <p v-if="active || progress" role="status">{{ progress || active }}</p>
+    <div v-if="active || progress" class="transfer-status" role="status">
+      <strong>{{ progress || active }}</strong>
+      <template v-if="batch">
+        <progress :value="batch.done" :max="batch.total" aria-label="已处理文件数" />
+        <span>{{ batch.name }}</span>
+      </template>
+    </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <details v-if="problems.length">
-      <summary>{{ problems.length }} 个文件上传失败</summary>
-      <ul><li v-for="item in problems" :key="item.source.index">{{ item.source.name }} · {{ item.message }}</li></ul>
-    </details>
+    <section v-if="problems.length" class="failures" aria-label="上传失败">
+      <div class="failure-header">
+        <strong>{{ problems.length }} 个文件上传失败</strong>
+        <button type="button" :disabled="(!!active && !batch) || problems.every(item =>
+          queued.has(item.source.index) || retrying === item.source.index)"
+          @click="retry(problems.map(item => item.source))">重试失败的文件</button>
+      </div>
+      <p v-if="queued.size">本批结束后重传 {{ queued.size }} 个文件</p>
+      <ul>
+        <li v-for="{ source, message } in problems" :key="source.index" class="failed-file">
+          <div>
+            <strong>{{ source.name }}</strong>
+            <p>{{ message }}</p>
+          </div>
+          <button type="button" :aria-label="'重新上传 ' + source.name"
+            :disabled="(!!active && !batch) || queued.has(source.index) || retrying === source.index"
+            @click="retry([source])">
+            {{ retrying === source.index ? "重传中…" : queued.has(source.index) ? "已排队" : "重新上传" }}
+          </button>
+        </li>
+      </ul>
+    </section>
     <button class="secondary" type="button" :disabled="Boolean(active)"
       @click="task('正在读取网盘备份…', () => fetchPage(folder))">查看网盘备份</button>
     <p v-if="listingLoaded && !files.length && !hasMore">该应用目录中暂无备份文件。</p>
@@ -152,9 +221,26 @@ function download(file: Backup) {
 <style scoped>
 .file-backup { margin-bottom: 1.5rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--border); }
 .file-backup h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
-.file-backup select { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 0.5rem; padding: 0.6rem; width: 100%; }
+.file-backup select { font: inherit; color: inherit; background: #f7faf8; border: 1px solid var(--border); min-height: 46px; border-radius: 0.5rem; padding: 0.6rem; width: 100%; }
 .backup-files { list-style: none; margin: 0.75rem 0; padding: 0; }
 .backup-files li { display: flex; justify-content: space-between; gap: 0.75rem; align-items: center; padding-block: 0.4rem; }
 .backup-files span { overflow-wrap: anywhere; min-width: 0; }
 .backup-files small { display: block; opacity: 0.75; }
+.file-backup .auth-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.file-backup label { margin: 0; }
+.file-backup > button { width: 100%; margin-top: 14px; }
+.transfer-status, .failures { margin-top: 14px; padding: 14px; border-radius: 14px; overflow-wrap: anywhere; }
+.transfer-status { display: grid; gap: 8px; color: var(--green); background: #edf7f1; font-size: .92rem; }
+.transfer-status span { color: #53695f; font-size: .83rem; }
+progress { width: 100%; height: 7px; accent-color: var(--green); }
+progress::-webkit-progress-bar { background: #d4e7dd; border-radius: 8px; }
+progress::-webkit-progress-value { background: var(--green); border-radius: 8px; }
+.failures { background: #fff7f2; border: 1px solid #f4d8c6; color: #933b21; font-size: .88rem; }
+.failures ul { list-style: none; margin: 0; padding: 0; max-height: 42vh; overflow-y: auto; }
+.failure-header, .failed-file { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: space-between; }
+.failed-file { margin-top: 10px; padding-top: 12px; border-top: 1px solid #f0dacc; color: #392b26; }
+.failed-file div { flex: 1 1 145px; min-width: 0; }
+.failures p { margin: 4px 0; color: #775345; font-size: .82rem; line-height: 1.5; }
+.failures button { min-height: 44px; padding: 0 10px; border-radius: 10px; background: white; border: 1px solid #ebc7af; color: #903c20; font-size: .83rem; font-weight: 650; cursor: pointer; }
+.failure-header button { background: #983f21; color: white; border: none; }
 </style>
