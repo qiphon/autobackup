@@ -16,7 +16,7 @@ existing=$(gh secret list --repo "$repo" --json name --jq '.[].name')
 if grep -Fxq "$secret" <<< "$existing"; then
   echo "已存在签名密钥，未覆盖。"
 else
-  dir="$HOME/.autobackup-signing"
+  dir="${AUTOBACKUP_SIGNING_DIR:-$HOME/.autobackup-signing}"
   mkdir -p "$dir"
   key="$dir/android.keystore"
   if [[ ! -e "$key" ]]; then

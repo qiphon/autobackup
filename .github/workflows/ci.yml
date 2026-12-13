@@ -69,16 +69,7 @@ jobs:
           PREVIEW_KEY: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          if [ -n "$PREVIEW_KEY" ]; then
-            mkdir -p "$HOME/.android"
-            umask 077
-            printf '%s' "$PREVIEW_KEY" | base64 --decode > "$HOME/.android/debug.keystore"
-            cert=$(keytool -exportcert -alias androiddebugkey -storepass android -keystore "$HOME/.android/debug.keystore" | sha256sum | cut -d' ' -f1)
-            echo "certificate=$cert" >> "$GITHUB_OUTPUT"
-            echo "AUTOBACKUP_SIGNER=$cert" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Configure ANDROID_DEBUG_KEYSTORE_BASE64 for upgrades across preview builds"
-          fi
+          bash .github/scripts/restore-android-signing.sh
       - name: Build Android packages with limited dependency retries
         run: |
           set -euo pipefail
@@ -244,14 +235,8 @@ jobs:
           CERTIFICATE: ${{ needs.android.outputs.certificate }}
         run: |
           set -euo pipefail
-          if [[ -z "$CERTIFICATE" ]]; then
-            for path in release-assets/*android*.apk release-assets/*android*.aab; do
-              mv "$path" "${path%.*}-temporary.${path##*.}"
-            done
-            android_note="Android temporary signing only. No in-place upgrade."
-          else
-            android_note="Android-SHA256=$CERTIFICATE"
-          fi
+          [[ "$CERTIFICATE" =~ ^[a-f0-9]{64}$ ]] || { echo "::error::Missing Android signing certificate"; exit 1; }
+          android_note="Android-SHA256=$CERTIFICATE"
           version="$(jq -er .version src-tauri/tauri.conf.json)"
           flags=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then

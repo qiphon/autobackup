@@ -9,4 +9,8 @@ actual=$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEM
 expected=$(keytool -exportcert -alias androiddebugkey -storepass android \
   -keystore "$HOME/.android/debug.keystore" | sha256sum | cut -d' ' -f1)
 [[ -n "$actual" && "$actual" == "$expected" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
+if [[ "${GITHUB_EVENT_NAME:-}" != pull_request && "$actual" != "${AUTOBACKUP_SIGNER:-}" ]]; then
+  echo "::error::APK signer differs from the certificate embedded in the updater"
+  exit 1
+fi
 echo "Android certificate SHA-256: $actual"
