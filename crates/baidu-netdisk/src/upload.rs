@@ -8,6 +8,7 @@ use std::{
 
 const FILE_API: &str = "/rest/2.0/xpan/file";
 const PART_API: &str = "/rest/2.0/pcs/superfile2";
+const MAX_PARALLEL_PARTS: usize = 4;
 const MAX_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +72,7 @@ impl BaiduClient {
 
     /// Save a checkpoint durably before returning success from the callback.
     /// On retry, supply the saved checkpoint and an access token for the same account.
-    /// Only one worker may actively upload to a given account and destination.
+    /// Use a single session per destination. Within it, at most four parts run concurrently.
     pub fn upload_resumable(
         &self,
         access_token: &str,
@@ -186,7 +187,7 @@ impl BaiduClient {
             finalizing: false,
         };
         save(&state).map_err(Error::CheckpointIo)?;
-        for index in parts {
+        let mut read_part = |index: usize| -> Result<Vec<u8>, Error> {
             let offset = index as u64 * part_size as u64;
             source.seek(SeekFrom::Start(offset))?;
             let len = (size - offset).min(part_size as u64) as usize;
@@ -196,6 +197,10 @@ impl BaiduClient {
             if &checksum(&bytes) != expected {
                 return Err(Error::InvalidInput("file changed during upload"));
             }
+            Ok(bytes)
+        };
+        let send_part = |index: usize, bytes: Vec<u8>| -> Result<(), Error> {
+            let expected = &checksums[index];
             let uploaded: UploadedPart = decode(
                 netdisk_response(
                     self.http
@@ -216,6 +221,34 @@ impl BaiduClient {
             if !uploaded.md5.eq_ignore_ascii_case(expected) {
                 return Err(Error::Protocol("uploaded part checksum"));
             }
+            Ok(())
+        };
+
+        // Only the caller seeks the source. Each request owns its bytes, and all
+        // requests must finish before a retry can reuse this upload ID.
+        let width = MAX_PARALLEL_PARTS.min(MAX_BUFFER_BYTES / part_size);
+        for batch in parts.chunks(width) {
+            if let [index] = batch {
+                send_part(*index, read_part(*index)?)?;
+                continue;
+            }
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut workers = Vec::with_capacity(batch.len());
+                for &index in batch {
+                    let bytes = read_part(index)?;
+                    let send = &send_part;
+                    workers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || send(index, bytes))?,
+                    );
+                }
+                for worker in workers {
+                    worker
+                        .join()
+                        .map_err(|_| Error::Protocol("upload worker stopped"))??;
+                }
+                Ok(())
+            })?;
         }
 
         state.finalizing = true;

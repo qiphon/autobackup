@@ -644,3 +644,111 @@ fn download_checks_file_metadata_before_requesting_the_link() {
     assert!(output.is_empty());
     metadata.assert();
 }
+
+#[test]
+fn four_parts_must_be_in_flight_before_any_can_finish() {
+    use axum::{Router, extract::Query, routing::post};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use tokio::{net::TcpListener, sync::Barrier, time::timeout};
+
+    let mut server = Server::new();
+    let prepared = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("precreate"))
+        .with_body(r#"{"errno":0,"uploadid":"session+1","block_list":[3,1,0,2,4]}"#)
+        .create();
+    let created = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .with_body(format!(
+            r#"{{"errno":0,"fs_id":7,"path":"{PATH}","size":5}}"#
+        ))
+        .create();
+    let base = Url::parse(&server.url()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upload = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let barrier = Arc::new(Barrier::new(4));
+        let app = Router::new().route(
+            "/rest/2.0/pcs/superfile2",
+            post(
+                move |Query(query): Query<HashMap<String, String>>, body: String| {
+                    let barrier = barrier.clone();
+                    async move {
+                        let index = query["partseq"].parse::<usize>().unwrap();
+                        let part = &"abcde"[index..index + 1];
+                        assert_eq!(query["uploadid"], "session+1");
+                        assert!(body.contains(&format!("\r\n\r\n{part}\r\n--")));
+                        if index < 4
+                            && timeout(Duration::from_secs(5), barrier.wait())
+                                .await
+                                .is_err()
+                        {
+                            return r#"{"error_code":999}"#.to_owned();
+                        }
+                        format!(r#"{{"md5":"{:x}"}}"#, md5::compute(part))
+                    }
+                },
+            ),
+        );
+        let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            BaiduClient::with_endpoints(base.clone(), base, upload)
+                .unwrap()
+                .upload(TOKEN, PATH, &mut Cursor::new(b"abcde"), 1)
+        })
+        .await
+        .unwrap();
+        service.abort();
+        result
+    });
+    assert_eq!(result.unwrap().fs_id, 7);
+    prepared.assert();
+    created.assert();
+}
+
+#[test]
+fn parallel_checksum_failure_keeps_upload_resumable_and_never_merges() {
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[0,2]}"#,
+    );
+    let bad = part(&mut server, "0", "abc", r#"{"md5":"wrong"}"#);
+    let good = part(
+        &mut server,
+        "2",
+        "g",
+        r#"{"md5":"b2f5ff47436671b6e533d8dc3614845d"}"#,
+    );
+    let create = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .expect(0)
+        .create();
+    let mut checkpoints = Vec::new();
+    let result = client(&server).upload_resumable(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |state| {
+            checkpoints.push(serde_json::to_value(state).unwrap());
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Protocol("uploaded part checksum"))
+    ));
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["finalizing"], false);
+    for mock in [prepared, bad, good, create] {
+        mock.assert();
+    }
+}
