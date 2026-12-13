@@ -9,7 +9,7 @@ import UpdatePrompt from "./UpdatePrompt.vue";
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowUpRight, Check, CircleAlert, CloudUpload,
-  Eye, EyeOff, Image, KeyRound, LoaderCircle, LockKeyhole, Video,
+  Image, KeyRound, LoaderCircle, LockKeyhole, Video,
 } from "@lucide/vue";
 
 type AuthStatus = "idle" | "pending" | "connected";
@@ -30,7 +30,6 @@ const secretKey = ref("");
 const savedAppKey = ref<string | null>(null);
 let nextConnectedCheck = 0;
 let restoringConnection = true;
-const showSecret = ref(false);
 const userCode = ref<string | null>(null);
 let refreshing = false;
 const busy = ref(false);
@@ -111,7 +110,6 @@ async function start() {
       throw error;
     }
     secretKey.value = "";
-    showSecret.value = false;
     await refreshStatus();
   });
 }
@@ -122,7 +120,6 @@ async function reset(forget = false) {
     await invoke("baidu_reset_auth", { forget: clear });
     if (clear) appKey.value = "";
     secretKey.value = "";
-    showSecret.value = false;
     status.value = "idle";
     userCode.value = null;
     await refreshStatus();
@@ -237,14 +234,9 @@ onUnmounted(() => clearInterval(statusTimer));
             <label for="secret-key">Secret Key</label>
             <div class="field">
               <LockKeyhole :size="18" class="field-icon" aria-hidden="true" />
-              <input id="secret-key" v-model="secretKey" :type="showSecret ? 'text' : 'password'"
+              <input id="secret-key" v-model="secretKey" type="text" autocorrect="off"
                 :placeholder="savedAppKey === appKey.trim() ? '已保存在本机，留空沿用' : '输入 Secret Key'"
                 :required="savedAppKey !== appKey.trim()" autocomplete="off" autocapitalize="off" spellcheck="false" />
-              <button class="icon-button" type="button" aria-label="显示 Secret Key"
-                :aria-pressed="showSecret" @click="showSecret = !showSecret">
-                <EyeOff v-if="showSecret" :size="18" aria-hidden="true" />
-                <Eye v-else :size="18" aria-hidden="true" />
-              </button>
             </div>
 
             <label for="backup-folder">网盘应用目录名</label>
@@ -441,8 +433,6 @@ label { display: block; margin: 15px 0 7px; font-size: 0.85rem; font-weight: 720
 .field-icon { color: #5b7468; flex: none; }
 .field input { min-width: 0; width: 100%; min-height: 48px; padding: 0 10px 0 0; border: 0; outline: 0; background: transparent; color: #132a25; font-size: 1rem; }
 .field input::placeholder { color: #687b72; }
-.icon-button { display: grid; place-items: center; flex: 0 0 44px; height: 44px; margin-right: 2px; border: 0; border-radius: 9px; background: transparent; color: var(--green); cursor: pointer; }
-.icon-button:hover { background: #e7f1e9; }
 .field-hint { margin: 8px 0 0; font-size: 0.78rem; color: var(--muted); line-height: 1.5; }
 
 .primary, .secondary { display: flex; align-items: center; justify-content: center; min-height: 48px; gap: 10px; padding: 10px 15px; border: 1px solid transparent; border-radius: 12px; font-weight: 720; cursor: pointer; }

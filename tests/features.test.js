@@ -86,6 +86,7 @@ it.each([true, false])("新旧凭据均通过设备码连接，旧回调设置 %
   if (legacy) responses.baidu_auth_status = { ...idle, saved_app_key: "demo", saved_callback_mode: true };
   const view = await render(App);
   await view.get("#app-key").setValue("demo");
+  expect(view.get("#secret-key").element.type).toBe("text");
   if (!legacy) await view.get("#secret-key").setValue("secret");
   expect(view.text()).not.toContain("使用本机回调授权");
   responses.baidu_auth_status = connected;
