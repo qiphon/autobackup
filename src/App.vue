@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
+import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
@@ -332,6 +333,7 @@ onUnmounted(() => clearInterval(statusTimer));
         <template v-else>
 
           <h1 id="auth-heading">百度网盘已连接</h1>
+          <CloudRestore :folder="savedBackupFolder" />
           <p class="section-description">授权已保存在本机，下次打开会自动恢复。</p>
           <div role="status">
             <p v-if="backupRunning">正在上传配置备份…</p>

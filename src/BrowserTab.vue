@@ -81,10 +81,11 @@ function loadBookmarks() { void edit(); }
 onMounted(() => {
   loadBookmarks();
   window.addEventListener("focus", loadBookmarks);
+  window.addEventListener("bookmarks-restored", loadBookmarks);
   void refresh();
   timer = setInterval(refresh, 1000);
 });
-onUnmounted(() => { clearInterval(timer); window.removeEventListener("focus", loadBookmarks); });
+onUnmounted(() => { clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
 
 async function openFolder() {
   error.value = "";

@@ -48,6 +48,8 @@ pub fn run() {
             baidu_auth::baidu_reset_auth,
             permissions::backup_permissions,
             config_backup::backup_configuration,
+            config_backup::read_cloud_config,
+            config_backup::restore_cloud_name,
             supports_file_backup,
             file_backup::list_file_backups,
             #[cfg(target_os = "android")]

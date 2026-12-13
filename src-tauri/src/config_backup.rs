@@ -60,7 +60,11 @@ struct Preferences {
     bookmarks: Option<Vec<crate::browser::Bookmark>>,
 }
 
-fn configuration(mode: &'static str, name: Option<String>, bookmarks: Option<Vec<crate::browser::Bookmark>>) -> serde_json::Result<Vec<u8>> {
+fn configuration(
+    mode: &'static str,
+    name: Option<String>,
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
+) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec_pretty(&Preferences {
         schema_version: if bookmarks.is_some() { 2 } else { 1 },
         bookmarks,
@@ -116,4 +120,70 @@ pub async fn backup_configuration(
     })
     .await
     .map_err(|_| "配置备份任务中断，请重试。")?
+}
+
+pub(crate) fn is_config(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .and_then(|s| s.strip_prefix("autobackup-config-"))
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|s| Uuid::parse_str(s).is_ok())
+}
+
+#[derive(Default)]
+struct ConfigBytes(Vec<u8>);
+impl std::io::Write for ConfigBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + bytes.len() > 4 * 1024 * 1024 {
+            return Err(std::io::Error::other("配置超过 4 MiB"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn read_cloud_config(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    folder: String,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let directory = app_directory(&folder)?;
+    let id = id.parse::<u64>().map_err(|_| "无效的配置编号")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bytes = ConfigBytes::default();
+        let path = BaiduClient::new()
+            .and_then(|client| {
+                client.download_file_backup(&tokens.access_token, &directory, id, &mut bytes)
+            })
+            .map_err(|_| "下载配置失败，请检查网盘授权、文件大小或网络。")?;
+        if !is_config(&path) {
+            return Err("请选择应用配置备份。".to_owned());
+        }
+        let data: serde_json::Value =
+            serde_json::from_slice(&bytes.0).map_err(|_| "无法解析配置文件。")?;
+        if !matches!(data["schema_version"].as_u64(), Some(1 | 2)) {
+            return Err("不支持的配置版本。".to_owned());
+        }
+        let name = data["lan_display_name"].as_str();
+        if name.is_some_and(|s| !autobackup_lan::sharing::valid_name(s)) {
+            return Err("无效的局域网名称。".to_owned());
+        }
+        let items: Option<Vec<crate::browser::Bookmark>> =
+            serde_json::from_value(data["bookmarks"].clone()).map_err(|_| "书签格式异常。")?;
+        crate::browser::validate_bookmarks(items.as_deref().unwrap_or_default())?;
+        Ok(serde_json::json!({"lan_display_name":name,"bookmarks":items}))
+    })
+    .await
+    .map_err(|_| "读取云端配置中断。".to_owned())?
+}
+
+#[tauri::command]
+pub fn restore_cloud_name(app: AppHandle, name: String) -> Result<(), String> {
+    lan_sharing::restore_name(&app, Some(&name))
 }

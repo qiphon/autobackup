@@ -2,12 +2,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
-type Progress = { phase?: string; downloaded?: number; message?: string };
+type Progress = { reused?: number; phase?: string; downloaded?: number; message?: string };
 type Update = Progress & { tag: string; build: string; size: number };
 const update = ref<Update>();
 const downloading = ref(false);
 const message = ref("");
 const received = ref(0);
+const reused = ref(0);
 const background = ref(false);
 const percent = computed(() => update.value?.size
   ? Math.min(100, Math.floor(received.value * 100 / update.value.size)) : 0);
@@ -40,6 +41,7 @@ async function poll() {
       stop();
       return;
     }
+    reused.value = status.reused ?? 0;
     received.value = Math.max(0, Math.min(update.value.size, status.downloaded ?? 0));
     message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
       : status.phase === "pending" ? "等待系统开始下载…" : "";
@@ -93,6 +95,7 @@ async function check() {
     dismissed.value = false;
     if (update.value?.phase) {
       background.value = true;
+      reused.value = update.value.reused ?? 0;
       received.value = Math.max(0, update.value.downloaded ?? 0);
       if (update.value.phase === "failed") {
         message.value = update.value.message || "下载失败，请重新检查升级。";
@@ -148,6 +151,7 @@ async function install() {
     <template v-if="update">
       <strong>发现新版 {{ update.tag }}</strong>
       <section v-if="downloading" class="download-progress">
+        <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
         <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
         <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
         <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>

@@ -79,3 +79,12 @@ class ReleaseTests(unittest.TestCase):
             manifest(self.output, "v0.1.0-preview.40", "12346")
         body = json.loads((self.output / "updates.json").read_text())["body"]
         self.assertIn("Android-SHA256=" + "a" * 64, body.split())
+
+    def test_blockmap_can_reuse_shifted_content(self):
+        import random
+        blocks = stage.__globals__["blocks"]
+        data = random.Random(42).randbytes(2000000)
+        old = dict((digest, size) for size,digest in blocks(data))
+        new = blocks(b"changed" + data)
+        self.assertEqual(sum(n for n,_ in new), len(data)+7)
+        self.assertGreater(sum(n for n,h in new if old.get(h)==n), len(data)//2)

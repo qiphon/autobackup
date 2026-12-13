@@ -1,0 +1,95 @@
+<script setup lang="ts">
+import {ref, watch} from "vue";
+import {invoke} from "@tauri-apps/api/core";
+import {updateBookmarks, type Bookmark} from "./bookmarks";
+const props = defineProps<{folder:string}>();
+type Entry = {name:string;id:string;size:number;config:boolean};
+type Config = {lan_display_name?:string;bookmarks?:Bookmark[]};
+const entries = ref<Entry[]>([]);
+const selected = ref("");
+const preview = ref<Config>();
+const message = ref("");
+const busy = ref(false);
+const more = ref(false);
+let offset = 0;
+let revision = 0;
+watch(()=>props.folder,()=>{
+  revision++; entries.value=[]; preview.value=undefined; more.value=false; message.value="";
+});
+async function load(reset:boolean) {
+  const rev=revision;
+  busy.value=true;
+  if(reset){offset=0;entries.value=[];preview.value=undefined;more.value=false;}
+  message.value="正在查询网盘配置…";
+  try {
+    do {
+      const page=await invoke<{files:Entry[];has_more:boolean}>("list_file_backups",{folder:props.folder,offset});
+      if(rev!==revision)return;
+      const files=page.files.filter(f=>f.config);
+      entries.value.push(...files);
+      offset+=100;
+      more.value=page.has_more;
+      if(files.length || offset%1000===0)break;
+    } while(more.value);
+    message.value=entries.value.length?"":more.value?"当前页没有配置，可继续查找。":"当前目录没有配置备份。";
+  } catch(e){message.value=String(e);}
+  finally{busy.value=false;}
+}
+async function inspect(id:string){
+  const rev=revision;
+  preview.value=undefined; selected.value=id;busy.value=true;message.value="正在读取配置…";
+  try{
+    const data=await invoke<Config>("read_cloud_config",{folder:props.folder,id});
+    if(rev!==revision)return;
+    preview.value=data;
+    message.value="";
+  }catch(e){message.value=String(e);}
+  finally{busy.value=false;}
+}
+async function restore(){
+  const data=preview.value;
+  if(!data)return;
+  busy.value=true;
+  let merged=false;
+  try{
+    if(data.bookmarks?.length){await updateBookmarks("merge","","",data.bookmarks);merged=true;}
+    if(data.lan_display_name)await invoke("restore_cloud_name",{name:data.lan_display_name});
+    message.value="配置已恢复。局域网名称在下次开启共享时生效。";
+    preview.value=undefined;
+    window.dispatchEvent(new Event("bookmarks-restored"));
+  }catch(e){message.value=(merged?"书签已合并，用户名恢复失败。":"恢复失败。")+String(e);}
+  finally{busy.value=false;}
+}
+</script>
+<template>
+<section class="cloud-restore">
+  <button class="secondary" :disabled="busy" @click="load(true)">从百度网盘恢复</button>
+  <small>按备份时间从新到旧排列。网盘配置不含登录凭据。</small>
+  <div class="history">
+    <div v-for="entry in entries" :key="entry.id" class="row">
+      <span>{{entry.name}} · {{entry.size}} B</span>
+      <button class="secondary" :disabled="busy" @click="inspect(entry.id)">预览</button>
+    </div>
+  </div>
+  <button v-if="more" class="secondary" :disabled="busy" @click="load(false)">继续查找</button>
+  <div v-if="preview" class="preview">
+    <strong>备份 {{selected}}</strong>
+    <p>局域网用户名：{{preview.lan_display_name || "保持不变"}}</p>
+    <p>书签：{{preview.bookmarks?.length || 0}} 条，合并时保留本机已有名称。</p>
+    <div class="row" v-if="preview.lan_display_name || preview.bookmarks?.length">
+      <button class="secondary" :disabled="busy" @click="preview=undefined">取消</button>
+      <button class="primary" :disabled="busy" @click="restore">确认恢复</button>
+    </div>
+    <p v-else>这份备份仅记录授权方式，没有可恢复的设置。</p>
+  </div>
+  <p role="status">{{message}}</p>
+</section>
+</template>
+<style scoped>
+.cloud-restore{margin-top:20px;overflow-wrap:anywhere}
+small{display:block;margin:10px 0;color:var(--muted)}
+.history{max-height:220px;overflow:auto}
+.row{display:flex;align-items:center;gap:10px;font-size:.85rem;margin-bottom:8px}
+.row button{flex:none;margin:0;width:auto}
+.preview{padding:14px;background:#eff7f3;border-radius:16px}
+</style>

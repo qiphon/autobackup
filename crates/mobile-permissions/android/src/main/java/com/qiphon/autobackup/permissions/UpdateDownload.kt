@@ -36,7 +36,7 @@ internal class UpdateDownload(private val context: Context) {
         require(args.digest.matches(Regex("[a-fA-F0-9]{64}")) && args.size > 0)
         if ((id >= 0 || workerId != null) && status().optString("phase") != "failed") return
         val request = OneTimeWorkRequest.Builder(UpdateParts::class.java)
-            .setInputData(workDataOf("url" to args.url, "size" to args.size))
+            .setInputData(workDataOf("url" to args.url, "size" to args.size, "digest" to args.digest))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .build()
         check(prefs.edit().putString("worker", request.id.toString()).putString("url", args.url)
@@ -87,6 +87,8 @@ internal class UpdateDownload(private val context: Context) {
             val state = work.getWorkInfoById(uuid).get()?.state
             val files = parts(uuid)
             val count = files.sumOf { it.length() }
+            val reused = File(context.cacheDir, "updates/$uuid/reused").takeIf { it.isFile }?.readText()?.toLongOrNull() ?: 0L
+            result.put("reused", reused)
             val phase = when (state) {
                 WorkInfo.State.SUCCEEDED -> if (count == prefs.getLong("size", 0)) "ready" else "failed"
                 WorkInfo.State.RUNNING -> "running"

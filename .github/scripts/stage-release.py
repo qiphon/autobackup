@@ -34,6 +34,19 @@ def stage(downloads: Path, output: Path) -> None:
         shutil.copyfile(source, output / name)
 
 
+def blocks(data: bytes):
+    """Content-defined boundaries shared with Android's ApkBlocks."""
+    result = []
+    start = 0
+    while start < len(data):
+        limit = min(len(data), start + 524288)
+        marker = data.find(b"\x55\xaa", start + 65536, limit)
+        end = limit if marker < 0 else marker + 2
+        result.append([end - start, hashlib.sha256(data[start:end]).hexdigest()])
+        start = end
+    return result
+
+
 def manifest(output: Path, tag: str, run_id: str) -> None:
     assets = []
     for path in sorted(output.iterdir()):
@@ -43,6 +56,10 @@ def manifest(output: Path, tag: str, run_id: str) -> None:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         assets.append(dict(name=path.name, size=path.stat().st_size,
                            state="uploaded", digest="sha256:" + digest))
+    for apk in output.glob("*.apk"):
+        if apk.stat().st_size >= 65536:
+            index = dict(version=1, size=apk.stat().st_size, blocks=blocks(apk.read_bytes()))
+            apk.with_suffix(".apk.blocks").write_text(json.dumps(index, separators=(",", ":")))
     release = dict(tag_name=tag, draft=False, assets=assets,
                    body=f"Build: https://github.com/qiphon/autobackup/actions/runs/{run_id}")
     if os.environ.get("CERTIFICATE"):

@@ -43,7 +43,6 @@ pub(crate) fn saved_name(app: &AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) fn restore_name(app: &AppHandle, name: Option<&str>) -> Result<(), String> {
     let path = name_path(app)?;
     if let Some(value) = name {

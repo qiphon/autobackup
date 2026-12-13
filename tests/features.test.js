@@ -700,3 +700,25 @@ it("从配置合并书签时保留本机重命名，并拒绝脚本链接", asyn
   expect(await updateBookmarks("merge","","",[{...first,title:"旧名称"},extra,extra])).toEqual([first,extra]);
   expect(() => parseBookmarks([{url:"javascript:alert(1)",title:"bad"}])).toThrow();
 });
+
+it("云端配置预览后才应用用户名和书签", async () => {
+  responses.baidu_auth_status = connected;
+  responses.list_file_backups = {files:[{id:"8",name:"autobackup-config-test.json",config:true,size:81}],has_more:false};
+  responses.read_cloud_config = {lan_display_name:"我的手机",bookmarks:[{title:"资料",url:"https://example.org/"}]};
+  const view = await render(App);
+  await click(view,"设置");
+  await click(view,"从百度网盘恢复");
+  await click(view,"预览");
+  expect(view.text()).toContain("我的手机");
+  expect(invoke).not.toHaveBeenCalledWith("restore_cloud_name",expect.anything());
+  await click(view,"确认恢复");
+  expect(invoke).toHaveBeenCalledWith("restore_cloud_name",{name:"我的手机"});
+  expect(invoke).toHaveBeenCalledWith("browser_bookmarks",expect.objectContaining({action:"merge"}));
+});
+
+it("增量更新显示复用量和实际目标下载量", async()=>{
+  responses.check_update={tag:"v2",build:"123",phase:"running",size:10485760,reused:8388608,downloaded:1048576};
+  const view=await render(Update);
+  expect(view.text()).toContain("增量更新");
+  expect(view.text()).toMatch(/本次需下载 2(\.0+)? MB/);
+});

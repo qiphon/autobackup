@@ -5,6 +5,7 @@ use tauri::{AppHandle, State};
 
 #[derive(Serialize)]
 pub struct BackupFile {
+    config: bool,
     id: String,
     name: String,
     size: u64,
@@ -73,6 +74,7 @@ pub async fn list_file_backups(
                 })
             })
             .map(|file| BackupFile {
+                config: crate::config_backup::is_config(&file.path),
                 id: file.fs_id.to_string(),
                 name: display_name(&file.path),
                 size: file.size,
