@@ -876,3 +876,46 @@ it("网盘未连接时导入书签提示先授权", async () => {
   expect(view.get(".shelf").text()).toContain("请先在设置中连接百度网盘");
   expect(invoke).not.toHaveBeenCalledWith("list_file_backups",expect.anything());
 });
+
+it("视频直连本机流，缓冲超时后可重新取票并继续播放", async () => {
+  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[{name:"旅行.mp4", id:"76", size:1e9}],more:false};
+  responses.drive_preview = {ticket:"first",url:"http://127.0.0.1:49152/first"};
+  const view = await render(App);
+  await click(view,"网盘");
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+  expect(view.text()).toContain("正在缓冲");
+  await view.get("video").trigger("canplay");
+  await vi.advanceTimersByTimeAsync(35000);
+  expect(view.find("video").exists()).toBe(true);
+  await view.get("video").trigger("waiting");
+  await vi.advanceTimersByTimeAsync(31000);
+  expect(view.text()).toContain("缓冲超时");
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"first"});
+  responses.drive_preview = {ticket:"second",url:"http://127.0.0.1:49153/second"};
+  await click(view,"重试播放");
+  expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+  await click(view,"关闭预览");
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"second"});
+  expect(invoke).not.toHaveBeenCalledWith("drive_download",expect.anything());
+});
+
+it("视频链接迟到时释放过期会话，避免卡住目录", async () => {
+  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[{name:"a.mp4",id:"8",size:999}],more:false};
+  let finish;
+  responses.drive_preview = () => new Promise(done => { finish = done; });
+  const view = await render(App);
+  await click(view,"网盘");
+  await view.get("[data-entry]").trigger("click");
+  await vi.advanceTimersByTimeAsync(31000);
+  expect(view.text()).toContain("超时");
+  finish({ticket:"late",url:"http://127.0.0.1:50000/late"});
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"late"});
+  expect(view.find("video").exists()).toBe(false);
+});

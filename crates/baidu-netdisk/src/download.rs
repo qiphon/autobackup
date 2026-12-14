@@ -1,3 +1,4 @@
+pub mod playback;
 use crate::{BaiduClient, Error, decode, endpoint, netdisk_response, send};
 use serde::Deserialize;
 use std::io::Write;

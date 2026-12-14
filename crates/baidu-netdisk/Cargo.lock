@@ -84,6 +84,7 @@ name = "baidu-netdisk"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "md5",
  "mockito",
  "reqwest",

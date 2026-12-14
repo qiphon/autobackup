@@ -1,5 +1,5 @@
 use crate::baidu_auth::AuthSession;
-use baidu_netdisk::{BaiduClient, DriveItem, DriveSource, Error};
+use baidu_netdisk::{BaiduClient, DriveItem, DriveSource, Error, Playback};
 use std::sync::{Arc, Mutex};
 use tauri::{
     AppHandle, Manager, State,
@@ -95,10 +95,21 @@ struct Media {
     ticket: String,
     source: DriveSource,
     mime: &'static str,
+    playback: Option<Playback>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum PreviewLocation {
+    Image(String),
+    Video { ticket: String, url: String },
 }
 
 #[derive(Default)]
-pub struct Preview(Mutex<Option<Arc<Media>>>);
+pub struct Preview {
+    active: Mutex<Option<Arc<Media>>>,
+    latest: Mutex<String>,
+}
 
 fn media_type(path: &str) -> Option<&'static str> {
     Some(
@@ -127,31 +138,58 @@ pub async fn drive_preview(
     preview: State<'_, Preview>,
     directory: String,
     id: String,
-) -> Result<String, String> {
+) -> Result<PreviewLocation, String> {
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
-    let (tokens, _) = auth.config_backup_credentials(&app).await?;
-    let source = tauri::async_runtime::spawn_blocking(move || {
-        BaiduClient::new()?.drive_source(&tokens.access_token, &directory, id)
+    let ticket = Uuid::new_v4().to_string();
+    *preview.latest.lock().unwrap() = ticket.clone();
+    let source = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        let (tokens, _) = auth.config_backup_credentials(&app).await?;
+        tauri::async_runtime::spawn_blocking(move || {
+            BaiduClient::new()?.drive_source(&tokens.access_token, &directory, id)
+        })
+        .await
+        .map_err(|_| "预览中断")?
+        .map_err(|e| format!("无法获取预览，请检查下载权限（{e}）。"))
     })
     .await
-    .map_err(|_| "预览中断")?
-    .map_err(|e| format!("无法获取预览，请检查下载权限（{e}）。"))?;
+    .map_err(|_| "获取网盘链接超时，请重试。")??;
     let mime = media_type(source.path()).ok_or("格式不支持预览")?;
     if source.size() == 0 || (mime.starts_with("image/") && source.size() > 32 * 1024 * 1024) {
         return Err("空文件或图片超过 32 MiB，请下载后查看。".into());
     }
-    let ticket = Uuid::new_v4().to_string();
-    *preview.0.lock().unwrap() = Some(Arc::new(Media {
-        ticket: ticket.clone(),
+    let playback = if mime.starts_with("video/") {
+        Some(
+            Playback::start(&source, mime, &ticket)
+                .await
+                .map_err(|_| "无法启动本机视频流。")?,
+        )
+    } else {
+        None
+    };
+    let location = match &playback {
+        Some(stream) => PreviewLocation::Video {
+            ticket: ticket.clone(),
+            url: stream.url().to_owned(),
+        },
+        None => PreviewLocation::Image(ticket.clone()),
+    };
+    // A slow metadata response must not replace a newer open or retry.
+    let latest = preview.latest.lock().unwrap();
+    if *latest != ticket {
+        return Err("已切换预览。".into());
+    }
+    *preview.active.lock().unwrap() = Some(Arc::new(Media {
+        playback,
+        ticket,
         source,
         mime,
     }));
-    Ok(ticket)
+    Ok(location)
 }
 
 #[tauri::command]
 pub fn drive_close(preview: State<'_, Preview>, ticket: String) {
-    let mut active = preview.0.lock().unwrap();
+    let mut active = preview.active.lock().unwrap();
     if active.as_ref().is_some_and(|item| item.ticket == ticket) {
         *active = None;
     }
@@ -228,12 +266,13 @@ pub fn protocol(
     let active = ctx
         .app_handle()
         .state::<Preview>()
-        .0
+        .active
         .lock()
         .unwrap()
         .clone();
     if let Some(item) = active.filter(|item| {
-        ctx.webview_label() == "main"
+        item.playback.is_none()
+            && ctx.webview_label() == "main"
             && request.uri().path().strip_prefix('/') == Some(item.ticket.as_str())
     }) {
         tauri::async_runtime::spawn_blocking(move || responder.respond(serve(&item, request)));
