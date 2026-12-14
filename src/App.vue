@@ -251,7 +251,7 @@ onUnmounted(() => clearInterval(statusTimer));
       </section>
     </template>
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
-    <BrowserTab ref="browserTab" v-if="page === 'browser'" />
+    <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
         <FileBackup v-if="status === 'connected'" :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />

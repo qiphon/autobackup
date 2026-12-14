@@ -849,3 +849,30 @@ it("重试被并发限制拒绝后保留重试按钮", async () => {
   expect(view.text()).toContain("同时最多下载两个文件");
   expect(view.get(".retry-download").element.disabled).toBe(false);
 });
+
+it("浏览器直接读取百度网盘配置，确认后仅合并书签", async () => {
+  responses.baidu_auth_status = connected;
+  localStorage.setItem("autobackup.baidu-app-folder", "Photos");
+  responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:99}],has_more:false};
+  responses.read_cloud_config = {lan_display_name:"旧设备",bookmarks:[{title:"云端资料",url:"https://example.org/"}]};
+  const view = await render(App);
+  await click(view,"浏览器");
+  expect(view.find('.shelf input[type=file]').exists()).toBe(false);
+  await click(view,"从网盘配置导入书签");
+  expect(invoke).toHaveBeenCalledWith("list_file_backups",{folder:"Photos",offset:0});
+  await click(view,"预览");
+  expect(invoke).toHaveBeenCalledWith("read_cloud_config",{folder:"Photos",id:"9"});
+  expect(view.text()).not.toContain("旧设备");
+  expect(view.find(".bookmark").exists()).toBe(false);
+  await click(view,"确认导入书签");
+  expect(view.get(".bookmark").text()).toContain("云端资料");
+  expect(invoke).not.toHaveBeenCalledWith("restore_cloud_name",expect.anything());
+});
+
+it("网盘未连接时导入书签提示先授权", async () => {
+  const view = await render(App);
+  await click(view,"浏览器");
+  await click(view,"从网盘配置导入书签");
+  expect(view.get(".shelf").text()).toContain("请先在设置中连接百度网盘");
+  expect(invoke).not.toHaveBeenCalledWith("list_file_backups",expect.anything());
+});

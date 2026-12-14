@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
+import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ArrowRight, Download, Globe, BookmarkPlus, BookMarked, Pencil, Trash2, Search, FileUp } from "@lucide/vue";
+import { ArrowRight, Download, Globe, BookmarkPlus, BookMarked, Pencil, Trash2, Search } from "@lucide/vue";
 
 type DownloadRecord = { id: string; name: string; status: "downloading" | "saving" | "cancelled" | "saved" | "failed"; detail: string; received: number; total: number | null };
 function size(bytes: number) {
@@ -84,16 +85,13 @@ async function edit(action = "list", value = "", imported: Bookmark[] = []) {
   } catch { error.value = "无法保存或读取书签，请检查网址。"; }
   finally { if (current === revision) saving.value = false; }
 }
-async function importBookmarks(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = "";
-  if (!file) return;
+defineProps<{ folder?: string; connected?: boolean }>();
+async function importBookmarks(items: Bookmark[]) {
   try {
-    if (file.size > 4 * 1024 * 1024) throw Error();
-    const items = parseBookmarks(JSON.parse(await file.text()).bookmarks);
-    await edit("merge", "", items);
-  } catch { error.value = "请选择含书签的网盘配置 JSON 文件。"; }
+    await edit("merge", "", parseBookmarks(items));
+  } catch {
+    error.value = "网盘配置中的书签格式不正确。";
+  }
 }
 function loadBookmarks() { void edit(); }
 onMounted(() => {
@@ -177,7 +175,8 @@ defineExpose({ openWindow });
         </template>
       </div>
       <p v-if="notice" role="status">{{ notice }}</p>
-      <label class="import"><FileUp :size="16"/>从网盘配置导入书签<input type="file" accept=".json,application/json" @change="importBookmarks" :disabled="saving" /></label>
+      <CloudRestore bookmarks-only :folder="folder || 'AutoBackup'" :connected="connected"
+        :disabled="saving" @import-bookmarks="importBookmarks" />
     </section>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <section class="download-section" aria-labelledby="browser-downloads">
@@ -222,8 +221,6 @@ h1 svg, h2 svg { color: var(--primary); }
 .meta { display: grid; min-width: 0; gap: 3px; }
 .meta strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .meta small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-weight: 400; }
-.import { display: flex; position: relative; margin-top: 12px; min-height: 44px; color: var(--primary); border-radius: var(--radius); }
-.import input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 li { display: grid; align-items: center; grid-template-columns: minmax(0,1fr) auto; gap: 8px; padding-block: 12px; }
 li + li { border-top: 1px solid var(--border); }

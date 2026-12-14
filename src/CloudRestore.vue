@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { CloudDownload } from "@lucide/vue";
 import {ref, watch} from "vue";
 import {invoke} from "@tauri-apps/api/core";
 import {updateBookmarks, type Bookmark} from "./bookmarks";
-const props = defineProps<{folder:string}>();
+const props = defineProps<{folder:string; bookmarksOnly?:boolean; connected?:boolean; disabled?:boolean}>();
+const emit = defineEmits<{importBookmarks:[items:Bookmark[]]}>();
 type Entry = {name:string;id:string;size:number;config:boolean};
 type Config = {lan_display_name?:string;bookmarks?:Bookmark[]};
 const entries = ref<Entry[]>([]);
@@ -13,10 +15,14 @@ const busy = ref(false);
 const more = ref(false);
 let offset = 0;
 let revision = 0;
-watch(()=>props.folder,()=>{
+watch(()=>[props.folder,props.connected],()=>{
   revision++; entries.value=[]; preview.value=undefined; more.value=false; message.value="";
 });
 async function load(reset:boolean) {
+  if (props.bookmarksOnly && !props.connected) {
+    message.value="请先在设置中连接百度网盘。";
+    return;
+  }
   const rev=revision;
   busy.value=true;
   if(reset){offset=0;entries.value=[];preview.value=undefined;more.value=false;}
@@ -49,6 +55,13 @@ async function inspect(id:string){
 async function restore(){
   const data=preview.value;
   if(!data)return;
+  if (props.bookmarksOnly) {
+    if (props.connected && data.bookmarks?.length) {
+      emit("importBookmarks", data.bookmarks);
+      preview.value=undefined;
+    }
+    return;
+  }
   busy.value=true;
   let merged=false;
   try{
@@ -63,9 +76,13 @@ async function restore(){
 </script>
 <template>
 <section class="cloud-restore">
-  <button class="secondary" :disabled="busy" @click="load(true)">从百度网盘恢复</button>
-  <small>按备份时间从新到旧排列。网盘配置不含登录凭据。</small>
-  <div class="history">
+  <button v-if="bookmarksOnly" class="import" :disabled="busy || disabled" @click="load(true)">
+    <CloudDownload :size="17" />从网盘配置导入书签
+  </button>
+  <button v-else class="secondary" :disabled="busy" @click="load(true)">从百度网盘恢复</button>
+  <small v-if="bookmarksOnly && (entries.length || more)">百度网盘 · {{folder}} · 仅导入书签</small>
+  <small v-else-if="!bookmarksOnly">按备份时间从新到旧排列。网盘配置不含登录凭据。</small>
+  <div v-if="entries.length" class="history">
     <div v-for="entry in entries" :key="entry.id" class="row">
       <span>{{entry.name}} · {{entry.size}} B</span>
       <button class="secondary" :disabled="busy" @click="inspect(entry.id)">预览</button>
@@ -74,19 +91,21 @@ async function restore(){
   <button v-if="more" class="secondary" :disabled="busy" @click="load(false)">继续查找</button>
   <div v-if="preview" class="preview">
     <strong>备份 {{selected}}</strong>
-    <p>局域网用户名：{{preview.lan_display_name || "保持不变"}}</p>
+    <p v-if="!bookmarksOnly">局域网用户名：{{preview.lan_display_name || "保持不变"}}</p>
     <p>书签：{{preview.bookmarks?.length || 0}} 条，合并时保留本机已有名称。</p>
-    <div class="row" v-if="preview.lan_display_name || preview.bookmarks?.length">
+    <div class="row" v-if="(!bookmarksOnly && preview.lan_display_name) || preview.bookmarks?.length">
       <button class="secondary" :disabled="busy" @click="preview=undefined">取消</button>
-      <button class="primary" :disabled="busy" @click="restore">确认恢复</button>
+      <button class="primary" :disabled="busy || disabled" @click="restore">{{ bookmarksOnly ? "确认导入书签" : "确认恢复" }}</button>
     </div>
+    <p v-else-if="bookmarksOnly">这份备份不含书签，请选择其他配置。</p>
     <p v-else>这份备份仅记录授权方式，没有可恢复的设置。</p>
   </div>
-  <p role="status">{{message}}</p>
+  <p v-if="message" role="status">{{message}}</p>
 </section>
 </template>
 
 <style scoped>
+.import { margin-top: 12px; color: var(--primary); }
 .cloud-restore, .preview { display: flex; flex-direction: column; gap: 10px; }
 .history { max-height: 40vh; overflow: auto; }
 .history:empty { display: none; }
