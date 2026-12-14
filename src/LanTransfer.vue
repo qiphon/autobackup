@@ -128,25 +128,13 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
-.transfer { display: grid; gap: 14px; }
-header { padding: 22px 24px; border-radius: 20px; background: #123f33; color: #fff; }
-header p { color: #e1f2e1; }
-h1 { font-size: clamp(1.55rem, 3vw, 2.2rem); }
-h2 { margin: 7px 0; font-size: 1.1rem; }
-p { margin: 6px 0; color: var(--muted); line-height: 1.6; }
-.transfer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-section { padding: clamp(16px, 3vw, 25px); background: #fff; border: 1px solid var(--border); border-radius: 18px; min-width: 0; }
-section > svg { color: var(--green); }
-label { display: block; margin: 12px 0 5px; font-weight: 650; }
-input { width: 100%; min-width: 0; min-height: 46px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: #f6f9f6; }
-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 8px 13px; border: 1px solid var(--border); border-radius: 10px; background: #fff; color: var(--green); cursor: pointer; white-space: nowrap; }
-.primary-action { background: var(--green); color: white; }
-section > button, form button { margin-top: 12px; }
-.link-row { display: flex; gap: 7px; }
-.history ul { list-style: none; padding: 0; margin: 0; }
-.history li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 12px; border-top: 1px solid var(--border); }
-.history li > div { min-width: 0; overflow-wrap: anywhere; }
-.history li p { font-size: .8rem; margin-bottom: 0; }
-.error-text { color: #8c2626; }
-@media (max-width: 700px) { .transfer-grid { grid-template-columns: 1fr; } }
+header p, section p { margin-top: 6px; }
+.transfer-grid { display: grid; gap: 16px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.transfer-grid section, form { display: flex; flex-direction: column; gap: 10px; }
+section > svg { color: var(--primary); }
+.transfer-grid section > button, form { margin-top: auto; }
+.link-row, .history li { display: flex; align-items: center; gap: 10px; }
+.link-row input, .history li div { flex: 1; min-width: 0; }
+.history li { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
+@media (max-width: 700px) { .transfer-grid { grid-template-columns: minmax(0,1fr); } }
 </style>

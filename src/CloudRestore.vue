@@ -85,11 +85,12 @@ async function restore(){
   <p role="status">{{message}}</p>
 </section>
 </template>
+
 <style scoped>
-.cloud-restore{margin-top:20px;overflow-wrap:anywhere}
-small{display:block;margin:10px 0;color:var(--muted)}
-.history{max-height:220px;overflow:auto}
-.row{display:flex;align-items:center;gap:10px;font-size:.85rem;margin-bottom:8px}
-.row button{flex:none;margin:0;width:auto}
-.preview{padding:14px;background:#eff7f3;border-radius:16px}
+.cloud-restore, .preview { display: flex; flex-direction: column; gap: 10px; }
+.history { max-height: 40vh; overflow: auto; }
+.history:empty { display: none; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-block: 10px; flex-wrap: wrap; }
+.row + .row { border-top: 1px solid var(--border); }
+small { display: block; }
 </style>

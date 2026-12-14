@@ -76,17 +76,9 @@ async function transfer(action:"export"|"import"|"history", historyId?:string) {
     </template>
   </section>
 </template>
+
 <style scoped>
-.profile { background:white; border:1px solid var(--border); border-radius:16px; padding:16px; margin-bottom:16px; }
-h2,h3 { font-size:1rem; margin:0; }
-h3 { margin-top:20px; border-top:1px solid var(--border); padding-top:16px; }
-p,time { color:var(--muted); font-size:.88rem; line-height:1.6; }
-.notice { padding:10px; border-radius:10px; color:var(--green); background:#eef7f2; overflow-wrap:anywhere; }
-#profile-password { font:inherit; width:100%; min-height:46px; border:1px solid var(--border); border-radius:10px; padding:10px; }
-.login, .history-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:space-between; }
-.login { justify-content:flex-start; }
-.login input { width:20px; height:20px; accent-color:var(--green); }
-button { white-space:nowrap; margin-top:12px; }
-.profile > button { width:100%; }
-.history-row button { font-size:.85rem; padding:8px; min-height:44px; }
+.profile { margin-top: 16px; }
+.history-row, .login { display: flex; align-items: center; gap: 10px; }
+.history-row { border-top: 1px solid var(--border); padding-top: 12px; justify-content: space-between; flex-wrap: wrap; }
 </style>

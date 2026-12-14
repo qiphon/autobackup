@@ -167,21 +167,11 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
-.sharing { padding: clamp(16px, 3vw, 25px); background: white; border: 1px solid var(--border); border-radius: 18px; }
-.sharing-head, .controls, li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sharing-head, .controls, li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .sharing-head, li { justify-content: space-between; }
-h2 { margin: 0; font-size: 1.1rem; }
-h3 { font-size: .95rem; margin: 16px 0 5px; }
-label { display: block; font-weight: 650; margin: 8px 0 5px; }
-p, small, header span { color: var(--muted); font-size: .87rem; }
-input, textarea, button, output { border: 1px solid var(--border); border-radius: 10px; padding: 8px 11px; min-height: 44px; font: inherit; }
-input { flex: 1; min-width: 130px; }
-textarea { width: 100%; resize: vertical; display: block; margin-bottom: 7px; }
-button { background: white; color: var(--green); cursor: pointer; }
-button.primary, button[aria-pressed="true"] { background: var(--green); color: white; }
-ul { padding: 0; list-style: none; }
-li { border-top: 1px solid var(--border); padding: 5px 0; overflow-wrap: anywhere; }
-.pair-code { display: inline-flex; align-items: center; font-family: monospace; letter-spacing: .08em; background: #eff6ef; }
-.paired, .pairing { padding: 10px; margin-top: 8px; border: 1px solid var(--border); border-radius: 12px; }
-.problem { color: #8c2626; }
+.sharing-head span { font-size: 13px; color: var(--muted-foreground); }
+.settings, .paired { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+.controls input { flex: 1 1 120px; }
+li { padding-block: 10px; border-bottom: 1px solid var(--border); }
+.pair-code { padding: 14px; background: var(--accent); color: var(--accent-foreground); text-align: center; font: 600 22px monospace; letter-spacing: .14em; border-radius: var(--radius); }
 </style>

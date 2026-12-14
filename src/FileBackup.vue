@@ -387,48 +387,27 @@ function download(file: Backup) {
 </template>
 
 <style scoped>
-.file-backup { margin-bottom: 1.5rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--border); }
-.file-backup h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
-.file-backup select { font: inherit; color: inherit; background: #f7faf8; border: 1px solid var(--border); min-height: 46px; border-radius: 0.5rem; padding: 0.6rem; width: 100%; }
-.backup-files { list-style: none; margin: 0.75rem 0; padding: 0; }
-.backup-files li { display: flex; justify-content: space-between; gap: 0.75rem; align-items: center; padding-block: 0.4rem; }
-.backup-files span { overflow-wrap: anywhere; min-width: 0; }
-.backup-files small { display: block; opacity: 0.75; }
-.file-backup .auth-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.file-backup label { margin: 0; }
-.file-backup > button { width: 100%; margin-top: 14px; }
-.transfer-status, .failures { margin-top: 14px; padding: 14px; border-radius: 14px; overflow-wrap: anywhere; }
-.transfer-status { display: grid; gap: 8px; color: var(--green); background: #edf7f1; font-size: .92rem; }
-.transfer-status span { color: #53695f; font-size: .83rem; }
-progress { width: 100%; height: 7px; accent-color: var(--green); }
-progress::-webkit-progress-bar { background: #d4e7dd; border-radius: 8px; }
-progress::-webkit-progress-value { background: var(--green); border-radius: 8px; }
-.failures { background: #fff7f2; border: 1px solid #f4d8c6; color: #933b21; font-size: .88rem; }
-.failures ul { list-style: none; margin: 0; padding: 0; max-height: 42vh; overflow-y: auto; }
-.failure-header, .failed-file { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: space-between; }
-.failed-file { margin-top: 10px; padding-top: 12px; border-top: 1px solid #f0dacc; color: #392b26; }
-.failed-file div { flex: 1 1 145px; min-width: 0; }
-.failures p { margin: 4px 0; color: #775345; font-size: .82rem; line-height: 1.5; }
-.failures button { min-height: 44px; padding: 0 10px; border-radius: 10px; background: white; border: 1px solid #ebc7af; color: #903c20; font-size: .83rem; font-weight: 650; cursor: pointer; }
-.failure-header button { background: #983f21; color: white; border: none; }
-.automatic, .cloud { margin-top: 16px; }
-.automatic { background: #f1f7f4; border-radius: 14px; padding: 14px; display: grid; gap: 8px; }
-.automatic small, .cloud small { color: var(--muted); line-height: 1.55; }
-.folders { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr)); gap: 10px; }
-.folder-card { display: grid; justify-items: start; gap: 5px; padding: 15px; color: var(--green); background: #f6fbf8; border: 1px solid var(--border); border-radius: 14px; cursor: pointer; }
-.folder-card:active { background: #def2e7; }
-.crumb button { min-height: 44px; background: none; color: var(--green); border: none; font-weight: bold; cursor: pointer; }
-.cloud-file { border-bottom: 1px solid var(--border); font-size: .9rem; }
-.cloud-file span { flex: 1; }
-.cloud-file button, .cloud-file svg { flex: none; white-space: nowrap; color: var(--green); }
-.choices { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
-.choices legend { padding: 0 0 10px; font-weight: 700; font-size: .9rem; }
-.choices label, .file-choice, .all { display: flex; flex: 1; align-items: center; gap: 7px; min-height: 44px; cursor: pointer; }
-.choices label { padding: 8px; border: 1px solid var(--border); background: white; border-radius: 10px; }
-.choices label:has(:checked) { background: #e5f5ec; border-color: var(--green); color: var(--green); }
-.file-backup input[type=checkbox] { flex: none; width: 19px; height: 19px; margin: 0; accent-color: var(--green); }
-.pick-list { max-height: 32vh; overflow: auto; margin: 0; }
-.pick-list li { padding: 0; border-bottom: 1px solid var(--border); }
-.file-choice { min-width: 0; font-weight: 500; }
-.sync-times { padding:12px; border-radius:12px; background:#eff7f3; font-size:.86rem; line-height:1.9; font-variant-numeric:tabular-nums; }
+.file-backup h2 { font-size: 22px; }
+.choices, .folders { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(126px,100%),1fr)); gap: 8px; }
+.choices legend { padding: 0 0 10px; }
+.choices label, .file-choice, .all { display: flex; align-items: center; min-height: 46px; gap: 8px; cursor: pointer; }
+.choices label { border: 1px solid var(--input); padding: 8px 10px; border-radius: var(--radius); background: var(--card); }
+.choices label:has(:checked) { background: var(--accent); color: var(--accent-foreground); border-color: var(--primary); }
+.automatic, .cloud, .transfer-status { display: flex; flex-direction: column; gap: 12px; }
+.automatic select { width: 100%; }
+.sync-times, .transfer-status span { font-variant-numeric: tabular-nums; font-size: 13px; }
+.sync-times { border-top: 1px solid var(--input); padding-top: 10px; line-height: 1.9; }
+.folder-card { flex-direction: column; align-items: flex-start; padding: 16px; }
+.folder-card svg, .cloud-file svg { color: var(--primary); }
+.pick-list, .failures ul { max-height: 36vh; overflow: auto; }
+.backup-files li, .failure-header, .failed-file { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding-block: 10px; }
+.backup-files li + li, .failed-file { border-top: 1px solid var(--border); }
+.pick-list li { padding: 0; }
+.file-choice, .cloud-file span, .failed-file div { flex: 1; min-width: 0; }
+.backup-files small { display: block; }
+.failure-header, .failed-file { flex-wrap: wrap; }
+.failed-file div { flex-basis: 150px; }
+.failed-file p { font-size: 13px; }
+.failures button { color: var(--destructive); }
+.crumb button { color: var(--primary); }
 </style>

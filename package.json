@@ -8,7 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "vitest run"
+    "test": "vitest run --exclude .agents/skills/shadcn-ui/tests/tailwind-v4.test.mjs && node --test .agents/skills/shadcn-ui/tests/tailwind-v4.test.mjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.89.0",

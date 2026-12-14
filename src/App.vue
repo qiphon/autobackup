@@ -9,7 +9,7 @@ import Help from "./Help.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
-import { Settings } from "@lucide/vue";
+import { Settings, Images, HardDrive, Network, Globe } from "@lucide/vue";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -228,50 +228,51 @@ onUnmounted(() => clearInterval(statusTimer));
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
-      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'">相册备份</button>
-      <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'">网盘</button>
-      <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'">局域网互传</button>
-      <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab">浏览器</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />相册备份</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'"><Network :size="19" aria-hidden="true" />局域网互传</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab"><Globe :size="19" aria-hidden="true" />浏览器</button>
       <button type="button" class="settings-tab" aria-label="设置" :aria-expanded="settingsOpen"
         :aria-current="settingsOpen ? 'page' : undefined" aria-controls="update-settings"
         @click="settingsOpen = !settingsOpen">
-        <Settings :size="16" aria-hidden="true" />设置
+        <Settings :size="19" aria-hidden="true" />设置
       </button>
     </nav>
     <Help v-if="settingsOpen" />
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
-    <div v-show="!settingsOpen">
+    <div v-show="!settingsOpen" class="page">
     <template v-if="page === 'drive' && !settingsOpen">
       <Drive v-if="status === 'connected'" :key="profileRevision" />
-      <button v-else class="secondary" @click="settingsOpen = true">前往设置连接百度网盘</button>
+      <section v-else class="card welcome">
+        <span class="symbol"><HardDrive :size="28" /></span>
+        <h1>百度网盘</h1>
+        <p>连接后即可浏览文件、预览照片和视频，或下载到本机。</p>
+        <button data-variant="primary" @click="settingsOpen = true">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
+      </section>
     </template>
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
         <FileBackup v-if="status === 'connected'" :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />
-        <template v-else>
+        <div v-else class="welcome">
+          <div class="file-stack" aria-hidden="true">
+            <span><Image :size="28" /></span>
+            <span><Video :size="28" /></span>
+            <span><CloudUpload :size="36" /></span>
+          </div>
           <h1>文件备份</h1>
           <p class="section-description">连接百度网盘后，即可上传文件或开启每小时自动备份。</p>
-          <button class="secondary" @click="settingsOpen = true">前往设置连接百度网盘</button>
-        </template>
+          <button data-variant="primary" @click="settingsOpen = true">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
+        </div>
         <BackupPermissions />
       </section>
     </main>
     </div>
     <main v-show="settingsOpen" class="workspace" aria-label="百度网盘连接设置">
       <aside v-if="status !== 'connected'" class="intro" aria-label="备份目的地">
-        <div class="artwork" aria-hidden="true">
-          <div class="orbit orbit-outer"></div>
-          <div class="orbit orbit-inner"></div>
-          <div class="art-tile art-photo"><Image :size="27" :stroke-width="1.65" /></div>
-          <div class="art-tile art-video"><Video :size="23" :stroke-width="1.65" /></div>
-          <div class="art-tile art-cloud"><CloudUpload :size="59" :stroke-width="1.4" /></div>
-        </div>
-        <div class="intro-copy">
-          <p>文件备份</p>
-          <h2>照片、视频和文件<br />备份到百度网盘</h2>
-        </div>
+        <span class="symbol"><CloudUpload :size="28" /></span>
+        <h2>照片、视频和文件<br />备份到百度网盘</h2>
       </aside>
 
       <section class="auth" aria-labelledby="auth-heading" :aria-busy="busy">
@@ -381,197 +382,76 @@ onUnmounted(() => clearInterval(statusTimer));
   </div>
 </template>
 
-<style>
-:root {
-  font-family: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
-  color: #132a25;
-  background: #edf3ee;
-  color-scheme: light;
-  --muted: #52685f;
-  --green: #125440;
-  --border: #d8e3dc;
-}
-
-* { box-sizing: border-box; }
-body { margin: 0; min-width: 280px; }
-button, input { font: inherit; }
-.workspace > .auth:only-child { grid-column: 1 / -1; justify-content: flex-start; }
-.app-navigation { display: grid; grid-template-columns: 1fr .64fr 1.25fr .85fr .85fr; gap: 5px; margin-bottom: 14px; }
-.app-navigation button { padding: 9px 2px; font-size: clamp(12px, 3.3vw, 16px); border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
-.app-navigation button[aria-current] { background: var(--green); color: white; }
-button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
-
+<style scoped>
 .app-shell {
-  width: min(100%, 1120px);
-  margin-inline: auto;
-  padding: 8px max(20px, env(safe-area-inset-right))
-    max(32px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  width: min(100%, 980px);
+  margin: auto;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(36px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
-
-.topbar, .brand, .connection, .steps li, .field, .guidance, .error, .session-note {
-  display: flex;
-  align-items: center;
+.topbar, .brand, .connection, .steps, .steps li, .session-note, .bookmark-option {
+  display: flex; align-items: center; gap: 9px;
 }
-
-.settings-tab { display: flex; align-items: center; justify-content: center; gap: 4px; }
-@media (max-width: 420px) { .settings-tab svg { display: none; } }
-#secret-key { -webkit-text-security: none; }
-.brand small { display: block; font-size: 12px; color: var(--muted); letter-spacing: normal; }
-.header-settings {
-  display: inline-flex; gap: 6px; align-items: center; justify-content: center;
-  min-height: 44px; padding: 0 14px; border: none; border-radius: 12px;
-  background: var(--green); color: white; font-weight: 700; cursor: pointer;
+.topbar { padding-block: 6px 20px; flex-wrap: wrap; gap: 12px; }
+.brand { margin-right: auto; font-size: 19px; font-weight: 700; letter-spacing: -.65px; }
+.brand small { display: block; font-size: 11px; letter-spacing: 0; font-weight: 500; }
+.brand-icon, .symbol, .steps span, .file-stack span { display: grid; place-items: center; }
+.brand-icon { width: 38px; height: 38px; background: var(--primary); color: var(--primary-foreground); border-radius: 11px; }
+.connection { gap: 6px; font-size: 12px; padding: 4px 9px; border-radius: 99px; background: var(--muted); }
+.connection-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.connection[data-state=connected], .symbol { background: var(--accent); color: var(--accent-foreground); }
+.connection[data-state=pending] .connection-dot { background: #d68c12; }
+.header-settings { background: transparent; border: none; box-shadow: none; }
+.app-navigation {
+  display: grid; grid-template-columns: repeat(5,minmax(0,1fr));
+  padding: 4px; margin-bottom: 24px; background: var(--muted); border-radius: 13px;
 }
-.topbar { gap: 8px; position: sticky; top: 0; z-index: 5; background: #f6faf7; padding-block: max(8px, env(safe-area-inset-top)) 8px; }
-.topbar .connection { margin-left: auto; }
-@media (max-width: 430px) {
-  .topbar .connection { order: 1; margin-left: 0; }
-  .header-settings { margin-left: auto; }
-  .topbar .brand { flex: 1 0 55%; }
+.app-navigation button { border: 0; background: transparent; box-shadow: none; color: var(--muted-foreground); padding: 7px 2px; }
+.app-navigation button:hover { color: var(--foreground); }
+.app-navigation button[aria-current] { color: var(--primary); background: var(--card); box-shadow: var(--shadow); }
+.workspace { display: grid; grid-template-columns: minmax(0,1fr); }
+.workspace:has(.intro) { grid-template-columns: 2fr minmax(0,3fr); }
+.intro { background: var(--accent); color: var(--accent-foreground); padding: 36px; border-radius: 16px 0 0 16px; }
+.intro + .auth { border-radius: 0 16px 16px 0; }
+.intro h2 { font-size: clamp(21px, 3vw, 30px); margin-top: 24px; line-height: 1.5; }
+.symbol { width: 58px; height: 58px; border-radius: 16px; }
+.intro .symbol { background: var(--card); }
+.welcome { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; padding-block: clamp(40px,8vh,86px); }
+.welcome p { max-width: 30em; text-wrap: balance; }
+.welcome button { margin-top: 10px; padding-inline: 20px; }
+.file-stack { position: relative; width: 142px; height: 88px; margin-bottom: 6px; }
+.file-stack span {
+  position: absolute; top: 12px; width: 62px; height: 66px; border-radius: 14px;
+  background: var(--accent); color: var(--accent-foreground); border: 1px solid var(--border);
 }
-@media (max-width: 340px) { .topbar .brand-icon { display: none; } }
-.topbar { flex-wrap: wrap; justify-content: space-between; margin-bottom: 25px; }
-.brand { gap: 11px; font-size: 1.2rem; letter-spacing: -0.04em; font-weight: 760; }
-.brand-icon {
-  display: grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 13px;
-  background: #123f33;
-  color: #d8ffad;
-}
-.connection {
-  gap: 7px;
-  margin: 0;
-  padding: 7px 11px;
-  border: 1px solid #d9e4dd;
-  border-radius: 999px;
-  font-size: 0.78rem;
-  color: var(--muted);
-  background: #f8fbf8;
-  white-space: nowrap;
-}
-.connection-dot { width: 7px; height: 7px; border-radius: 50%; background: #687b71; }
-.connection[data-state="pending"] .connection-dot { background: #946017; }
-.connection[data-state="connected"] .connection-dot { background: #238058; }
-
-.workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
-  min-height: 590px;
-  overflow: hidden;
-  border: 1px solid #dce6dc;
-  border-radius: 28px;
-  background: #fff;
-  box-shadow: 0 22px 52px #183e2920;
-}
-
-.intro {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: clamp(24px, 4vw, 48px);
-  background: radial-gradient(ellipse at 55% 30%, #27715b, transparent 64%), #123d32;
-  color: #f4fff4;
-}
-.intro-copy p { margin: 0 0 10px; color: #c5eba9; font-size: 0.9rem; font-weight: 680; letter-spacing: 0.08em; }
-.intro-copy h2 { margin: 0; font-size: clamp(1.8rem, 3.55vw, 3.1rem); line-height: 1.22; letter-spacing: -0.065em; }
-
-.artwork { position: relative; min-height: 245px; flex: 1; display: grid; place-items: center; isolation: isolate; }
-.orbit { position: absolute; left: 50%; top: 49%; transform: translate(-50%, -50%) rotate(-28deg); border: 1px solid #d7ffb840; border-radius: 48%; pointer-events: none; }
-.orbit-outer { width: min(90%, 290px); aspect-ratio: 1; }
-.orbit-inner { width: min(72%, 232px); aspect-ratio: 1; border-style: dashed; }
-.art-tile { position: absolute; display: grid; place-items: center; }
-.art-cloud {
-  width: 108px;
-  height: 108px;
-  border-radius: 32px;
-  transform: translateY(-7px) rotate(-8deg);
-  border: 1px solid #ebffca;
-  background: linear-gradient(145deg, #edffce, #a6dd82);
-  color: #153d2d;
-  box-shadow: 0 18px 40px #09271f80, inset 0 1px 1px #fff9;
-}
-.art-photo, .art-video {
-  width: 52px;
-  height: 52px;
-  border-radius: 16px;
-  border: 1px solid #d9ffbe5c;
-  color: #ddffc5;
-  background: #347362;
-}
-.art-photo { left: 13%; top: 23%; transform: rotate(-14deg); }
-.art-video { right: 11%; bottom: 23%; transform: rotate(12deg); }
-
-.auth { min-width: 0; align-self: center; padding: clamp(28px, 4.55vw, 58px); }
-.steps { display: flex; flex-wrap: wrap; gap: 9px 18px; margin: 0 0 25px; padding: 0; list-style: none; }
-.steps li { gap: 6px; font-size: 0.8rem; color: var(--muted); }
-.steps li span { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 50%; border: 1px solid var(--border); font-size: 0.72rem; }
-.steps li[aria-current="step"] { color: var(--green); font-weight: 750; }
-.steps li[aria-current="step"] span { background: var(--green); border-color: var(--green); color: white; }
-.steps li.done span { background: #e6f4eb; border-color: #d8eadf; color: var(--green); }
-
-h1 { margin: 0; font-size: clamp(1.65rem, 3vw, 2.4rem); letter-spacing: -0.055em; line-height: 1.24; }
-.section-description { margin: 10px 0 22px; color: var(--muted); font-size: 0.94rem; line-height: 1.6; }
-label { display: block; margin: 15px 0 7px; font-size: 0.85rem; font-weight: 720; }
-.field {
-  min-height: 50px;
-  gap: 10px;
-  padding-left: 13px;
-  border: 1px solid #d3dfd6;
-  border-radius: 12px;
-  background: #f6f9f6;
-}
-.field:focus-within { border-color: #347c65; outline: 2px solid #347c6538; background: white; }
-.field-icon { color: #5b7468; flex: none; }
-.field input { min-width: 0; width: 100%; min-height: 48px; padding: 0 10px 0 0; border: 0; outline: 0; background: transparent; color: #132a25; font-size: 1rem; }
-.field input::placeholder { color: #687b72; }
-.field-hint { margin: 8px 0 0; font-size: 0.78rem; color: var(--muted); line-height: 1.5; }
-
-.primary, .secondary { display: flex; align-items: center; justify-content: center; min-height: 48px; gap: 10px; padding: 10px 15px; border: 1px solid transparent; border-radius: 12px; font-weight: 720; cursor: pointer; }
-.primary { width: 100%; margin-top: 23px; background: var(--green); color: white; }
-.primary:hover { background: #0e4333; }
-.secondary { background: white; color: var(--green); border-color: var(--border); }
-.secondary:hover { background: #f4f9f5; }
-button:disabled { opacity: 0.62; cursor: wait; }
-.disconnect { margin-top: 22px; }
-.guidance, .error { gap: 9px; align-items: flex-start; padding: 12px; border-radius: 12px; font-size: 0.88rem; line-height: 1.5; }
-.guidance svg, .error svg, .session-note svg { flex: none; }
-.guidance { color: var(--green); background: #edf6ee; }
-.guidance p { margin: 0; }
-.error { margin-top: 14px; color: #8c2626; background: #fff0ee; }
-.session-note { justify-content: center; gap: 6px; margin: 17px 0 0; color: var(--muted); font-size: 0.75rem; line-height: 1.4; }
-.success-icon { display: grid; place-items: center; width: 55px; height: 55px; margin-bottom: 17px; border-radius: 17px; background: #e5f4e7; color: var(--green); }
-.spin { animation: spin 1s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
-
+.file-stack span:first-child { left: 6px; transform: rotate(-17deg); }
+.file-stack span:nth-child(2) { right: 6px; transform: rotate(17deg); }
+.file-stack span:last-child { left: 38px; top: 0; width: 66px; color: var(--primary-foreground); background: var(--primary); border: 2px solid var(--card); box-shadow: 0 8px 12px #0002; }
+.steps { padding: 0; margin: 0 0 4px; gap: 20px; color: var(--muted-foreground); font-size: 13px; }
+.steps span { width: 24px; height: 24px; background: var(--muted); border-radius: 50%; }
+.steps :is([aria-current],.done) span { background: var(--primary); color: var(--primary-foreground); }
+.session-note { font-size: 13px; }
+.disconnect { color: var(--destructive); }
 @media (max-width: 700px) {
-  .workspace { min-height: auto; grid-template-columns: minmax(0, 1fr); border-radius: 22px; }
-  .topbar { margin-bottom: 16px; }
-  .intro { flex-direction: row-reverse; align-items: center; gap: 8px; min-height: 112px; padding: 18px 20px; }
-  .intro-copy p { margin-bottom: 5px; font-size: 0.74rem; }
-  .intro-copy h2 { font-size: clamp(1.12rem, 4.9vw, 1.65rem); line-height: 1.18; }
-  .artwork { flex: 0 0 clamp(74px, 24vw, 125px); min-height: 78px; }
-  .art-cloud { width: 52px; height: 52px; border-radius: 16px; transform: rotate(-8deg); }
-  .art-cloud svg { width: 29px; height: 29px; }
-  .art-photo, .art-video { width: 24px; height: 24px; border-radius: 7px; }
-  .art-photo svg, .art-video svg { width: 13px; height: 13px; }
-  .art-photo { left: 0; top: 11%; }
-  .art-video { right: 0; bottom: 7%; }
-  .orbit-inner { display: none; }
-  .orbit-outer { width: 86%; }
-  .auth { padding: clamp(17px, 5.7vw, 29px); }
-  .steps { margin-bottom: 16px; }
-  .section-description { margin-bottom: 15px; }
+  .app-shell { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  .app-navigation {
+    position: fixed; inset: auto 0 0; z-index: 20; margin: 0;
+    border-radius: 0; border-top: 1px solid var(--border); background: var(--card);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+  }
+  .app-navigation button { flex-direction: column; font-size: 12px; gap: 4px; }
+  .app-navigation button[aria-current] { background: var(--accent); color: var(--accent-foreground); box-shadow: none; }
+  .workspace:has(.intro) { grid-template-columns: minmax(0,1fr); }
+  .intro { display: none; }
+  .intro + .auth { border-radius: 16px; }
+  .topbar { gap: 6px; padding-block: 0 16px; }
+  .brand { font-size: 17px; gap: 6px; }
+  .brand-icon { width: 34px; height: 34px; }
+  .header-settings { padding-inline: 6px; }
 }
-@media (max-width: 360px) {
-  .app-shell { padding-inline: 12px; }
-  .intro { padding-inline: 16px; }
+@media (max-width: 370px) {
+  .topbar { display: grid; grid-template-columns: 1fr auto; }
+  .connection { grid-row: 2; justify-self: start; }
+  .app-navigation button { font-size: 11px; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .spin { animation: none; }
-}
-.bookmark-option { display:flex; align-items:center; gap:8px; }
-.bookmark-option input { width:20px; height:20px; accent-color:#125440; }
 </style>

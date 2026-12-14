@@ -115,18 +115,21 @@ onUnmounted(() => { disposed = true; close(); });
 </template>
 
 <style scoped>
-.drive { background:white; border-radius:20px; padding:16px; border:1px solid var(--border); overflow-wrap:anywhere; }
-header,article,button,footer { display:flex; align-items:center; gap:8px; }
-strong,.entry { flex:1; min-width:0; }
-button,select { background:#edf6f1; color:var(--green); border:0; padding:10px; border-radius:12px; font:inherit; font-size:14px; min-height:44px; white-space:nowrap; cursor:pointer; }
-article { border-top:1px solid var(--border); }
-.entry { white-space:normal; text-align:left; color:inherit; background:none; padding:14px 0; gap:12px; font-size:15px; }
-.entry:disabled { opacity:1; cursor:default; }
-.entry svg { color:var(--green); flex:none; }
-small,p { color:var(--muted); display:block; font-size:13px; margin-top:5px; }
-.more { margin:16px auto 0; }
-[role=dialog] { position:fixed; inset:0; z-index:100; background:#101916; color:white; display:flex; flex-direction:column; justify-content:space-between; padding:max(18px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom)); gap:12px; overflow:auto; }
-[role=dialog] p { color:white; }
-video,img { width:100%; object-fit:contain; min-height:0; flex:1; }
-footer { justify-content:space-between; }
+.drive { gap: 10px; }
+header, article, footer { display: flex; align-items: center; gap: 10px; }
+strong, .entry { flex: 1; min-width: 0; }
+header strong { font-size: 18px; }
+article { border-top: 1px solid var(--border); padding-top: 10px; }
+.entry { text-align: left; justify-content: start; background: transparent; box-shadow: none; border: 0; padding-left: 0; gap: 12px; font-size: 15px; }
+.entry:disabled { opacity: 1; cursor: default; }
+.entry svg { color: var(--primary); }
+small { display: block; font-weight: 400; margin-top: 4px; }
+[role=dialog] {
+  position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column;
+  padding: max(18px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom));
+  background: var(--background); gap: 16px; overflow: auto;
+}
+video, img { width: 100%; object-fit: contain; min-height: 0; flex: 1; background: #09090b; border-radius: var(--radius); }
+footer { justify-content: space-between; flex-wrap: wrap; margin-top: auto; }
+footer button { margin-left: auto; }
 </style>

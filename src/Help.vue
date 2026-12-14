@@ -30,10 +30,13 @@ async function visit() {
     <p>同一局域网内打开「局域网互传」，设置用户名、发现并配对设备，按需开启共享。点「浏览器」使用浮动菜单修改网址或管理书签。更新前可在设置中检查升级。</p>
   </details>
 </template>
+
 <style scoped>
-.help { background:white; border:1px solid var(--border); border-radius:16px; padding:14px 18px; margin-bottom:14px; line-height:1.7; color:var(--muted); font-size:14px; overflow-wrap:anywhere; }
-summary,h3 { font-weight:700; color:var(--green); font-size:16px; cursor:pointer; }
-ol { padding-left:20px; }
-li { margin-bottom:10px; }
-button { border:0; border-radius:12px; min-height:44px; padding:10px 14px; color:white; background:var(--green); cursor:pointer; }
+.help { margin-bottom: 16px; padding-block: 0; }
+summary { cursor: pointer; font-weight: 600; padding-block: 16px; }
+summary::marker { color: var(--primary); }
+h3 { margin-block: 16px 8px; }
+ol { padding-left: 20px; color: var(--muted-foreground); font-size: 14px; }
+li, p { margin-block: 8px; }
+p:last-child { margin-bottom: 20px; }
 </style>

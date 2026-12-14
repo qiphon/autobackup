@@ -205,14 +205,9 @@ async function install() {
 </template>
 
 <style scoped>
-.update { background: #fff; border: 1px solid var(--border); padding: 16px; border-radius: 16px; margin-bottom: 16px; }
-.update p { font-size: .9rem; color: var(--muted); }
-.update div { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
-.update button { margin: 0; }
-.update .check-upgrade { width: 100%; margin-block: 14px; }
-.download-progress { margin-top: 12px; padding: 14px; border-radius: 12px; background: #edf7f1; color: var(--green); }
+.update { margin-bottom: 16px; gap: 12px; }
+.update > strong { font-size: 17px; }
+.update div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
 .update .download-progress div { justify-content: space-between; font-variant-numeric: tabular-nums; }
-.download-progress progress { display: block; width: 100%; height: 9px; margin: 10px 0; accent-color: var(--green); }
-.download-progress progress::-webkit-progress-bar { background: #d4e7dd; border-radius: 8px; }
-.download-progress progress::-webkit-progress-value { background: var(--green); border-radius: 8px; }
+progress { margin-block: 10px; }
 </style>

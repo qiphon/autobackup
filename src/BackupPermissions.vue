@@ -109,16 +109,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.permissions { margin-top: 21px; padding-top: 14px; border-top: 1px solid var(--border); }
-.permission-heading, .permission-row { display: flex; align-items: center; gap: 9px; }
-.permission-heading { justify-content: space-between; }
-.permission-heading h2 { font-size: 0.95rem; margin: 0; }
-.permission-row { min-height: 55px; padding: 6px 0; }
-.permission-row > svg { color: var(--green); flex: none; }
-.permission-row > div { min-width: 0; flex: 1; }
-.permission-row strong { font-size: 0.84rem; }
-.permission-row p, .permission-hint, .permission-error { margin: 2px 0 0; color: var(--muted); font-size: 0.75rem; }
-.permission-error { color: #8c2626; }
-button { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-height: 44px; padding: 4px 7px; color: var(--green); background: transparent; border: 0; border-radius: 8px; cursor: pointer; font-size: 0.8rem; flex-shrink: 0; }
-button:hover:not(:disabled) { background: #edf6ee; }
+.permissions { border-top: 1px solid var(--border); padding-top: 16px; }
+.permission-heading, .permission-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.permission-row { padding-block: 14px; border-bottom: 1px solid var(--border); }
+.permission-row div { flex: 1; }
+.permission-row svg { color: var(--primary); }
+.permission-hint { margin-top: 12px; }
+@media (max-width: 380px) { .permission-row > svg { display: none; } }
 </style>
