@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import { Folder, Image, Film, File, ArrowLeft, RefreshCw, Download } from "@lucide/vue";
+import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download } from "@lucide/vue";
 
 type Entry = { id: string; name: string; folder: boolean; size: number };
 const items = ref<Entry[]>([]);
@@ -11,7 +11,7 @@ const loading = ref(false);
 const message = ref("");
 const saving = ref("");
 const preview = ref<{ ticket: string; url: string; file: Entry }>();
-const video = ref<HTMLVideoElement>();
+const media = ref<HTMLMediaElement>();
 const dialog = ref<HTMLDivElement>();
 const speed = ref(1);
 const failure = ref("");
@@ -27,7 +27,11 @@ let disposed = false;
 function kind(file: Entry) {
   if (file.folder) return "folder";
   if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) return "photo";
+  if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name)) return "audio";
   return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name) ? "video" : "file";
+}
+function playable(file: Entry) {
+  return kind(file) === "audio" || kind(file) === "video";
 }
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
@@ -75,7 +79,7 @@ function close() {
 function fail(reason: string) {
   const file = currentFile.value;
   if (failure.value || !file) return;
-  if (video.value?.currentTime) resumeAt = video.value.currentTime;
+  if (media.value?.currentTime) resumeAt = media.value.currentTime;
   close();
   pending.value = file;
   failure.value = reason;
@@ -88,8 +92,8 @@ function buffer() {
 }
 function metadata() {
   setSpeed();
-  if (video.value && resumeAt > 0 && resumeAt < video.value.duration) {
-    video.value.currentTime = resumeAt;
+  if (media.value && resumeAt > 0 && resumeAt < media.value.duration) {
+    media.value.currentTime = resumeAt;
   }
 }
 async function open(file: Entry, retry = false) {
@@ -112,7 +116,7 @@ async function open(file: Entry, retry = false) {
       const url = typeof result === "string" ? convertFileSrc(ticket, "drive") : result.url;
       preview.value = { ticket, url, file };
       pending.value = undefined;
-      if (kind(file) === "video") buffer();
+      if (playable(file)) buffer();
     } catch (error) { release(ticket); throw error; }
   } catch (error) {
     if (current === attempt) fail(String(error));
@@ -120,8 +124,16 @@ async function open(file: Entry, retry = false) {
     if (current === attempt) loading.value = false;
   }
 }
+function back() {
+  if (currentFile.value) close();
+  else if (directory.value !== "/") {
+    if (!loading.value) void load(directory.value.slice(0, directory.value.lastIndexOf("/")) || "/");
+  } else return false;
+  return true;
+}
+defineExpose({ back });
 function setSpeed() {
-  if (video.value) video.value.playbackRate = speed.value;
+  if (media.value) media.value.playbackRate = speed.value;
 }
 onMounted(() => load("/"));
 onUnmounted(() => { disposed = true; close(); });
@@ -132,16 +144,16 @@ onUnmounted(() => { disposed = true; close(); });
     <div :inert="!!currentFile" class="listing">
       <header>
         <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
-          @click="load(directory.slice(0, directory.lastIndexOf('/')) || '/')"><ArrowLeft :size="18"/></button>
+          @click="back"><ArrowLeft :size="18"/></button>
         <strong>{{ directory === "/" ? "全部文件" : directory }}</strong>
         <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
       </header>
       <p role="status">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
       <article v-for="file in items" :key="file.id">
         <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
-          <component :is="{folder: Folder, photo: Image, video: Film, file: File}[kind(file)]" :size="23"/>
+          <component :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
           <span>{{ file.name }}<small>{{ file.folder ? "文件夹" : size(file.size) }}
-            {{ kind(file) === "video" ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
+            {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
         </button>
         <button v-if="!file.folder" :disabled="!!saving" @click="download(file)"><Download :size="14"/>下载</button>
       </article>
@@ -151,18 +163,19 @@ onUnmounted(() => { disposed = true; close(); });
       <header><strong>{{ currentFile.name }}</strong><button @click="close">关闭预览</button></header>
       <div v-if="failure && pending" class="preview-error">
         <p role="alert" class="error">{{ failure }}</p>
-        <button class="primary" @click="open(pending, true)">{{ kind(pending) === "video" ? "重试播放" : "重试预览" }}</button>
+        <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
       <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
       <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
       <template v-else>
-        <video ref="video" controls autoplay playsinline preload="auto" :src="preview.url"
+        <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" ref="media"
+          controls autoplay playsinline preload="auto" :src="preview.url"
           @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready"
-          @error="fail('视频加载失败，可能是网络中断、链接失效或设备不支持此编码。')" />
+          @error="fail('媒体加载失败，可能是网络中断、链接失效或设备不支持此编码。')" />
         <p v-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
       </template>
       <footer>
-        <label v-if="preview && kind(preview.file) === 'video'">倍速
+        <label v-if="preview && playable(preview.file)">倍速
           <select v-model.number="speed" aria-label="播放速度" @change="setSpeed">
             <option v-for="rate in [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]" :key="rate" :value="rate">{{ rate }}×</option>
           </select>
@@ -189,6 +202,7 @@ small { display: block; font-weight: 400; margin-top: 4px; }
   padding: max(18px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom));
   background: var(--background); gap: 16px; overflow: auto;
 }
+audio { width: 100%; margin-block: auto; }
 video, img { width: 100%; object-fit: contain; min-height: 0; flex: 1; background: #09090b; border-radius: var(--radius); }
 footer { justify-content: space-between; flex-wrap: wrap; margin-top: auto; }
 footer button { margin-left: auto; }

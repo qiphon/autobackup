@@ -102,7 +102,7 @@ struct Media {
 #[serde(untagged)]
 pub enum PreviewLocation {
     Image(String),
-    Video { ticket: String, url: String },
+    Stream { ticket: String, url: String },
 }
 
 #[derive(Default)]
@@ -120,6 +120,13 @@ fn media_type(path: &str) -> Option<&'static str> {
             "gif" => "image/gif",
             "avif" => "image/avif",
             "bmp" => "image/bmp",
+            "mp3" => "audio/mpeg",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "wav" => "audio/wav",
+            "flac" => "audio/flac",
+            "ogg" | "oga" | "opus" => "audio/ogg",
+            "weba" => "audio/webm",
             "mp4" | "m4v" => "video/mp4",
             "webm" => "video/webm",
             "mov" => "video/quicktime",
@@ -157,17 +164,17 @@ pub async fn drive_preview(
     if source.size() == 0 || (mime.starts_with("image/") && source.size() > 32 * 1024 * 1024) {
         return Err("空文件或图片超过 32 MiB，请下载后查看。".into());
     }
-    let playback = if mime.starts_with("video/") {
+    let playback = if mime.starts_with("video/") || mime.starts_with("audio/") {
         Some(
             Playback::start(&source, mime, &ticket)
                 .await
-                .map_err(|_| "无法启动本机视频流。")?,
+                .map_err(|_| "无法启动本机媒体流。")?,
         )
     } else {
         None
     };
     let location = match &playback {
-        Some(stream) => PreviewLocation::Video {
+        Some(stream) => PreviewLocation::Stream {
             ticket: ticket.clone(),
             url: stream.url().to_owned(),
         },
@@ -289,6 +296,14 @@ pub fn protocol(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_mime_types() {
+        assert_eq!(media_type("/song.MP3"), Some("audio/mpeg"));
+        assert_eq!(media_type("/music/track.m4a"), Some("audio/mp4"));
+        assert_eq!(media_type("/a.flac"), Some("audio/flac"));
+        assert_eq!(media_type("/b.opus"), Some("audio/ogg"));
+    }
+
     #[test]
     fn handles_seeks_and_caps_video_reads() {
         assert_eq!(bounds(Some("bytes=2-"), 10, true), Some((2, 9)));

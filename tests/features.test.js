@@ -919,3 +919,61 @@ it("视频链接迟到时释放过期会话，避免卡住目录", async () => {
   expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"late"});
   expect(view.find("video").exists()).toBe(false);
 });
+
+it("系统返回依次关闭音频预览、回到父目录、最后才交给退出确认", async () => {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = ({directory}) => ({items:directory === "/" ?
+    [{id:"1",name:"音乐",folder:true}] : [{id:"2",name:"歌曲.MP3",size:12345}],more:false});
+  responses.drive_preview = {ticket:"track",url:"http://127.0.0.1:48999/track"};
+  const view = await render(App);
+  const back = () => window.dispatchEvent(new Event("autobackup-back",{cancelable:true}));
+  await click(view,"网盘");
+  for (let i=0;i<2;i++) {
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+  }
+  expect(view.get("audio").attributes("src")).toBe(responses.drive_preview.url);
+  await view.get("audio").trigger("canplay");
+  await view.get("select[aria-label=播放速度]").setValue("1.5");
+  expect(view.get("audio").element.playbackRate).toBe(1.5);
+  expect(back()).toBe(false);
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"track"});
+  expect(view.find("audio").exists()).toBe(false);
+  expect(view.text()).toContain("歌曲.MP3");
+  expect(back()).toBe(false);
+  await flushPromises();
+  expect(view.get("[data-entry]").text()).toContain("音乐");
+  expect(back()).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith("drive_download",expect.anything());
+});
+
+it("系统返回可取消正在获取的预览", async () => {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[{id:"5",name:"照片.jpg",size:20}],more:false};
+  let finish;
+  responses.drive_preview = () => new Promise(resolve => {finish=resolve;});
+  const view = await render(App);
+  await click(view,"网盘");
+  await view.get("[data-entry]").trigger("click");
+  expect(window.dispatchEvent(new Event("autobackup-back",{cancelable:true}))).toBe(false);
+  finish("late");
+  await flushPromises();
+  expect(view.find("[role=dialog]").exists()).toBe(false);
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"late"});
+});
+
+it("退出弹窗可通过返回取消，仅明确确认时退出", async () => {
+  const view = await render(App);
+  window.dispatchEvent(new Event("autobackup-exit"));
+  await flushPromises();
+  expect(view.text()).toContain("确认退出");
+  expect(window.dispatchEvent(new Event("autobackup-back",{cancelable:true}))).toBe(false);
+  await flushPromises();
+  expect(view.find("dialog").exists()).toBe(false);
+  expect(invoke).not.toHaveBeenCalledWith("plugin:app|exit",expect.anything());
+  window.dispatchEvent(new Event("autobackup-exit"));
+  await flushPromises();
+  await click(view,"确认退出");
+  expect(invoke).toHaveBeenCalledWith("plugin:app|exit",{code:0});
+});

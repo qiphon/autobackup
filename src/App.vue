@@ -184,7 +184,30 @@ async function refreshStatus() {
 
 }
 
+const driveView = ref<InstanceType<typeof Drive>>();
+const exitDialog = ref<HTMLDialogElement>();
+const confirmingExit = ref(false);
+const exitError = ref("");
+async function requestExit() {
+  if (confirmingExit.value) return;
+  confirmingExit.value = true;
+  exitError.value = "";
+  await nextTick();
+  exitDialog.value?.showModal?.();
+}
+function back(event: Event) {
+  if (confirmingExit.value) confirmingExit.value = false;
+  else if (settingsOpen.value) settingsOpen.value = false;
+  else if (!driveView.value?.back()) return;
+  event.preventDefault();
+}
+async function confirmExit() {
+  try { await invoke("plugin:app|exit", { code: 0 }); }
+  catch { exitError.value = "无法退出，请重试。"; }
+}
 onMounted(() => {
+  window.addEventListener("autobackup-back", back);
+  window.addEventListener("autobackup-exit", requestExit);
   void run(async () => {
     try {
       await refreshStatus();
@@ -207,11 +230,25 @@ onMounted(() => {
     }
   }, 1000);
 });
-onUnmounted(() => clearInterval(statusTimer));
+onUnmounted(() => {
+  window.removeEventListener("autobackup-back", back);
+  window.removeEventListener("autobackup-exit", requestExit);
+  clearInterval(statusTimer);
+});
 </script>
 
 <template>
   <div class="app-shell">
+    <dialog v-if="confirmingExit" ref="exitDialog" class="card exit-dialog"
+      aria-labelledby="exit-title" @cancel.prevent="confirmingExit = false">
+      <h2 id="exit-title">退出 AutoBackup？</h2>
+      <p>退出后，正在进行的播放和传输可能中断。</p>
+      <p v-if="exitError" role="alert">{{ exitError }}</p>
+      <div>
+        <button autofocus @click="confirmingExit = false">取消</button>
+        <button class="primary" @click="confirmExit">确认退出</button>
+      </div>
+    </dialog>
     <header class="topbar">
       <div class="brand">
         <span class="brand-icon"><CloudUpload :size="23" aria-hidden="true" /></span>
@@ -242,7 +279,7 @@ onUnmounted(() => clearInterval(statusTimer));
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen" class="page">
     <template v-if="page === 'drive' && !settingsOpen">
-      <Drive v-if="status === 'connected'" :key="profileRevision" />
+      <Drive ref="driveView" v-if="status === 'connected'" :key="profileRevision" />
       <section v-else class="card welcome">
         <span class="symbol"><HardDrive :size="28" /></span>
         <h1>百度网盘</h1>
@@ -383,6 +420,10 @@ onUnmounted(() => clearInterval(statusTimer));
 </template>
 
 <style scoped>
+.exit-dialog { width: min(90vw, 360px); margin: auto; color: var(--foreground); }
+.exit-dialog::backdrop { background: rgb(0 0 0 / 50%); }
+.exit-dialog p { margin-block: 12px 20px; }
+.exit-dialog div { display: flex; justify-content: flex-end; gap: 10px; }
 .app-shell {
   width: min(100%, 980px);
   margin: auto;
