@@ -5,6 +5,14 @@ use tauri::{AppHandle, Manager, State};
 use url::Url;
 use uuid::Uuid;
 
+#[derive(Clone)]
+struct DownloadRequest {
+    url: Url,
+    name: Option<String>,
+    cookie: Option<String>,
+    user_agent: Option<String>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Download {
     id: String,
@@ -13,6 +21,10 @@ pub struct Download {
     detail: String,
     received: u64,
     total: Option<u64>,
+    #[serde(skip)]
+    request: Option<Arc<DownloadRequest>>,
+    #[serde(skip)]
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -31,6 +43,16 @@ pub fn browser_downloads(downloads: State<'_, BrowserDownloads>) -> Vec<Download
         .unwrap_or_default()
 }
 
+#[tauri::command]
+pub fn cancel_browser_download(downloads: State<'_, BrowserDownloads>, id: String) -> Result<(), String> {
+    let mut items = downloads.records.lock().map_err(|_| "无法读取下载记录。")?;
+    if let Some(task) = items.iter_mut().find(|item| item.id == id && item.status == "downloading") {
+        task.cancel.send_replace(true);
+        task.status = "cancelled";
+    }
+    Ok(())
+}
+
 #[cfg(mobile)]
 fn show_progress(app: AppHandle, id: String) {
     tauri::async_runtime::spawn(async move {
@@ -39,12 +61,13 @@ fn show_progress(app: AppHandle, id: String) {
             let Some(task) = items.iter().find(|item| item.id == id) else {
                 break;
             };
-            let active = task.status == "downloading";
+            let active = matches!(task.status, "downloading" | "saving");
             let mut lines = Vec::new();
             let mut badge = String::new();
-            for item in items.iter().filter(|item| item.status == "downloading") {
+            for item in items.iter().filter(|item| matches!(item.status, "downloading" | "saving")) {
                 let size = format!("{:.1} MB", item.received as f64 / 1048576.0);
                 let label = match item.total {
+                    _ if item.status == "saving" => "保存中".into(),
                     Some(n) if item.received >= n => "保存中".into(),
                     Some(n) => format!("{}%", item.received.saturating_mul(100) / n),
                     None => "下载中".into(),
@@ -56,6 +79,8 @@ fn show_progress(app: AppHandle, id: String) {
             }
             let notice = if active {
                 String::new()
+            } else if task.status == "cancelled" {
+                format!("已中断 · {}", task.name)
             } else if task.status == "saved" {
                 format!("已保存 · {}", task.name)
             } else {
@@ -85,6 +110,8 @@ fn queue_download(
     user_agent: Option<String>,
 ) {
     let records = Arc::clone(&app.state::<BrowserDownloads>().records);
+    let request = Arc::new(DownloadRequest { url: url.clone(), name: name.clone(), cookie, user_agent });
+    let (cancel, signal) = tokio::sync::watch::channel(false);
     let id = Uuid::new_v4().to_string();
     {
         let Ok(mut items) = records.lock() else {
@@ -109,11 +136,13 @@ fn queue_download(
                 detail: String::new(),
                 received: 0,
                 total: None,
+                cancel,
+                request: Some(request.clone()),
             },
         );
         let at_capacity = items
             .iter()
-            .filter(|item| item.status == "downloading")
+            .filter(|item| matches!(item.status, "downloading" | "saving"))
             .count()
             > 2;
         if at_capacity {
@@ -121,7 +150,7 @@ fn queue_download(
             items[0].detail = "同时最多下载两个文件，请等当前下载完成后重试。".into();
         }
         if items.len() > 30
-            && let Some(index) = items.iter().rposition(|item| item.status != "downloading")
+            && let Some(index) = items.iter().rposition(|item| !matches!(item.status, "downloading" | "saving"))
         {
             items.remove(index);
         }
@@ -131,24 +160,80 @@ fn queue_download(
             return;
         }
     }
+    start_transfer(app, id, request, signal);
+}
+
+#[tauri::command]
+pub fn retry_browser_download(app: AppHandle, id: String) -> Result<(), String> {
+    let downloads = app.state::<BrowserDownloads>();
+    let mut items = downloads.records.lock().map_err(|_| "无法读取下载记录。")?;
+    let (id, request, signal) = prepare_retry(&mut items, &id)?;
+    drop(items);
+    #[cfg(mobile)]
+    show_progress(app.clone(), id.clone());
+    start_transfer(app, id, request, signal);
+    Ok(())
+}
+
+fn prepare_retry(items: &mut [Download], id: &str)
+    -> Result<(String, Arc<DownloadRequest>, tokio::sync::watch::Receiver<bool>), String>
+{
+    if items.iter().filter(|item| matches!(item.status, "downloading" | "saving")).count() >= 2 {
+        return Err("同时最多下载两个文件，请稍后重试。".into());
+    }
+    let task = items.iter_mut().find(|item| item.id == id)
+        .ok_or("下载记录已失效，请重新打开网页下载。")?;
+    if !matches!(task.status, "failed" | "cancelled") {
+        return Err("该任务无法重试。".into());
+    }
+    let request = task.request.clone().ok_or("请重新打开网页下载。")?;
+    // A fresh ID prevents late progress or completion from the old attempt.
+    task.id = Uuid::new_v4().to_string();
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    task.cancel = cancel;
+    task.status = "downloading";
+    task.detail.clear();
+    task.received = 0;
+    task.total = None;
+    Ok((task.id.clone(), request, signal))
+}
+
+fn start_transfer(
+    app: AppHandle,
+    id: String,
+    request: Arc<DownloadRequest>,
+    signal: tokio::sync::watch::Receiver<bool>,
+) {
+    let records = Arc::clone(&app.state::<BrowserDownloads>().records);
     tauri::async_runtime::spawn(async move {
         let tracking = records.clone();
         let key = id.clone();
         let report = move |bytes: u64, total: Option<u64>| {
             if let Ok(mut items) = tracking.lock()
-                && let Some(item) = items.iter_mut().find(|item| item.id == key)
+                && let Some(item) = items.iter_mut().find(|item| item.id == key && item.status == "downloading")
             {
                 item.total = total;
                 item.received = if bytes == 0 { 0 } else { item.received + bytes };
             }
         };
-        let result = save_download(&app, url, name, cookie, user_agent, report).await;
+        let saving = records.clone();
+        let save_id = id.clone();
+        let begin_save = move || {
+            let mut items = saving.lock().map_err(|_| "无法读取下载记录。")?;
+            let task = items.iter_mut().find(|item| item.id == save_id && item.status == "downloading")
+                .ok_or("下载已中断。")?;
+            task.status = "saving";
+            Ok::<(), &'static str>(())
+        };
+        let result = save_download(&app, request, report, signal, begin_save).await;
         if let Ok(mut items) = records.lock() {
             if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                if item.status == "cancelled" { return; }
                 match result {
                     Ok((name, location)) => {
                         item.name = name;
                         item.status = "saved";
+                        item.request = None;
                         item.detail = location;
                     }
                     Err(error) => {
@@ -163,11 +248,10 @@ fn queue_download(
 
 async fn save_download(
     app: &AppHandle,
-    url: Url,
-    name: Option<String>,
-    cookie: Option<String>,
-    user_agent: Option<String>,
+    request: Arc<DownloadRequest>,
     report: impl Fn(u64, Option<u64>) + Sync + Send + 'static,
+    signal: tokio::sync::watch::Receiver<bool>,
+    begin_save: impl FnOnce() -> Result<(), &'static str> + Send + 'static,
 ) -> Result<(String, String), String> {
     #[cfg(mobile)]
     let directory = app.path().app_cache_dir();
@@ -176,7 +260,9 @@ async fn save_download(
     let directory = directory.map_err(|_| "无法定位下载目录。")?;
     let staged = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         std::fs::create_dir_all(&directory).map_err(|_| "无法创建下载目录。")?;
-        let (file, name) = download(url, name, cookie, user_agent, &directory, &report)?;
+        let DownloadRequest { url, name, cookie, user_agent } = (*request).clone();
+        let (file, name) = download(url, name, cookie, user_agent, &directory, &report, signal)?;
+        begin_save()?;
         #[cfg(mobile)]
         return Ok((file, name));
         #[cfg(not(mobile))]
@@ -432,4 +518,53 @@ pub async fn bookmark_title(address: String) -> Option<String> {
 fn extracts_title_and_ignores_incomplete_documents() {
     assert_eq!(document_title("<TITLE lang='zh'> 文档 &amp; 资料 </TITLE>").as_deref(), Some("文档 & 资料"));
     assert_eq!(document_title("<title>missing"), None);
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn failed() -> Download {
+        Download {
+            id: "old".into(),
+            name: "a.zip".into(),
+            status: "failed",
+            detail: "network error".into(),
+            received: 42,
+            total: Some(100),
+            request: Some(Arc::new(DownloadRequest {
+                url: Url::parse("https://example.org/a.zip?token=private").unwrap(),
+                name: Some("a.zip".into()),
+                cookie: Some("session=private".into()),
+                user_agent: Some("browser".into()),
+            })),
+            cancel: tokio::sync::watch::channel(true).0,
+        }
+    }
+
+    #[test]
+    fn retry_is_private_and_isolated_from_previous_attempt() {
+        let mut tasks = [failed()];
+        assert!(!serde_json::to_string(&tasks).unwrap().contains("private"));
+        let (id, request, signal) = prepare_retry(&mut tasks, "old").unwrap();
+        assert_ne!(id, "old");
+        assert_eq!(request.cookie.as_deref(), Some("session=private"));
+        assert!(!*signal.borrow());
+        assert_eq!(tasks[0].received, 0);
+        assert_eq!(tasks[0].total, None);
+        assert!(tasks[0].detail.is_empty());
+        assert!(prepare_retry(&mut tasks, "old").is_err());
+        assert!(prepare_retry(&mut tasks, &id).is_err());
+    }
+
+    #[test]
+    fn retry_respects_capacity_and_preserves_failed_record() {
+        let mut tasks = [failed(), failed(), failed()];
+        tasks[1].status = "downloading";
+        tasks[2].status = "saving";
+        assert!(prepare_retry(&mut tasks, "old").is_err());
+        assert_eq!(tasks[0].status, "failed");
+        tasks[2].status = "saved";
+        assert!(prepare_retry(&mut tasks, "old").is_ok());
+    }
 }

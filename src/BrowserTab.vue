@@ -4,13 +4,15 @@ import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./b
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ArrowRight, Download, Globe, BookmarkPlus, BookMarked, Pencil, Trash2, Search, FileUp } from "@lucide/vue";
 
-type DownloadRecord = { id: string; name: string; status: "downloading" | "saved" | "failed"; detail: string; received: number; total: number | null };
+type DownloadRecord = { id: string; name: string; status: "downloading" | "saving" | "cancelled" | "saved" | "failed"; detail: string; received: number; total: number | null };
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
   return (bytes / 1048576).toFixed(1) + " MB";
 }
 function label(d: DownloadRecord) {
+  if (d.status === "cancelled") return "已中断";
+  if (d.status === "saving") return "正在保存";
   if (d.status === "saved") return "已保存";
   if (d.status === "failed") return "下载失败";
   if (d.total == null) return "正在下载";
@@ -21,6 +23,22 @@ const opening = ref(false);
 const error = ref("");
 const downloads = ref<DownloadRecord[]>([]);
 let timer: ReturnType<typeof setInterval> | undefined;
+
+const pendingActions = ref(new Set<string>());
+const actionError = ref("");
+async function changeDownload(id: string, retry = false) {
+  if (pendingActions.value.has(id)) return;
+  pendingActions.value.add(id);
+  actionError.value = "";
+  try {
+    await invoke(retry ? "retry_browser_download" : "cancel_browser_download", { id });
+    await refresh();
+  } catch (problem) {
+    actionError.value = retry ? String(problem) : "无法中断下载，请重试。";
+  } finally {
+    pendingActions.value.delete(id);
+  }
+}
 
 async function refresh() {
   try {
@@ -164,6 +182,7 @@ defineExpose({ openWindow });
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <section class="download-section" aria-labelledby="browser-downloads">
       <h2 id="browser-downloads"><Download :size="20" aria-hidden="true" />下载<button type="button" class="secondary" @click="openFolder">打开下载目录</button></h2>
+      <p v-if="actionError" class="error" role="alert">{{ actionError }}</p>
       <p v-if="!downloads.length" class="section-description">网页下载会自动保存到设备的下载目录。</p>
       <ul v-else>
         <li v-for="download in downloads" :key="download.id">
@@ -172,8 +191,13 @@ defineExpose({ openWindow });
           <template v-if="download.status === 'downloading'">
             <progress :aria-label="download.name" :value="download.total ? download.received : undefined" :max="download.total || 1"></progress>
             <small>{{ size(download.received) }}{{ download.total ? " / " + size(download.total) : "" }}</small>
+            <button type="button" class="secondary cancel-download" :disabled="pendingActions.has(download.id)"
+              @click="changeDownload(download.id)">{{ pendingActions.has(download.id) ? "中断中…" : "中断下载" }}</button>
           </template>
           <small v-if="download.detail">{{ download.detail }}</small>
+          <button v-if="download.status === 'failed' || download.status === 'cancelled'"
+            type="button" class="secondary retry-download" :disabled="pendingActions.has(download.id)"
+            @click="changeDownload(download.id, true)">{{ pendingActions.has(download.id) ? "重试中…" : "重试下载" }}</button>
         </li>
       </ul>
     </section>
@@ -199,6 +223,9 @@ h2 { margin:0 0 .65rem; }
 .bookmark button { cursor:pointer; }
 li:last-child { border:0; }
 li span { align-self:start; color:#125440; background:#e6f5ee; border-radius:1rem; padding:.2rem .6rem; font-size:.8rem; font-weight:600; }
+li .retry-download { margin:0; min-height:44px; justify-self:end; grid-column:2; }
+li .cancelled { background:#eef1f0; color:#52605c; }
+li .cancel-download { margin:0; padding:.4rem .8rem; min-height:44px; color:#99391f; }
 li .failed { background:#fff0eb; color:#9a3219; }
 progress { grid-column:1/-1; width:100%; height:.55rem; accent-color:#11644f; margin:.4rem 0; }
 small { font-variant-numeric:tabular-nums; }

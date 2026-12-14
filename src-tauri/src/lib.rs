@@ -47,6 +47,8 @@ pub fn run() {
             #[cfg(target_os = "android")]
             update::finish_update,
             browser::browser_downloads,
+            browser::cancel_browser_download,
+            browser::retry_browser_download,
             baidu_auth::baidu_start_device_auth,
             baidu_auth::baidu_open_device_page,
             baidu_auth::baidu_poll_device_auth,

@@ -797,3 +797,55 @@ it("重置失败时保留重试入口", async () => {
   expect(view.text()).toContain("重置失败");
   expect(view.text()).toContain("重置升级");
 });
+
+it("按任务中断浏览器下载，保留其它任务且不允许取消已保存文件", async () => {
+  responses.browser_downloads = [
+    { id:"a", name:"a.zip", status:"downloading", received:20, total:null },
+    { id:"b", name:"b.zip", status:"downloading", received:10, total:100 },
+    { id:"c", name:"c.zip", status:"saved", detail:"Downloads/c.zip" },
+  ];
+  responses.cancel_browser_download = ({ id }) => {
+    responses.browser_downloads.find(item => item.id === id).status = "cancelled";
+  };
+  const view = await render(Browser);
+  expect(view.findAll(".cancel-download")).toHaveLength(2);
+  await click(view, "中断下载");
+  expect(invoke).toHaveBeenCalledWith("cancel_browser_download", { id:"a" });
+  expect(view.text()).toContain("已中断");
+  expect(view.text()).toContain("10%");
+  expect(view.findAll(".cancel-download")).toHaveLength(1);
+});
+
+it("中断失败后可重试", async () => {
+  responses.browser_downloads = [{ id:"x", name:"x", status:"downloading", received:0, total:null }];
+  responses.cancel_browser_download = () => { throw "失败"; };
+  const view = await render(Browser);
+  await click(view, "中断下载");
+  expect(view.text()).toContain("无法中断下载");
+  expect(view.get(".cancel-download").element.disabled).toBe(false);
+});
+
+it.each(["failed", "cancelled"])("仅重试选中的 %s 下载并刷新进度", async status => {
+  responses.browser_downloads = [
+    { id:"old", name:"a.zip", status, detail:"旧信息" },
+    { id:"done", name:"b.zip", status:"saved" },
+  ];
+  responses.retry_browser_download = () => {
+    responses.browser_downloads = [{ id:"new", name:"a.zip", status:"downloading", received:0, total:null }];
+  };
+  const view = await render(Browser);
+  expect(view.findAll(".retry-download")).toHaveLength(1);
+  await click(view, "重试下载");
+  expect(invoke).toHaveBeenCalledWith("retry_browser_download", { id:"old" });
+  expect(view.text()).not.toContain("旧信息");
+  expect(view.text()).toContain("中断下载");
+});
+
+it("重试被并发限制拒绝后保留重试按钮", async () => {
+  responses.browser_downloads = [{ id:"old", name:"a.zip", status:"failed" }];
+  responses.retry_browser_download = () => { throw "同时最多下载两个文件"; };
+  const view = await render(Browser);
+  await click(view, "重试下载");
+  expect(view.text()).toContain("同时最多下载两个文件");
+  expect(view.get(".retry-download").element.disabled).toBe(false);
+});

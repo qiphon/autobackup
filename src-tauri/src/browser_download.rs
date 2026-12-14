@@ -1,5 +1,5 @@
 use reqwest::{
-    blocking::{Client, Response},
+    Client, Response,
     header::{
         ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, RANGE,
         USER_AGENT,
@@ -20,10 +20,14 @@ fn copy_counted(
     output: &mut impl Write,
     length: Option<u64>,
     report: &Report<'_>,
+    signal: &tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<u64> {
     let mut buffer = vec![0; 64 * 1024];
     let mut written = 0;
     loop {
+        if *signal.borrow() {
+            return Err(io::Error::other("下载已中断"));
+        }
         let bytes = match input.read(&mut buffer) {
             Ok(0) => return Ok(written),
             Ok(n) => n,
@@ -49,6 +53,7 @@ fn progress_counts_written_bytes_across_parts() {
                 assert_eq!(total, Some(65637));
                 sum.fetch_add(n, Ordering::Relaxed);
             },
+            &tokio::sync::watch::channel(false).1,
         )
         .unwrap();
     }
@@ -134,10 +139,47 @@ struct Transfer {
     url: Url,
     cookie: Option<String>,
     user_agent: Option<String>,
+    runtime: tokio::runtime::Handle,
+    signal: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Transfer {
-    fn get(&self) -> reqwest::blocking::RequestBuilder {
+    // Workers run on blocking threads. Dropping the losing HTTP future also
+    // interrupts stalled requests, without waiting for another data chunk.
+    fn wait<T>(&self, operation: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut signal = self.signal.clone();
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = signal.wait_for(|cancelled| *cancelled) => None,
+                result = operation => Some(result),
+            }
+        })
+    }
+
+    fn copy_response(
+        &self,
+        mut response: Response,
+        output: &mut File,
+        total: Option<u64>,
+        limit: Option<u64>,
+        report: &Report<'_>,
+    ) -> Option<u64> {
+        self.wait(async {
+            let mut written = 0u64;
+            while let Some(chunk) = response.chunk().await.ok()? {
+                written = written.checked_add(chunk.len() as u64)?;
+                if *self.signal.borrow() || limit.is_some_and(|max| written > max) {
+                    return None;
+                }
+                output.write_all(&chunk).ok()?;
+                report(chunk.len() as u64, total);
+            }
+            Some(written)
+        })?
+    }
+
+    fn get(&self) -> reqwest::RequestBuilder {
         let mut request = self
             .client
             .get(self.url.clone())
@@ -164,12 +206,11 @@ impl Transfer {
                 .into_iter()
                 .map(|(start, end)| {
                     scope.spawn(move || {
-                        let mut response = self
+                        let request = self
                             .get()
                             .header(RANGE, format!("bytes={start}-{end}"))
-                            .header(IF_RANGE, etag)
-                            .send()
-                            .ok()?;
+                            .header(IF_RANGE, etag);
+                        let response = self.wait(request.send())?.ok()?;
                         let expected = format!("bytes {start}-{end}/{length}");
                         if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
                             || response.headers().get(CONTENT_RANGE)?.to_str().ok()? != expected
@@ -179,13 +220,9 @@ impl Transfer {
                         }
                         let part_size = end - start + 1;
                         let mut part = tempfile::tempfile_in(directory).ok()?;
-                        let size = copy_counted(
-                            Read::take(&mut response, part_size + 1),
-                            &mut part,
-                            Some(length),
-                            report,
-                        )
-                        .ok()?;
+                        let size = self.copy_response(
+                            response, &mut part, Some(length), Some(part_size), report,
+                        )?;
                         if size != part_size {
                             return None;
                         }
@@ -200,7 +237,7 @@ impl Transfer {
                 .collect::<Option<Vec<_>>>()
         })?;
         for mut part in parts {
-            io::copy(&mut part, target).ok()?;
+            copy_counted(&mut part, target, None, &|_, _| {}, &self.signal).ok()?;
         }
         Some(())
     }
@@ -213,6 +250,7 @@ pub(crate) fn download(
     user_agent: Option<String>,
     directory: &Path,
     report: &Report<'_>,
+    signal: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(tempfile::NamedTempFile, String), &'static str> {
     if !allowed_url(&url) {
         return Err("仅支持有效的 HTTP 或 HTTPS 下载链接。");
@@ -242,10 +280,12 @@ pub(crate) fn download(
         url,
         cookie,
         user_agent,
+        runtime: tokio::runtime::Handle::current(),
+        signal,
     };
-    let mut response = transfer
-        .get()
-        .send()
+    let response = transfer
+        .wait(transfer.get().send())
+        .ok_or("下载已中断。")?
         .and_then(Response::error_for_status)
         .map_err(|_| "服务器拒绝下载或网络连接失败。")?;
     if response.status() != reqwest::StatusCode::OK {
@@ -300,8 +340,9 @@ pub(crate) fn download(
             .and_then(|_| file.rewind())
             .map_err(|_| "无法重置下载文件。")?;
     }
-    let actual = copy_counted(&mut response, &mut file, length, report)
-        .map_err(|_| "文件下载中断或磁盘空间不足。")?;
+    let actual = transfer
+        .copy_response(response, file.as_file_mut(), length, length, report)
+        .ok_or("文件下载中断或磁盘空间不足。")?;
     if length.is_some_and(|length| length != actual) {
         return Err("下载文件不完整。");
     }
@@ -349,4 +390,12 @@ mod navigation_tests {
             assert!(!allowed_url(&Url::parse(address).unwrap()));
         }
     }
+}
+
+#[test]
+fn cancelled_merge_does_not_write_partial_output() {
+    let (_, signal) = tokio::sync::watch::channel(true);
+    let mut output = Vec::new();
+    assert!(copy_counted(&b"part"[..], &mut output, None, &|_, _| {}, &signal).is_err());
+    assert!(output.is_empty());
 }
