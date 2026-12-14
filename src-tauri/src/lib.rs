@@ -5,6 +5,7 @@ mod baidu_auth;
 mod browser;
 mod browser_download;
 mod config_backup;
+mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
@@ -23,6 +24,8 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_autobackup_permissions::init());
     builder
         .plugin(tauri_plugin_opener::init())
+        .manage(drive::Preview::default())
+        .register_asynchronous_uri_scheme_protocol("drive", drive::protocol)
         .manage(baidu_auth::AuthSession::default())
         .manage(browser::BrowserDownloads::default())
         .manage(update::Updater::default())
@@ -51,6 +54,10 @@ pub fn run() {
             config_backup::read_cloud_config,
             config_backup::restore_cloud_name,
             supports_file_backup,
+            drive::drive_list,
+            drive::drive_download,
+            drive::drive_preview,
+            drive::drive_close,
             file_backup::list_file_backups,
             #[cfg(target_os = "android")]
             album_worker::media_backup,

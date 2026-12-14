@@ -4,6 +4,8 @@ import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
+import Drive from "./Drive.vue";
+import Help from "./Help.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
@@ -33,7 +35,7 @@ async function openBrowserTab() {
   await browserTab.value?.openWindow();
 }
 
-const page = ref<"backup" | "lan" | "browser">("backup");
+const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
 const appKey = ref("");
 const secretKey = ref("");
 const recovery = ref<string>();
@@ -227,6 +229,7 @@ onUnmounted(() => clearInterval(statusTimer));
 
     <nav class="app-navigation" aria-label="应用功能">
       <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'">相册备份</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'">网盘</button>
       <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'">局域网互传</button>
       <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab">浏览器</button>
       <button type="button" class="settings-tab" aria-label="设置" :aria-expanded="settingsOpen"
@@ -235,8 +238,13 @@ onUnmounted(() => clearInterval(statusTimer));
         <Settings :size="16" aria-hidden="true" />设置
       </button>
     </nav>
+    <Help v-if="settingsOpen" />
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen">
+    <template v-if="page === 'drive' && !settingsOpen">
+      <Drive v-if="status === 'connected'" :key="profileRevision" />
+      <button v-else class="secondary" @click="settingsOpen = true">前往设置连接百度网盘</button>
+    </template>
     <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
     <BrowserTab ref="browserTab" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
@@ -388,8 +396,8 @@ onUnmounted(() => clearInterval(statusTimer));
 body { margin: 0; min-width: 280px; }
 button, input { font: inherit; }
 .workspace > .auth:only-child { grid-column: 1 / -1; justify-content: flex-start; }
-.app-navigation { display: grid; grid-template-columns: 1fr 1.25fr .85fr .85fr; gap: 5px; margin-bottom: 14px; }
-.app-navigation button { padding: 9px 2px; font-size: clamp(12px, 3.7vw, 16px); border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
+.app-navigation { display: grid; grid-template-columns: 1fr .64fr 1.25fr .85fr .85fr; gap: 5px; margin-bottom: 14px; }
+.app-navigation button { padding: 9px 2px; font-size: clamp(12px, 3.3vw, 16px); border: 1px solid var(--border); border-radius: 10px; min-height: 44px; background: #fff; color: var(--green); cursor: pointer; }
 .app-navigation button[aria-current] { background: var(--green); color: white; }
 button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 
@@ -406,7 +414,7 @@ button:focus-visible { outline: 3px solid #247a60; outline-offset: 3px; }
 }
 
 .settings-tab { display: flex; align-items: center; justify-content: center; gap: 4px; }
-@media (max-width: 340px) { .settings-tab svg { display: none; } }
+@media (max-width: 420px) { .settings-tab svg { display: none; } }
 #secret-key { -webkit-text-security: none; }
 .brand small { display: block; font-size: 12px; color: var(--muted); letter-spacing: normal; }
 .header-settings {

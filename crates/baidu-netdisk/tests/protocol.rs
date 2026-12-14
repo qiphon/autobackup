@@ -752,3 +752,38 @@ fn parallel_checksum_failure_keeps_upload_resumable_and_never_merges() {
         mock.assert();
     }
 }
+
+#[test]
+fn drive_root_keeps_folders_and_original_names() {
+    let mut server = Server::new();
+    let list = server
+        .mock("GET", "/rest/2.0/xpan/file")
+        .match_query(form(&[
+            ("method", "list"),
+            ("access_token", TOKEN),
+            ("dir", "/"),
+            ("start", "0"),
+            ("limit", "100"),
+            ("order", "time"),
+            ("desc", "1"),
+        ]))
+        .with_body(
+            r#"{"errno":0,"list":[
+            {"fs_id":9007199254740993,"size":0,"path":"/旅行","isdir":1},
+            {"fs_id":2,"size":12,"path":"/普通.mp4","isdir":0},
+            {"fs_id":3,"size":1,"path":"/旅行/a","isdir":0},
+            {"fs_id":4,"size":0,"path":"/..","isdir":1}
+        ]}"#,
+        )
+        .create();
+    let (items, more) = client(&server).list_drive(TOKEN, "/", 0).unwrap();
+    assert!(!more);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "9007199254740993");
+    assert!(items[0].folder);
+    assert_eq!(items[1].name, "普通.mp4");
+    list.assert();
+    for bad in ["", "rel", "/a/", "/a/../b", "//b"] {
+        assert!(client(&server).list_drive(TOKEN, bad, 0).is_err());
+    }
+}

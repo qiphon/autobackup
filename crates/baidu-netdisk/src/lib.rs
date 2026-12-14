@@ -1,5 +1,6 @@
 //! Blocking Baidu Netdisk client. Call it from a worker thread.
 mod download;
+pub use download::{DriveItem, DriveSource};
 pub mod loopback;
 mod oauth;
 mod ranges;

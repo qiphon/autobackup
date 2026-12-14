@@ -1,0 +1,263 @@
+use crate::baidu_auth::AuthSession;
+use baidu_netdisk::{BaiduClient, DriveItem, DriveSource, Error};
+use std::sync::{Arc, Mutex};
+use tauri::{
+    AppHandle, Manager, State,
+    http::{Request, Response},
+};
+use uuid::Uuid;
+
+#[derive(serde::Serialize)]
+pub struct Page {
+    items: Vec<DriveItem>,
+    more: bool,
+}
+
+#[tauri::command]
+pub async fn drive_list(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    directory: String,
+    offset: usize,
+) -> Result<Page, String> {
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (items, more) =
+            BaiduClient::new()?.list_drive(&tokens.access_token, &directory, offset)?;
+        Ok::<_, Error>(Page { items, more })
+    })
+    .await
+    .map_err(|_| "读取任务中断")?
+    .map_err(|e| format!("无法读取目录，请检查网盘授权及应用的文件列表权限（{e}）。"))
+}
+
+#[tauri::command]
+pub async fn drive_download(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    directory: String,
+    id: String,
+) -> Result<String, String> {
+    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    #[cfg(target_os = "android")]
+    let destination = app.path().app_cache_dir();
+    #[cfg(not(target_os = "android"))]
+    let destination = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir());
+    let destination = destination.map_err(|_| "无法定位下载目录")?;
+    let (file, name) = tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&destination)?;
+        let mut file = tempfile::NamedTempFile::new_in(destination)?;
+        let path = BaiduClient::new()?.download_file_backup(
+            &tokens.access_token,
+            &directory,
+            id,
+            &mut file,
+        )?;
+        let name = crate::file_backup::stored_name(path.rsplit('/').next().unwrap_or_default());
+        if name.is_empty() {
+            return Err(Error::Protocol("filename"));
+        }
+        Ok((file, name))
+    })
+    .await
+    .map_err(|_| "下载中断")?
+    .map_err(|e| format!("下载失败，请检查下载权限（{e}）。"))?;
+    #[cfg(target_os = "android")]
+    {
+        let result = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async::<serde_json::Value>(
+                "saveBackupDownload",
+                serde_json::json!({"path":file.path(),"name":name}),
+            )
+            .await
+            .map_err(|_| "保存失败")?;
+        Ok(if result["saved"] == true {
+            "文件已保存"
+        } else {
+            "已取消保存"
+        }
+        .to_owned())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let path = file.path().with_file_name(name);
+        file.persist_noclobber(&path)
+            .map_err(|_| "保存失败，请检查是否已有同名文件")?;
+        Ok(format!("已保存到 {}", path.display()))
+    }
+}
+
+struct Media {
+    ticket: String,
+    source: DriveSource,
+    mime: &'static str,
+}
+
+#[derive(Default)]
+pub struct Preview(Mutex<Option<Arc<Media>>>);
+
+fn media_type(path: &str) -> Option<&'static str> {
+    Some(
+        match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "avif" => "image/avif",
+            "bmp" => "image/bmp",
+            "mp4" | "m4v" => "video/mp4",
+            "webm" => "video/webm",
+            "mov" => "video/quicktime",
+            "ogv" => "video/ogg",
+            "mkv" => "video/x-matroska",
+            "3gp" => "video/3gpp",
+            _ => return None,
+        },
+    )
+}
+
+#[tauri::command]
+pub async fn drive_preview(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    preview: State<'_, Preview>,
+    directory: String,
+    id: String,
+) -> Result<String, String> {
+    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    let source = tauri::async_runtime::spawn_blocking(move || {
+        BaiduClient::new()?.drive_source(&tokens.access_token, &directory, id)
+    })
+    .await
+    .map_err(|_| "预览中断")?
+    .map_err(|e| format!("无法获取预览，请检查下载权限（{e}）。"))?;
+    let mime = media_type(source.path()).ok_or("格式不支持预览")?;
+    if source.size() == 0 || (mime.starts_with("image/") && source.size() > 32 * 1024 * 1024) {
+        return Err("空文件或图片超过 32 MiB，请下载后查看。".into());
+    }
+    let ticket = Uuid::new_v4().to_string();
+    *preview.0.lock().unwrap() = Some(Arc::new(Media {
+        ticket: ticket.clone(),
+        source,
+        mime,
+    }));
+    Ok(ticket)
+}
+
+#[tauri::command]
+pub fn drive_close(preview: State<'_, Preview>, ticket: String) {
+    let mut active = preview.0.lock().unwrap();
+    if active.as_ref().is_some_and(|item| item.ticket == ticket) {
+        *active = None;
+    }
+}
+
+fn bounds(range: Option<&str>, size: u64, video: bool) -> Option<(u64, u64)> {
+    let last = size.checked_sub(1)?;
+    let (start, end) = match range {
+        None => (0, last),
+        Some(value) => {
+            let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+            if a.is_empty() {
+                (size.saturating_sub(b.parse().ok()?), last)
+            } else {
+                (
+                    a.parse().ok()?,
+                    if b.is_empty() {
+                        last
+                    } else {
+                        last.min(b.parse().ok()?)
+                    },
+                )
+            }
+        }
+    };
+    (start <= end).then(|| {
+        (
+            start,
+            if video {
+                end.min(start.saturating_add(2 * 1024 * 1024 - 1))
+            } else {
+                end
+            },
+        )
+    })
+}
+
+fn serve(item: &Media, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let size = item.source.size();
+    let range = request.headers().get("range").and_then(|v| v.to_str().ok());
+    let head = request.method() == "HEAD";
+    let Some((start, end)) = bounds(range, size, !head && item.mime.starts_with("video/")) else {
+        return Response::builder()
+            .status(416)
+            .header("Content-Range", format!("bytes */{size}"))
+            .body(vec![])
+            .unwrap();
+    };
+    let mut response = Response::builder()
+        .header("Accept-Ranges", "bytes")
+        .header("Cache-Control", "no-store")
+        .header("Content-Type", item.mime)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Length", end - start + 1);
+    if range.is_some() || end + 1 < size {
+        response = response
+            .status(206)
+            .header("Content-Range", format!("bytes {start}-{end}/{size}"));
+    }
+    if head {
+        return response.body(vec![]).unwrap();
+    }
+    match BaiduClient::new().and_then(|client| client.media_bytes(&item.source, start, end)) {
+        Ok(bytes) => response.body(bytes).unwrap(),
+        Err(_) => Response::builder().status(502).body(vec![]).unwrap(),
+    }
+}
+
+pub fn protocol(
+    ctx: tauri::UriSchemeContext<'_, tauri::Wry>,
+    request: Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let active = ctx
+        .app_handle()
+        .state::<Preview>()
+        .0
+        .lock()
+        .unwrap()
+        .clone();
+    if let Some(item) = active.filter(|item| {
+        ctx.webview_label() == "main"
+            && request.uri().path().strip_prefix('/') == Some(item.ticket.as_str())
+    }) {
+        tauri::async_runtime::spawn_blocking(move || responder.respond(serve(&item, request)));
+    } else {
+        responder.respond(
+            Response::builder()
+                .status(404)
+                .body(Vec::<u8>::new())
+                .unwrap(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn handles_seeks_and_caps_video_reads() {
+        assert_eq!(bounds(Some("bytes=2-"), 10, true), Some((2, 9)));
+        assert_eq!(bounds(Some("bytes=-3"), 10, true), Some((7, 9)));
+        assert_eq!(bounds(None, 10_000_000, true), Some((0, 2_097_151)));
+        assert_eq!(bounds(Some("bytes=10-"), 10, true), None);
+        assert_eq!(bounds(Some("bytes=1-4,6-8"), 10, true), None);
+        assert_eq!(media_type("/a.MP4"), Some("video/mp4"));
+        assert_eq!(media_type("/a.svg"), None);
+    }
+}

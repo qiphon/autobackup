@@ -10,7 +10,7 @@ import Lan from "../src/LanTransfer.vue";
 import Sharing from "../src/LanSharing.vue";
 import Update from "../src/UpdatePrompt.vue";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (id, scheme) => scheme + "://localhost/" + id }));
 enableAutoUnmount(afterEach);
 let responses;
 const idle = { status: "idle", saved_app_key: null, user_code: null };
@@ -721,4 +721,51 @@ it("增量更新显示复用量和实际目标下载量", async()=>{
   const view=await render(Update);
   expect(view.text()).toContain("增量更新");
   expect(view.text()).toMatch(/本次需下载 2(\.0+)? MB/);
+});
+
+it("网盘按目录翻页，原样下载大编号文件，视频可倍速，退出释放预览", async () => {
+  responses.baidu_auth_status = connected;
+  const id = "9007199254740993";
+  responses.drive_list = ({directory,offset}) => directory === "/" ?
+    {items:[{name:"旅行",id:"1",folder:true}], more:false} :
+    {items:[offset ? {name:"图.jpg",id:"3",size:20} : {name:"海.MP4",id,size:30}],more:!offset};
+  responses.drive_preview = "ticket";
+  const view = await render(App);
+  await click(view,"网盘");
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  await click(view,"加载更多");
+  expect(invoke).toHaveBeenCalledWith("drive_list",{directory:"/旅行",offset:100});
+  await click(view,"下载");
+  expect(invoke).toHaveBeenCalledWith("drive_download",{directory:"/旅行",id});
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  await view.get("select[aria-label=播放速度]").setValue("2");
+  expect(view.get("video").element.playbackRate).toBe(2);
+  await click(view,"关闭预览");
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"ticket"});
+  await view.findAll("[data-entry]")[1].trigger("click");
+  await flushPromises();
+  expect(view.get("img[alt='图.jpg']").exists()).toBe(true);
+});
+
+it("未授权也能查看开发者帮助", async () => {
+  const view = await render(App);
+  await click(view,"设置");
+  expect(view.get("details.help").text()).toContain("https://pan.baidu.com/union");
+});
+
+it("网盘授权被拒后允许刷新，非媒体文件只能下载", async () => {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = () => { throw new Error("请检查文件列表权限"); };
+  const view = await render(App);
+  await click(view, "网盘");
+  expect(view.text()).toContain("请检查文件列表权限");
+  responses.drive_list = {items:[{name:"报告.pdf",id:"4",size:123}],more:false};
+  await view.get("[aria-label='刷新目录']").trigger("click");
+  await flushPromises();
+  expect(view.get("[data-entry]").attributes("disabled")).toBeDefined();
+  await click(view, "下载");
+  expect(invoke).toHaveBeenCalledWith("drive_download", {id:"4",directory:"/"});
+  expect(invoke).not.toHaveBeenCalledWith("drive_preview", expect.anything());
 });
