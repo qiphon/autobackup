@@ -226,4 +226,17 @@ small { font-variant-numeric:tabular-nums; }
 .import input { position:absolute; inset:0; opacity:0; width:100%; cursor:pointer; }
 .import:focus-within { outline:2px solid #125440; }
 .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+@media (prefers-color-scheme: dark) {
+  .download-section.shelf { color-scheme:dark; background:#15231f; border-color:#344a42; color:#edf7f2; }
+  .shelf h2, .shelf .meta strong, .shelf input { color:#edf7f2; }
+  .shelf .filter { background:#223630; color:#b0c5bd; }
+  .shelf input::placeholder, .shelf .empty, .shelf .meta small { color:#b0c5bd; }
+  .shelf .bookmark { border-color:#344a42; }
+  .shelf .bookmark button, .shelf .import { color:#92e5c2; }
+  .shelf .count, .shelf h2 button, .shelf .avatar { background:#20483d; color:#92e5c2; border-color:#386556; }
+  .shelf .bookmark:nth-of-type(3n+2) .avatar { background:#293b56; color:#b8d5ff; }
+  .shelf .bookmark:nth-of-type(3n) .avatar { background:#483823; color:#ffda9b; }
+  .shelf .rename { border-color:#92e5c2; }
+  .shelf .filter:focus-within, .shelf .import:focus-within { outline-color:#92e5c2; }
+}
 </style>

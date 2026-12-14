@@ -178,6 +178,14 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             item("收起") {}
         })
         val current = web.url.orEmpty()
+        val night = (host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val dialogTheme = if (night) android.R.style.Theme_Material_Dialog_Alert
+            else android.R.style.Theme_Material_Light_Dialog_Alert
+        val titleColor = if (night) Color.parseColor("#EDF7F2") else green
+        val detailColor = if (night) Color.parseColor("#B0C5BD") else Color.DKGRAY
+        val accent = if (night) Color.parseColor("#92E5C2") else green
+        val badge = if (night) Color.parseColor("#20483D") else Color.parseColor("#DEF3E6")
         fun nameDialog(url: String, initial: String, adding: Boolean) {
             val input = EditText(host).apply {
                 setText(initial)
@@ -185,8 +193,11 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 setSingleLine(true)
                 filters = arrayOf(android.text.InputFilter.LengthFilter(120))
                 hint = "书签名称"
+                setTextColor(titleColor)
+                setHintTextColor(detailColor)
+                backgroundTintList = android.content.res.ColorStateList.valueOf(accent)
             }
-            val builder = android.app.AlertDialog.Builder(host)
+            val builder = android.app.AlertDialog.Builder(host, dialogTheme)
                 .setTitle(if (adding) "添加书签" else "编辑书签")
                 .setMessage(Uri.parse(url).host)
                 .setView(LinearLayout(host).apply {
@@ -212,9 +223,10 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(16), dp(8), dp(16), dp(8))
             }
-            val dialog = android.app.AlertDialog.Builder(host).setTitle("我的书签  ·  " + items.size)
+            val dialog = android.app.AlertDialog.Builder(host, dialogTheme).setTitle("我的书签  ·  " + items.size)
                 .setView(ScrollView(host).apply { addView(list) }).setNegativeButton("关闭", null).create()
             if (items.isEmpty()) list.addView(TextView(host).apply {
+                setTextColor(detailColor)
                 text = "暂无书签，在菜单中选择「收藏当前页」即可添加。"
                 setPadding(dp(8), dp(16), dp(8), dp(16))
             })
@@ -233,9 +245,9 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 row.addView(TextView(host).apply {
                     text = domain.removePrefix("www.").take(1).uppercase()
                     gravity = Gravity.CENTER
-                    setTextColor(green)
+                    setTextColor(accent)
                     textSize = 18f
-                    background = tile(Color.parseColor("#DEF3E6"), 14)
+                    background = tile(badge, 14)
                 }, LinearLayout.LayoutParams(dp(40), dp(40)))
                 row.addView(LinearLayout(host).apply {
                     orientation = LinearLayout.VERTICAL
@@ -244,14 +256,14 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                         text = name
                         textSize = 16f
                         setTypeface(typeface, android.graphics.Typeface.BOLD)
-                        setTextColor(green)
+                        setTextColor(titleColor)
                         maxLines = 2
                         ellipsize = android.text.TextUtils.TruncateAt.END
                     })
                     addView(TextView(host).apply {
                         text = domain
                         textSize = 12f
-                        setTextColor(Color.DKGRAY)
+                        setTextColor(detailColor)
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                     })
@@ -259,6 +271,9 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 row.addView(action("编辑") {
                     dialog.dismiss()
                     nameDialog(item.url, name, false)
+                }.apply {
+                    setTextColor(accent)
+                    background = tile(badge, 14)
                 }, LinearLayout.LayoutParams(dp(52), dp(44)))
                 list.addView(row)
             }

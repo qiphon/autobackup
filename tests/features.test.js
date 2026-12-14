@@ -769,3 +769,31 @@ it("网盘授权被拒后允许刷新，非媒体文件只能下载", async () =
   expect(invoke).toHaveBeenCalledWith("drive_download", {id:"4",directory:"/"});
   expect(invoke).not.toHaveBeenCalledWith("drive_preview", expect.anything());
 });
+
+it("暂停后重置升级，忽略旧任务迟到的安装通知", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  responses.check_update = { tag:"v3", build:"103", size:10, phase:"paused", downloaded:5 };
+  let resolve;
+  responses.update_progress = () => new Promise(done => { resolve = done; });
+  const view = await render(Update);
+  await view.setProps({ expanded:true });
+  await vi.advanceTimersByTimeAsync(750);
+  await click(view, "重置升级");
+  expect(invoke).toHaveBeenCalledWith("reset_update");
+  resolve({ phase:"ready" });
+  await flushPromises();
+  expect(invoke).not.toHaveBeenCalledWith("finish_update");
+  expect(view.find("progress").exists()).toBe(false);
+  responses.check_update = { tag:"v3", build:"103", size:10 };
+  await click(view, "检查升级");
+  expect(view.text()).toContain("下载并升级");
+});
+
+it("重置失败时保留重试入口", async () => {
+  responses.check_update = { tag:"v3", build:"103", size:10, phase:"pending" };
+  responses.reset_update = () => { throw "重置失败"; };
+  const view = await render(Update);
+  await click(view, "重置升级");
+  expect(view.text()).toContain("重置失败");
+  expect(view.text()).toContain("重置升级");
+});

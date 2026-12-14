@@ -199,6 +199,7 @@ pub fn update_info(app: AppHandle) -> serde_json::Value {
     serde_json::json!({
         "version": app.package_info().version.to_string(),
         "number": option_env!("GITHUB_RUN_NUMBER"),
+        "canReset": cfg!(target_os = "android"),
         "supported": package().is_some()
     })
 }
@@ -275,6 +276,16 @@ pub async fn update_progress(
             "downloaded": state.1.load(std::sync::atomic::Ordering::Relaxed)
         }))
     }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn reset_update(app: AppHandle) -> Result<(), String> {
+    let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
+        .run_mobile_plugin_async("resetUpdate", serde_json::json!({}))
+        .await
+        .map_err(|_| "重置升级失败，请重试。".to_owned())?;
+    Ok(())
 }
 
 #[cfg(target_os = "android")]

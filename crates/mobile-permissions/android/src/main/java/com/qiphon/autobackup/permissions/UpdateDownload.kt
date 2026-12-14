@@ -65,14 +65,17 @@ internal class UpdateDownload(private val context: Context) {
         }
     }
 
-    fun clear() {
+    fun clear(manual: Boolean = false) {
         val task = id
         workerId?.let {
-            work.cancelWorkById(it)
+            val cancellation = work.cancelWorkById(it)
+            if (manual) cancellation.result.get()
             File(context.cacheDir, "updates/$it").deleteRecursively()
         }
-        prefs.edit().clear().commit()
-        if (task >= 0) runCatching { manager.remove(task) }
+        if (manual && task >= 0) manager.remove(task)
+        val cleared = prefs.edit().clear().commit()
+        if (manual) check(cleared)
+        if (!manual && task >= 0) runCatching { manager.remove(task) }
     }
 
     fun status(): JSObject {

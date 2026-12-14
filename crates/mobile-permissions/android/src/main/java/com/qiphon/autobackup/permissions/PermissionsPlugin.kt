@@ -119,6 +119,18 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun resetUpdate(invoke: Invoke) {
+        updateWorker.execute {
+            try {
+                updates.clear(manual = true)
+                invoke.resolve(JSObject())
+            } catch (_: Exception) {
+                invoke.reject("重置升级失败，请重试。")
+            }
+        }
+    }
+
+    @Command
     fun updateProgress(invoke: Invoke) {
         updateWorker.execute {
             try {

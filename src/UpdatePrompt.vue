@@ -14,7 +14,11 @@ const percent = computed(() => update.value?.size
   ? Math.min(100, Math.floor(received.value * 100 / update.value.size)) : 0);
 const mb = (bytes: number) => (bytes / 1048576).toFixed(1);
 let timer: ReturnType<typeof setInterval> | undefined;
-let polling = false;
+const resetting = ref(false);
+const finishing = ref(false);
+const resetNeeded = ref(false);
+const checkFailed = ref(false);
+let polling: number | undefined;
 let session = 0;
 
 function stop() {
@@ -30,9 +34,9 @@ function watchProgress() {
 }
 
 async function poll() {
-  if (!downloading.value || polling || document.visibilityState === "hidden") return;
+  if (!downloading.value || polling === session || document.visibilityState === "hidden") return;
   const current = session;
-  polling = true;
+  polling = current;
   try {
     const status = await invoke<Progress>("update_progress");
     if (current !== session || !update.value) return;
@@ -48,7 +52,9 @@ async function poll() {
     if (status.phase === "ready" && !document.hidden) {
       received.value = update.value.size;
       message.value = "正在校验安装包…";
+      finishing.value = true;
       const result = await invoke<string>("finish_update");
+      finishing.value = false;
       if (result === "deferred") {
         message.value = "已下载，等待返回应用安装。";
         return;
@@ -57,10 +63,13 @@ async function poll() {
       stop();
     }
   } catch (error) {
+    if (current !== session) return;
+    finishing.value = false;
+    resetNeeded.value = background.value;
     message.value = String(error);
     if (background.value) stop();
   } finally {
-    polling = false;
+    if (polling === current) polling = undefined;
   }
 }
 
@@ -72,7 +81,7 @@ onUnmounted(() => {
 
 const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
-const info = ref<{ version: string; number?: string; supported: boolean }>();
+const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean }>();
 const checking = ref(false);
 const dismissed = ref(false);
 
@@ -85,6 +94,25 @@ watch(() => props.expanded, async expanded => {
   }
 }, { immediate: true });
 
+async function resetUpdate() {
+  if (resetting.value || finishing.value || checking.value) return;
+  resetting.value = true;
+  stop();
+  try {
+    await invoke("reset_update");
+    update.value = undefined;
+    received.value = reused.value = 0;
+    resetNeeded.value = false;
+    checkFailed.value = false;
+    message.value = "升级已重置，请重新检查升级。";
+  } catch (error) {
+    resetNeeded.value = true;
+    message.value = String(error);
+  } finally {
+    resetting.value = false;
+  }
+}
+
 async function check() {
   if (checking.value || downloading.value) return;
   checking.value = true;
@@ -92,6 +120,8 @@ async function check() {
   message.value = "正在检查更新…";
   try {
     update.value = await invoke<Update | undefined>("check_update");
+    resetNeeded.value = false;
+    checkFailed.value = false;
     dismissed.value = false;
     if (update.value?.phase) {
       background.value = true;
@@ -99,6 +129,7 @@ async function check() {
       received.value = Math.max(0, update.value.downloaded ?? 0);
       if (update.value.phase === "failed") {
         message.value = update.value.message || "下载失败，请重新检查升级。";
+        resetNeeded.value = true;
         update.value = undefined;
         background.value = false;
         return;
@@ -107,6 +138,7 @@ async function check() {
     }
     message.value = update.value ? "" : "未发现可用更新。";
   } catch (error) {
+    checkFailed.value = true;
     message.value = typeof error === "string" ? error : "检查失败，请稍后重试。";
   } finally {
     checking.value = false;
@@ -146,7 +178,7 @@ async function install() {
       <strong>设置 · 软件更新</strong>
       <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
       <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
-      <button class="primary check-upgrade" :disabled="checking || downloading || info?.supported === false" @click="check">检查升级</button>
+      <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
     </template>
     <template v-if="update">
       <strong>发现新版 {{ update.tag }}</strong>
@@ -159,7 +191,11 @@ async function install() {
       <p v-else>{{ mb(update.size) }} MB · 下载并校验后将打开安装包。</p>
     </template>
     <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
-    <div v-if="update && !downloading">
+    <button v-if="background || resetNeeded || resetting || (expanded && info?.canReset && checkFailed)"
+      class="secondary" :disabled="checking || resetting || finishing" @click="resetUpdate">
+      {{ resetting ? "正在重置…" : "重置升级" }}
+    </button>
+    <div v-if="update && !downloading && !resetting">
       <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
       <button class="primary" :disabled="downloading || checking" @click="install">
         {{ update.phase ? "重新检查升级" : "下载并升级" }}
