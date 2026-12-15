@@ -241,6 +241,19 @@ Release 为每个 APK 生成配套的 .apk.blocks 文件。客户端用内容边
 
 Android 根据需要传输的字节数选择 4 至 8 个线程，按约 1 MiB 一片动态领取任务，最多 128 片。弹窗显示网络速度、活跃请求数和复用比例。单段读取超时或持续低速时从已写入位置重试，最多尝试三次。
 
+#### Android 自动选线
+
+客户端使用 [dlght 2.0.28](https://pypi.org/project/dlght/2.0.28/) 的 ghfast、ghproxy、llkk 三个节点。开始下载时并发请求 GitHub、三个第三方节点及已配置的自有镜像。每条线路读取 APK 前 64 KiB，检查 206、Content-Range 和 ZIP 文件头，优先用最早完成的线路，失败后尝试下一条并保留 GitHub 兜底。测速最多等待 3 秒。第三方会看到客户端 IP 和公开版本路径。签名跳转地址不会拼接给代理。版本清单和摘要仍从 GitHub 获取，安装前校验完整 APK。
+
+在仓库根目录执行以下命令可重新生成节点列表，不需要在手机安装 Python。
+
+```sh
+python3 -m pip download --no-deps --only-binary=:all: --python-version 3.13 dlght==2.0.28
+src=crates/mobile-permissions/android/src/main/java/com/qiphon/autobackup/permissions
+python3 scripts/dlght_nodes.py dlght-2.0.28-py3-none-any.whl > /tmp/DlghtNodes.kt && mv /tmp/DlghtNodes.kt "$src/"
+kotlinc "$src/DlghtNodes.kt" "$src/UpdateRoutes.kt" tests/UpdateRoutesTest.kt -include-runtime -d /tmp/routes.jar && java -jar /tmp/routes.jar
+```
+
 #### 可选 Cloudflare 下载节点
 
-在仓库根目录执行 `node workers/updates/test.mjs`，然后执行 `npx wrangler deploy --config workers/updates/wrangler.jsonc`。部署成功后将 HTTPS 根地址写入 GitHub Actions 仓库变量 `AUTOBACKUP_UPDATE_MIRROR` 并重新构建 Android。留空则直连 GitHub。节点只代理公开发布的 Android APK 范围请求及分块索引，版本信息与 SHA-256 仍由 GitHub 提供。节点请求失败时回退 GitHub。实际速度取决于网络线路。
+在仓库根目录执行 `node workers/updates/test.mjs`，然后执行 `npx wrangler deploy --config workers/updates/wrangler.jsonc`。部署成功后将 HTTPS 根地址写入 GitHub Actions 仓库变量 `AUTOBACKUP_UPDATE_MIRROR` 并重新构建 Android。留空则仅使用 GitHub 和 dlght 候选节点。节点只代理公开发布的 Android APK 范围请求及分块索引，版本信息与 SHA-256 仍由 GitHub 提供。节点请求失败时回退 GitHub。实际速度取决于网络线路。

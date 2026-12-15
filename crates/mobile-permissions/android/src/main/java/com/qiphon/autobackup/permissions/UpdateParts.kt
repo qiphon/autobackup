@@ -12,6 +12,7 @@ import javax.net.ssl.HttpsURLConnection
  * UpdateDownload verifies the ordered stream against the release SHA-256 before installation. */
 class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, params) {
     internal class Stats {
+        @Volatile var routes: UpdateRoutes? = null
         val active = java.util.concurrent.atomic.AtomicInteger()
         val bytes = java.util.concurrent.atomic.AtomicLong()
     }
@@ -25,20 +26,26 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
         }
     }
 
-    private fun request(source: String, first: Long, last: Long, size: Long): HttpsURLConnection {
+    private fun request(source: String, first: Long, last: Long, size: Long, probe: Boolean = false): HttpsURLConnection {
         var url = URL(source)
+        val originalHost = url.host
         repeat(8) {
             require(url.protocol == "https" && url.userInfo == null)
+            check(!isStopped && !Thread.currentThread().isInterrupted)
+            require(url.host == originalHost || url.host == "github.com" ||
+                url.host.endsWith(".githubusercontent.com"))
             val conn = url.openConnection() as HttpsURLConnection
             try {
                 conn.instanceFollowRedirects = false
-                conn.connectTimeout = 8000
-                conn.readTimeout = 12000
+                conn.connectTimeout = if (probe) 2000 else 8000
+                conn.readTimeout = if (probe) 2000 else 12000
+                conn.useCaches = false
                 conn.setRequestProperty("Accept-Encoding", "identity")
                 conn.setRequestProperty("Range", "bytes=$first-$last")
                 when (conn.responseCode) {
                     206 -> {
                         check(conn.getHeaderField("Content-Range") == "bytes $first-$last/$size")
+                        require(conn.getHeaderField("Content-Encoding").orEmpty().let { it.isEmpty() || it.equals("identity", true) })
                         return conn
                     }
                     301, 302, 303, 307, 308 -> url = URL(url, checkNotNull(conn.getHeaderField("Location")))
@@ -73,8 +80,22 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
         val pool = Executors.newFixedThreadPool(lanes)
         val stats = Stats()
         running[id] = stats
-        val preferred = java.util.concurrent.atomic.AtomicReference(mirror.ifEmpty { url })
+        val resolved = java.util.concurrent.ConcurrentHashMap<String, String>()
         return try {
+            val routes = if (reused == size) UpdateRoutes(url, emptyList()) else {
+                UpdateRoutes.select(url, mirror) { source ->
+                    val length = minOf(size, 65536L).toInt()
+                    val conn = request(source, 0, length - 1L, size, probe = true)
+                    try {
+                        val sample = ByteArray(length)
+                        java.io.DataInputStream(conn.inputStream).use { it.readFully(sample) }
+                        require(sample[0] == 0x50.toByte() && sample[1] == 0x4b.toByte() &&
+                            sample[2] == 3.toByte() && sample[3] == 4.toByte())
+                        resolved[source] = conn.url.toString()
+                    } finally { conn.disconnect() }
+                }
+            }
+            stats.routes = routes
             val tasks = files.mapIndexed { part, file ->
                 pool.submit<Boolean> {
                     val start = size * part / files.size
@@ -116,16 +137,17 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
                                     var failures = 0
                                     while (cursor < limit) {
                                         check(!isStopped && !Thread.currentThread().isInterrupted)
-                                        val source = preferred.get()
+                                        val source = routes.current
                                         stats.active.incrementAndGet()
                                         try {
-                                            val conn = request(source, cursor, limit - 1, size)
+                                            val conn = request(resolved[source] ?: source, cursor, limit - 1, size)
                                             try {
-                                                preferred.compareAndSet(source, conn.url.toString())
+                                                resolved[source] = conn.url.toString()
                                                 conn.inputStream.use { copy(it, limit) }
                                             } finally { conn.disconnect() }
                                         } catch (e: Exception) {
-                                            preferred.set(url)
+                                            resolved.remove(source)
+                                            routes.failed(source)
                                             failures++
                                             if (failures >= 3 || isStopped) throw e
                                         } finally { stats.active.decrementAndGet() }

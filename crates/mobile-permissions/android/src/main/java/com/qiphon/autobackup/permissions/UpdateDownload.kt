@@ -94,6 +94,7 @@ internal class UpdateDownload(private val context: Context) {
             val reused = File(context.cacheDir, "updates/$uuid/reused").takeIf { it.isFile }?.readText()?.toLongOrNull() ?: 0L
             result.put("reused", reused)
             UpdateParts.running[uuid]?.let {
+                result.put("route", it.routes?.current?.let { source -> Uri.parse(source).host } ?: "测速中")
                 result.put("active", it.active.get())
                 result.put("networkBytes", it.bytes.get())
             }

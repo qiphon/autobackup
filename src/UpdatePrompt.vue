@@ -2,18 +2,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
-type Progress = { active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
+type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
 type Update = Progress & { tag: string; build: string; size: number };
 const update = ref<Update>();
 const downloading = ref(false);
 const message = ref("");
 const received = ref(0);
 const reused = ref(0);
+const route = ref("");
 const active = ref<number>();
 const rate = ref(0);
 let sample: { at: number; bytes: number } | undefined;
 
 function measure(status: Progress) {
+  route.value = status.route ?? "";
   active.value = status.active;
   const bytes = status.networkBytes ?? status.downloaded;
   const at = performance.now();
@@ -199,6 +201,7 @@ async function install() {
       <section v-if="downloading" class="download-progress">
         <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
         <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
+        <small v-if="route">下载线路 · {{ route }}</small>
         <small v-if="active != null || rate">
           {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
           · {{ active == null ? '系统下载' : active + ' 路并发' }}
