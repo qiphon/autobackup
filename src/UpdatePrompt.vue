@@ -2,13 +2,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
-type Progress = { reused?: number; phase?: string; downloaded?: number; message?: string };
+type Progress = { active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
 type Update = Progress & { tag: string; build: string; size: number };
 const update = ref<Update>();
 const downloading = ref(false);
 const message = ref("");
 const received = ref(0);
 const reused = ref(0);
+const active = ref<number>();
+const rate = ref(0);
+let sample: { at: number; bytes: number } | undefined;
+
+function measure(status: Progress) {
+  active.value = status.active;
+  const bytes = status.networkBytes ?? status.downloaded;
+  const at = performance.now();
+  rate.value = sample && bytes != null && at > sample.at
+    ? Math.max(0, (bytes - sample.bytes) * 1000 / (at - sample.at)) : 0;
+  sample = bytes == null ? undefined : { at, bytes };
+}
 const background = ref(false);
 const percent = computed(() => update.value?.size
   ? Math.min(100, Math.floor(received.value * 100 / update.value.size)) : 0);
@@ -29,6 +41,7 @@ function stop() {
 }
 
 function watchProgress() {
+  measure({});
   downloading.value = true;
   timer = setInterval(poll, 750);
 }
@@ -45,6 +58,7 @@ async function poll() {
       stop();
       return;
     }
+    measure(status);
     reused.value = status.reused ?? 0;
     received.value = Math.max(0, Math.min(update.value.size, status.downloaded ?? 0));
     message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
@@ -185,6 +199,11 @@ async function install() {
       <section v-if="downloading" class="download-progress">
         <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
         <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
+        <small v-if="active != null || rate">
+          {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
+          · {{ active == null ? '系统下载' : active + ' 路并发' }}
+          · 复用率 {{ (100 * reused / update.size).toFixed(1) }}%
+        </small>
         <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
         <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
       </section>

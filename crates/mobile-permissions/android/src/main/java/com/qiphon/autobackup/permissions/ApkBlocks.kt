@@ -45,8 +45,12 @@ internal object ApkBlocks {
 
     fun hex(bytes: ByteArray) = java.math.BigInteger(1, bytes).toString(16).padStart(64, '0')
 
-    fun plan(url: String, size: Long, installed: File): List<Span> {
-        val map = index(url)
+    fun plan(url: String, size: Long, installed: File, mirror: String = ""): List<Span> {
+        val map = if (mirror.isEmpty()) index(url) else try {
+            index(mirror)
+        } catch (_: Exception) {
+            index(url)
+        }
         require(map.getInt("version") == 1 && map.getLong("size") == size)
         val target = map.getJSONArray("blocks")
         val local = HashMap<Pair<Int,String>,Long>()
@@ -85,6 +89,18 @@ internal object ApkBlocks {
             at += n
         }
         require(at == size)
+        // Bridge small islands only when the extra traffic stays within 1/32 of the APK.
+        var budget = size / 32
+        var i = 1
+        while (i < spans.lastIndex) {
+            val gap = spans[i].end - spans[i].start
+            if (spans[i-1].source == null && spans[i].source != null &&
+                spans[i+1].source == null && gap <= minOf(budget, 98304L)) {
+                spans[i-1] = spans[i-1].copy(end = spans[i+1].end)
+                spans.subList(i, i + 2).clear()
+                budget -= gap
+            } else i++
+        }
         // Avoid many small HTTP requests for fragmented or unrelated builds.
         require(spans.count { it.source == null } <= 64)
         require(spans.filter { it.source != null }.sumOf { it.end - it.start } >= size / 10)

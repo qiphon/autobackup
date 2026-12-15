@@ -13,6 +13,7 @@ import java.security.MessageDigest
 
 @InvokeArg
 class UpdateArgs {
+    var mirror: String = ""
     lateinit var url: String
     lateinit var digest: String
     lateinit var tag: String
@@ -24,7 +25,7 @@ class UpdateArgs {
 internal class UpdateDownload(private val context: Context) {
     private val work by lazy { WorkManager.getInstance(context) }
     private val workerId get() = prefs.getString("worker", null)?.let { UUID.fromString(it) }
-    private fun parts(uuid: UUID) = (0..3).map { File(context.cacheDir, "updates/$uuid/$it") }
+    private fun parts(uuid: UUID) = UpdateParts.files(File(context.cacheDir, "updates/$uuid"), prefs.getLong("size", 0))
 
     private val prefs = context.getSharedPreferences("update_download", Context.MODE_PRIVATE)
     private val manager by lazy { requireNotNull(context.getSystemService(DownloadManager::class.java)) }
@@ -36,7 +37,7 @@ internal class UpdateDownload(private val context: Context) {
         require(args.digest.matches(Regex("[a-fA-F0-9]{64}")) && args.size > 0)
         if ((id >= 0 || workerId != null) && status().optString("phase") != "failed") return
         val request = OneTimeWorkRequest.Builder(UpdateParts::class.java)
-            .setInputData(workDataOf("url" to args.url, "size" to args.size, "digest" to args.digest))
+            .setInputData(workDataOf("mirror" to args.mirror, "url" to args.url, "size" to args.size, "digest" to args.digest))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .build()
         check(prefs.edit().putString("worker", request.id.toString()).putString("url", args.url)
@@ -92,6 +93,10 @@ internal class UpdateDownload(private val context: Context) {
             val count = files.sumOf { it.length() }
             val reused = File(context.cacheDir, "updates/$uuid/reused").takeIf { it.isFile }?.readText()?.toLongOrNull() ?: 0L
             result.put("reused", reused)
+            UpdateParts.running[uuid]?.let {
+                result.put("active", it.active.get())
+                result.put("networkBytes", it.bytes.get())
+            }
             val phase = when (state) {
                 WorkInfo.State.SUCCEEDED -> if (count == prefs.getLong("size", 0)) "ready" else "failed"
                 WorkInfo.State.RUNNING -> "running"

@@ -11,6 +11,20 @@ import javax.net.ssl.HttpsURLConnection
 /** Each part has its own file. A retry can resume from the last persisted byte.
  * UpdateDownload verifies the ordered stream against the release SHA-256 before installation. */
 class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, params) {
+    internal class Stats {
+        val active = java.util.concurrent.atomic.AtomicInteger()
+        val bytes = java.util.concurrent.atomic.AtomicLong()
+    }
+
+    companion object {
+        internal val running = java.util.concurrent.ConcurrentHashMap<java.util.UUID, Stats>()
+
+        internal fun files(dir: File, size: Long): List<File> {
+            val count = ((size - 1) / 1048576 + 1).coerceIn(1L, 128L).toInt()
+            return List(count) { File(dir, "chunk-$it") }
+        }
+    }
+
     private fun request(source: String, first: Long, last: Long, size: Long): HttpsURLConnection {
         var url = URL(source)
         repeat(8) {
@@ -18,8 +32,8 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
             val conn = url.openConnection() as HttpsURLConnection
             try {
                 conn.instanceFollowRedirects = false
-                conn.connectTimeout = 15000
-                conn.readTimeout = 30000
+                conn.connectTimeout = 8000
+                conn.readTimeout = 12000
                 conn.setRequestProperty("Accept-Encoding", "identity")
                 conn.setRequestProperty("Range", "bytes=$first-$last")
                 when (conn.responseCode) {
@@ -46,31 +60,44 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
         val dir = File(applicationContext.cacheDir, "updates/$id")
         dir.mkdirs()
         val installed = File(applicationContext.applicationInfo.sourceDir)
+        val mirror = inputData.getString("mirror").orEmpty()
         val spans = try {
-            ApkBlocks.plan(url, size, installed)
+            ApkBlocks.plan(url, size, installed, mirror)
         } catch (_: Exception) {
             listOf(ApkBlocks.Span(0, size, null))
         }
         val reused = spans.filter { it.source != null }.sumOf { it.end - it.start }
         File(dir, "reused").writeText(reused.toString())
-        val pool = Executors.newFixedThreadPool(4)
+        val files = files(dir, size)
+        val lanes = ((size - reused) / 4194304 + 4).coerceIn(4L, 8L).toInt()
+        val pool = Executors.newFixedThreadPool(lanes)
+        val stats = Stats()
+        running[id] = stats
+        val preferred = java.util.concurrent.atomic.AtomicReference(mirror.ifEmpty { url })
         return try {
-            val tasks = (0..3).map { part ->
+            val tasks = files.mapIndexed { part, file ->
                 pool.submit<Boolean> {
-                    val start = size / 4 * part
-                    val end = if (part == 3) size else size / 4 * (part + 1)
-                    val file = File(dir, part.toString())
+                    val start = size * part / files.size
+                    val end = size * (part + 1) / files.size
+                    check(!isStopped && file.length() <= end - start)
+                    if (file.length() == end - start) return@submit true
                     java.io.RandomAccessFile(installed, "r").use { old ->
                         var cursor = start + file.length()
                         val buffer = ByteArray(65536)
                         java.io.FileOutputStream(file, true).use { out ->
                             fun copy(input: java.io.InputStream, limit: Long) {
+                                val began = System.nanoTime()
+                                val initial = cursor
                                 while (cursor < limit) {
                                     check(!isStopped && !Thread.currentThread().isInterrupted)
                                     val n = input.read(buffer, 0, minOf(limit - cursor, buffer.size.toLong()).toInt())
                                     check(n > 0)
                                     out.write(buffer, 0, n)
                                     cursor += n
+                                    stats.bytes.addAndGet(n.toLong())
+                                    val seconds = (System.nanoTime() - began) / 1_000_000_000L
+                                    if (seconds >= 8 && cursor - initial < seconds * 16384 && cursor < limit)
+                                        throw java.io.IOException("Slow range")
                                 }
                             }
                             for (span in spans) {
@@ -86,9 +113,24 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
                                         cursor += n
                                     }
                                 } else {
-                                    val conn = request(url, cursor, limit - 1, size)
-                                    try { conn.inputStream.use { copy(it, limit) } }
-                                    finally { conn.disconnect() }
+                                    var failures = 0
+                                    while (cursor < limit) {
+                                        check(!isStopped && !Thread.currentThread().isInterrupted)
+                                        val source = preferred.get()
+                                        stats.active.incrementAndGet()
+                                        try {
+                                            val conn = request(source, cursor, limit - 1, size)
+                                            try {
+                                                preferred.compareAndSet(source, conn.url.toString())
+                                                conn.inputStream.use { copy(it, limit) }
+                                            } finally { conn.disconnect() }
+                                        } catch (e: Exception) {
+                                            preferred.set(url)
+                                            failures++
+                                            if (failures >= 3 || isStopped) throw e
+                                        } finally { stats.active.decrementAndGet() }
+                                        if (cursor < limit) Thread.sleep(350L * failures)
+                                    }
                                 }
                             }
                         }
@@ -100,7 +142,7 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
             if (reused > 0) {
                 val hash = java.security.MessageDigest.getInstance("SHA-256")
                 val buf = ByteArray(131072)
-                for (i in 0..3) File(dir, i.toString()).inputStream().use { input ->
+                for (file in files) file.inputStream().use { input ->
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
@@ -115,6 +157,7 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
             Result.failure()
         } finally {
             pool.shutdownNow()
+            running.remove(id, stats)
         }
     }
 }

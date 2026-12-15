@@ -382,11 +382,15 @@ pub async fn install_update(
             "{REPOSITORY}/releases/download/{}/{}",
             update.tag, update.name
         );
+        let mirror = option_env!("AUTOBACKUP_UPDATE_MIRROR")
+            .filter(|base| base.starts_with("https://"))
+            .map(|base| format!("{}/{}/{}", base.trim_end_matches('/'), update.tag, update.name))
+            .unwrap_or_default();
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
                 "enqueueUpdate",
                 serde_json::json!({
-                    "url": url, "size": update.size, "digest": update.digest,
+                    "url": url, "mirror": mirror, "size": update.size, "digest": update.digest,
                     "tag": update.tag, "build": update.build
                 }),
             )
