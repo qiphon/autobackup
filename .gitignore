@@ -29,3 +29,11 @@ target/
 .env.*
 *.jks
 *.keystore
+
+oh_modules/
+.hvigor/
+harmony/**/build/
+harmony/local.properties
+harmony/entry/src/main/resources/rawfile/
+*.p12
+*.p7b

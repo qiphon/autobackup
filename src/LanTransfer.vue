@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const harmony = String(import.meta.env.HARMONY) === "true";
 import { invoke } from "@tauri-apps/api/core";
 import LanSharing from "./LanSharing.vue";
 import { Clipboard, Download, Radio, Send } from "@lucide/vue";
@@ -71,13 +72,13 @@ onUnmounted(() => clearInterval(timer));
   <main class="transfer">
     <header>
       <h1>局域网互传</h1>
-      <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
+      <p>{{ harmony ? "鸿蒙版可通过接收链接发送文件，暂不支持接收、自动发现和投屏。" : "让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。" }}</p>
     </header>
 
     <LanSharing :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
 
     <div class="transfer-grid">
-      <section aria-labelledby="receive-heading">
+      <section v-if="!harmony" aria-labelledby="receive-heading">
         <Radio :size="23" aria-hidden="true" />
         <h2 id="receive-heading">接收文件</h2>
         <p v-if="!invitation">开启后，把临时链接发给同一网络里的设备。</p>

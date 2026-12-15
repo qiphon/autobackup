@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const harmony = String(import.meta.env.HARMONY) === "true";
 import ScreenCast from "./ScreenCast.vue";
 import { invoke } from "@tauri-apps/api/core";
 import { onMounted, onUnmounted, ref } from "vue";
@@ -128,7 +129,7 @@ onUnmounted(() => clearInterval(timer));
         <input id="lan-name" v-model="name" :disabled="busy || snapshot?.enabled" maxlength="48"
           required placeholder="例如 Qiphon 的手机" autocomplete="off" />
         <button v-if="!snapshot?.enabled" type="button" :disabled="busy || !name.trim()" @click="saveName">保存用户名</button>
-        <button :disabled="busy" :class="{ primary: !snapshot?.enabled }">
+        <button v-if="!harmony" :disabled="busy" :class="{ primary: !snapshot?.enabled }">
           {{ snapshot?.enabled ? "关闭共享" : "开启发现与共享" }}
         </button>
       </div>

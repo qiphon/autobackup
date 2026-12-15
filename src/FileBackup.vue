@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const harmony = String(import.meta.env.HARMONY) === "true";
 import { invoke } from "@tauri-apps/api/core";
 import { Folder, FileText } from "@lucide/vue";
 import { computed, onUnmounted, ref, watch } from "vue";
@@ -303,7 +304,8 @@ function download(file: Backup) {
           </button>
         </template>
       </div>
-      <div class="automatic">
+      <p v-if="harmony">当前支持手动选择文件、照片和视频，暂不支持后台自动备份。</p>
+      <div v-else class="automatic">
         <fieldset class="choices" :disabled="changing">
           <legend>后台自动备份 · 每小时检查</legend>
           <label v-for="[mode,title] in choices.slice(2)" :key="mode">

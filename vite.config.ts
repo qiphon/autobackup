@@ -3,11 +3,13 @@ import vue from "@vitejs/plugin-vue";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
+const harmony = process.env.HARMONY_BUILD === "1";
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [vue()],
-  define: { "import.meta.env.VITE_BUILD_NUMBER": JSON.stringify(process.env.GITHUB_RUN_NUMBER || "") },
+  resolve: { alias: harmony ? { "@tauri-apps/api/core": process.cwd() + "/harmony/core.mjs" } : {} },
+  define: { "import.meta.env.HARMONY": JSON.stringify(harmony), "import.meta.env.VITE_BUILD_NUMBER": JSON.stringify(process.env.GITHUB_RUN_NUMBER || "") },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

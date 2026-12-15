@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const harmony = String(import.meta.env.HARMONY) === "true";
 import { invoke } from "@tauri-apps/api/core";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
@@ -380,7 +381,8 @@ onUnmounted(() => {
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
           <template v-if="userCode">
-            <p class="section-description">把下面的设备码填到百度授权页，完成后点击授权页可拖动的「关闭浏览器」按钮，返回 AutoBackup。</p>
+            <p v-if="harmony" class="section-description">在系统浏览器输入设备码，授权后返回 AutoBackup。</p>
+            <p v-else class="section-description">把下面的设备码填到百度授权页，完成后点击授权页可拖动的「关闭浏览器」按钮，返回 AutoBackup。</p>
             <div class="guidance">
               <strong aria-label="设备授权码">{{ userCode }}</strong>
             </div>

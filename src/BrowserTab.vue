@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const harmony = String(import.meta.env.HARMONY) === "true";
 import { invoke } from "@tauri-apps/api/core";
 import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
@@ -221,7 +222,8 @@ defineExpose({ openWindow });
         :disabled="saving" @import-bookmarks="importBookmarks" />
     </section>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <section class="download-section" aria-labelledby="browser-downloads">
+    <p v-if="harmony" class="section-description">请在系统浏览器管理下载任务。</p>
+    <section v-else class="download-section" aria-labelledby="browser-downloads">
       <h2 id="browser-downloads"><Download :size="20" aria-hidden="true" />下载<button type="button" class="secondary" @click="openFolder">打开下载目录</button></h2>
       <p v-if="actionError" class="error" role="alert">{{ actionError }}</p>
       <p v-if="!downloads.length" class="section-description">网页下载会自动保存到设备的下载目录。</p>
