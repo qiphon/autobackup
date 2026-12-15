@@ -183,6 +183,44 @@ it("接收链接、发送页、记录下载和停止接收", async () => {
   expect(invoke).toHaveBeenCalledWith("lan_download", { id: "item" });
 });
 
+it("默认用户名可在共享关闭时单独保存，并触发网盘配置备份", async () => {
+  responses.baidu_auth_status = connected;
+  responses.lan_sharing_status.name = "AutoBackup-abc123";
+  const view = await render(App);
+  await click(view, "局域网互传");
+  expect(view.get("#lan-name").element.value).toBe("AutoBackup-abc123");
+  invoke.mockClear();
+  await view.get("#lan-name").setValue("  工作手机  ");
+  responses.restore_cloud_name = ({ name }) => { responses.lan_sharing_status.name = name; };
+  await click(view, "保存用户名");
+  expect(invoke).toHaveBeenCalledWith("restore_cloud_name", { name: "工作手机" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup" });
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_start")).toBe(false);
+  expect(view.get("#lan-name").element.value).toBe("工作手机");
+  expect(view.text()).toContain("配置已备份到百度网盘");
+});
+
+it("用户名已保存到本机时仍提示网盘上传失败", async () => {
+  responses.baidu_auth_status = connected;
+  responses.backup_configuration = () => { throw "配置上传失败，请重试。"; };
+  const view = await render(App);
+  await click(view, "局域网互传");
+  await view.get("#lan-name").setValue("电脑");
+  await click(view, "保存用户名");
+  expect(view.text()).toContain("用户名已保存到本机");
+  expect(view.text()).toContain("配置上传失败");
+  expect(view.text()).not.toContain("配置已备份到百度网盘");
+});
+
+it("离线修改用户名只保存在本地", async () => {
+  const view = await render(App);
+  await click(view, "局域网互传");
+  await view.get("#lan-name").setValue("平板");
+  await click(view, "保存用户名");
+  expect(invoke).toHaveBeenCalledWith("restore_cloud_name", { name: "平板" });
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "backup_configuration")).toBe(false);
+});
+
 it("局域网保存用户名、发现设备并配对", async () => {
   const view = await render(Sharing);
   await view.get("#lan-name").setValue("手机");

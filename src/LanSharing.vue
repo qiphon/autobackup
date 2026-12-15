@@ -9,6 +9,7 @@ type Snapshot = {
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
+defineProps<{ syncStatus?: string }>();
 const emit = defineEmits<{ configurationChanged: [] }>();
 const snapshot = ref<Snapshot | null>(null);
 const name = ref("");
@@ -24,7 +25,7 @@ let timer: ReturnType<typeof setInterval> | undefined;
 async function refresh(mutation = false) {
   const fresh = await invoke<Snapshot>("lan_sharing_status");
   if (busy.value && !mutation) return;
-  if (!snapshot.value && !name.value) name.value = fresh.name ?? "";
+  if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
   snapshot.value = fresh;
   if (peer.value) peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
 }
@@ -45,6 +46,20 @@ async function run(action: () => Promise<void>) {
   }
 }
 
+function saveName() {
+  void run(async () => {
+    const value = name.value.trim();
+    if (!value || new TextEncoder().encode(value).length > 96) {
+      problem.value = "请输入有效的用户名，最多 96 字节。";
+      return;
+    }
+    await invoke("restore_cloud_name", { name: value });
+    name.value = value;
+    notice.value = "用户名已保存到本机。";
+    emit("configurationChanged");
+  });
+}
+
 function toggle() {
   void run(async () => {
     if (snapshot.value?.enabled) {
@@ -54,6 +69,7 @@ function toggle() {
       peer.value = null;
       text.value = "";
     } else {
+      name.value = name.value.trim();
       await invoke("lan_sharing_start", { name: name.value });
       if (snapshot.value?.name !== name.value.trim()) emit("configurationChanged");
     }
@@ -108,12 +124,14 @@ onUnmounted(() => clearInterval(timer));
     <form class="settings" @submit.prevent="toggle">
       <label for="lan-name">局域网用户名</label>
       <div class="controls">
-        <input id="lan-name" v-model="name" :disabled="snapshot?.enabled" maxlength="48"
+        <input id="lan-name" v-model="name" :disabled="busy || snapshot?.enabled" maxlength="48"
           required placeholder="例如 Qiphon 的手机" autocomplete="off" />
+        <button v-if="!snapshot?.enabled" type="button" :disabled="busy || !name.trim()" @click="saveName">保存用户名</button>
         <button :disabled="busy" :class="{ primary: !snapshot?.enabled }">
           {{ snapshot?.enabled ? "关闭共享" : "开启发现与共享" }}
         </button>
       </div>
+      <small role="status">{{ syncStatus || "用户名会随配置备份到百度网盘。" }}</small>
     </form>
 
     <template v-if="snapshot?.enabled">

@@ -12,7 +12,7 @@ import LanTransfer from "./LanTransfer.vue";
 import { Settings, Images, HardDrive, Network, Globe } from "@lucide/vue";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
-import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowUpRight, Check, CircleAlert, CloudUpload,
   Image, KeyRound, LoaderCircle, LockKeyhole, Video,
@@ -55,6 +55,19 @@ const backupRunning = ref(false);
 const backupPath = ref("");
 const backupError = ref("");
 let backupRequested = false;
+const lanBackupRequested = ref(false);
+function backupLanName() {
+  lanBackupRequested.value = status.value === "connected";
+  void backupConfiguration();
+}
+const lanSyncStatus = computed(() => {
+  if (status.value !== "connected") return "连接百度网盘后，可通过「备份配置」保存用户名。";
+  if (!lanBackupRequested.value) return "保存用户名时会自动备份配置到百度网盘。";
+  if (backupRunning.value) return "正在备份配置到百度网盘…";
+  if (backupError.value) return backupError.value;
+  if (backupPath.value) return "配置已备份到百度网盘。";
+  return "保存用户名时会自动备份配置到百度网盘。";
+});
 
 const includeBookmarks = ref(false);
 async function manualBackup() {
@@ -98,6 +111,7 @@ watch(status, (next) => {
   if (next === "connected") {
     if (!restoringConnection) void backupConfiguration();
   } else {
+    lanBackupRequested.value = false;
     backupRequested = false;
     backupPath.value = "";
     backupError.value = "";
@@ -287,7 +301,7 @@ onUnmounted(() => {
         <button data-variant="primary" @click="settingsOpen = true">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
       </section>
     </template>
-    <LanTransfer v-if="page === 'lan'" @configuration-changed="backupConfiguration" />
+    <LanTransfer v-if="page === 'lan'" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
     <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
@@ -391,6 +405,7 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
+            <small>配置包含已保存的局域网用户名。</small>
             <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
               本次备份包含浏览器书签</label>
             <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>
