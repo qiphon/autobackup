@@ -977,3 +977,25 @@ it("退出弹窗可通过返回取消，仅明确确认时退出", async () => {
   await click(view,"确认退出");
   expect(invoke).toHaveBeenCalledWith("plugin:app|exit",{code:0});
 });
+
+it("MP3 自动播放被拦截时允许手动播放，不重新请求链接", async () => {
+  const play = vi.spyOn(HTMLMediaElement.prototype,"play")
+    .mockRejectedValueOnce(new DOMException("blocked","NotAllowedError"))
+    .mockResolvedValue(undefined);
+  try {
+    responses.baidu_auth_status = connected;
+    responses.drive_list = {items:[{id:"7",name:"歌曲.Mp3 ",size:12345}],more:false};
+    responses.drive_preview = {ticket:"mp3",url:"http://127.0.0.1:49123/mp3"};
+    const view = await render(App);
+    await click(view,"网盘");
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+    expect(view.get("audio").attributes("src")).toBe(responses.drive_preview.url);
+    expect(play).toHaveBeenCalledTimes(1);
+    await click(view,"播放音频");
+    expect(play).toHaveBeenCalledTimes(2);
+    await view.get("audio").trigger("playing");
+    expect(view.text()).not.toContain("播放音频");
+    expect(invoke.mock.calls.filter(([cmd])=>cmd==="drive_preview")).toHaveLength(1);
+  } finally { play.mockRestore(); }
+});

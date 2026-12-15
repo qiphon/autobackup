@@ -112,6 +112,7 @@ pub struct Preview {
 }
 
 fn media_type(path: &str) -> Option<&'static str> {
+    let path = path.trim_end();
     Some(
         match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "jpg" | "jpeg" => "image/jpeg",
@@ -298,6 +299,7 @@ mod tests {
     use super::*;
     #[test]
     fn audio_mime_types() {
+        assert_eq!(media_type("/song.Mp3 "), Some("audio/mpeg"));
         assert_eq!(media_type("/song.MP3"), Some("audio/mpeg"));
         assert_eq!(media_type("/music/track.m4a"), Some("audio/mp4"));
         assert_eq!(media_type("/a.flac"), Some("audio/flac"));

@@ -16,6 +16,7 @@ const dialog = ref<HTMLDivElement>();
 const speed = ref(1);
 const failure = ref("");
 const buffering = ref(false);
+const manualPlay = ref(false);
 const pending = ref<Entry>();
 const currentFile = computed(() => preview.value?.file ?? pending.value);
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -27,7 +28,7 @@ let disposed = false;
 function kind(file: Entry) {
   if (file.folder) return "folder";
   if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) return "photo";
-  if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name)) return "audio";
+  if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) return "audio";
   return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name) ? "video" : "file";
 }
 function playable(file: Entry) {
@@ -68,7 +69,25 @@ function ready() {
   clearTimeout(timer);
   buffering.value = false;
 }
+async function playAudio() {
+  const player = media.value;
+  if (!player || !preview.value || kind(preview.value.file) !== "audio") return;
+  manualPlay.value = false;
+  buffer();
+  try {
+    await player.play();
+  } catch (error) {
+    if (media.value !== player || !preview.value) return;
+    if (error instanceof DOMException && error.name === "NotSupportedError") {
+      fail("设备不支持此音频或链接已失效，请重试或下载原文件。");
+      return;
+    }
+    ready();
+    manualPlay.value = true;
+  }
+}
 function close() {
+  manualPlay.value = false;
   attempt++;
   ready();
   if (preview.value?.ticket) release(preview.value.ticket);
@@ -117,6 +136,9 @@ async function open(file: Entry, retry = false) {
       preview.value = { ticket, url, file };
       pending.value = undefined;
       if (playable(file)) buffer();
+      if (kind(file) === "audio") {
+        void nextTick(() => { if (current === attempt) void playAudio(); });
+      }
     } catch (error) { release(ticket); throw error; }
   } catch (error) {
     if (current === attempt) fail(String(error));
@@ -169,10 +191,11 @@ onUnmounted(() => { disposed = true; close(); });
       <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
       <template v-else>
         <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" ref="media"
-          controls autoplay playsinline preload="auto" :src="preview.url"
-          @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready"
+          controls :autoplay="kind(preview.file) === 'video'" playsinline preload="auto" :src="preview.url"
+          @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false"
           @error="fail('媒体加载失败，可能是网络中断、链接失效或设备不支持此编码。')" />
-        <p v-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
+        <button v-if="manualPlay" class="primary" @click="playAudio">播放音频</button>
+        <p v-else-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
       </template>
       <footer>
         <label v-if="preview && playable(preview.file)">倍速
