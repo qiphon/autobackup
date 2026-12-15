@@ -48,7 +48,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     override var prefersStatusBarHidden: Bool { true }
 
     static func bookmarks(_ action: String = "list", _ address: String = "", _ title: String = "",
-                          _ imported: [[String:String]] = []) -> [[String:String]] {
+                          _ imported: [[String:String]] = [], _ category: String = "") -> [[String:String]] {
         let key = "browser.bookmarks"
         let prefs = UserDefaults.standard
         var items = prefs.array(forKey: key) as? [[String:String]] ??
@@ -58,9 +58,10 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             if action == "remove" { items.remove(at: index) }
             else if action == "rename" || (action == "add" && items[index]["title"] == "") {
                 items[index]["title"] = title
+                if action == "rename" { items[index]["category"] = category }
             }
         } else if action == "add" {
-            items.insert(["url":address, "title":title], at: 0)
+            items.insert(["url":address, "title":title, "category":category], at: 0)
         }
         if action == "merge" {
             var seen = Set(items.compactMap { $0["url"] })
@@ -72,20 +73,34 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         return items
     }
 
+    private func confirmRemoval(_ url: String, _ label: String) {
+        let alert = UIAlertController(title: "删除书签？", message: label, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "删除", style: .destructive) { _ in
+            _ = Self.bookmarks("remove", url)
+        })
+        present(alert, animated: true)
+    }
+
     private func editBookmark(_ url: URL, _ existing: String?) {
         let editor = UIAlertController(title: existing == nil ? "添加书签" : "编辑书签", message: url.host, preferredStyle: .alert)
         editor.addTextField { field in
-            field.text = existing?.isEmpty == false ? existing : self.web.title ?? url.host
+            field.text = existing?.isEmpty == false ? existing : (existing == nil ? self.web.title ?? url.host : url.host)
             field.clearButtonMode = .always
+        }
+        editor.addTextField { field in
+            field.placeholder = "自定义分类（留空为未分类）"
+            field.text = Self.bookmarks().first { $0["url"] == url.absoluteString }?["category"]
         }
         editor.addAction(UIAlertAction(title: "保存", style: .default) { [weak editor] _ in
             let text = editor?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let group = editor?.textFields?.last?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             _ = Self.bookmarks(existing == nil ? "add" : "rename", url.absoluteString,
-                               String((text.isEmpty ? (url.host ?? "") : text).prefix(120)))
+                               String((text.isEmpty ? (url.host ?? "") : text).prefix(120)), [], String(group.unicodeScalars.prefix(32)))
         })
         if existing != nil {
             editor.addAction(UIAlertAction(title: "删除书签", style: .destructive) { _ in
-                _ = Self.bookmarks("remove", url.absoluteString)
+                self.confirmRemoval(url.absoluteString, existing ?? url.absoluteString)
             })
         }
         editor.addAction(UIAlertAction(title: "取消", style: .cancel))
@@ -137,8 +152,16 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             for item in Self.bookmarks() {
                 guard let value = item["url"], let url = URL(string:value) else { continue }
                 let name = item["title"] ?? ""
-                let label = name.isEmpty ? value : name + " · " + (url.host ?? "")
-                list.addAction(UIAlertAction(title: label, style: .default) { _ in self.web.load(URLRequest(url: url)) })
+                let group = item["category"] ?? ""
+                let label = (group.isEmpty ? "" : "[\(group)] ") + (name.isEmpty ? value : name)
+                list.addAction(UIAlertAction(title: label, style: .default) { _ in
+                    let menu = UIAlertController(title: label, message: value, preferredStyle: .alert)
+                    menu.addAction(UIAlertAction(title: "打开", style: .default) { _ in self.web.load(URLRequest(url: url)) })
+                    menu.addAction(UIAlertAction(title: "编辑书签", style: .default) { _ in self.editBookmark(url, name) })
+                    menu.addAction(UIAlertAction(title: "删除书签", style: .destructive) { _ in self.confirmRemoval(value, label) })
+                    menu.addAction(UIAlertAction(title: "取消", style: .cancel))
+                    self.present(menu, animated: true)
+                })
             }
             list.addAction(UIAlertAction(title: "关闭", style: .cancel))
             self.present(list, animated: true)

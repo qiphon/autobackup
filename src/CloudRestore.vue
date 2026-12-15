@@ -92,7 +92,7 @@ async function restore(){
   <div v-if="preview" class="preview">
     <strong>备份 {{selected}}</strong>
     <p v-if="!bookmarksOnly">局域网用户名：{{preview.lan_display_name || "保持不变"}}</p>
-    <p>书签：{{preview.bookmarks?.length || 0}} 条，合并时保留本机已有名称。</p>
+    <p>书签：{{preview.bookmarks?.length || 0}} 条，相同网址保留本机的名称和分类。</p>
     <div class="row" v-if="(!bookmarksOnly && preview.lan_display_name) || preview.bookmarks?.length">
       <button class="secondary" :disabled="busy" @click="preview=undefined">取消</button>
       <button class="primary" :disabled="busy || disabled" @click="restore">{{ bookmarksOnly ? "确认导入书签" : "确认恢复" }}</button>

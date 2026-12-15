@@ -50,12 +50,18 @@ async function refresh() {
 }
 const bookmarks = ref<Bookmark[]>([]);
 const query = ref("");
+const selected = ref<string | null>(null);
+const categories = computed(() => [...new Set(bookmarks.value.map(b => b.category || ""))].sort());
+const newCategory = ref("");
+const draftCategory = ref("");
+const removing = ref("");
 const editing = ref("");
 const draft = ref("");
 const saving = ref(false);
 const notice = ref("");
 const filtered = computed(() => bookmarks.value.filter(b =>
-  (b.title + " " + b.url).toLowerCase().includes(query.value.trim().toLowerCase())));
+  (selected.value === null || (b.category || "") === selected.value) &&
+  (b.title + " " + b.url + " " + (b.category || "")).toLowerCase().includes(query.value.trim().toLowerCase())));
 function host(url: string) { return new URL(url).host; }
 let revision = 0;
 async function edit(action = "list", value = "", imported: Bookmark[] = []) {
@@ -77,11 +83,18 @@ async function edit(action = "list", value = "", imported: Bookmark[] = []) {
       title = draft.value.trim();
       if (!title) { error.value = "请输入书签名称。"; return; }
     }
-    const result = await updateBookmarks(action,value,title,imported);
+    const category = action === "rename" ? draftCategory.value : newCategory.value;
+    const result = await updateBookmarks(action,value,title,imported,category);
     if (current !== revision) return;
     if (action === "merge") notice.value = "已导入 " + (result.length - bookmarks.value.length) + " 条新书签，已有书签保留。";
     bookmarks.value = result;
-    if (action !== "list") editing.value = "";
+    if (action !== "list") {
+      editing.value = removing.value = "";
+      if (action === "add" || action === "rename" || action === "merge") selected.value = null;
+      if (action === "remove") notice.value = "书签已删除。";
+      if (action === "add") newCategory.value = "";
+    }
+    if (selected.value !== null && !categories.value.includes(selected.value)) selected.value = null;
   } catch { error.value = "无法保存或读取书签，请检查网址。"; }
   finally { if (current === revision) saving.value = false; }
 }
@@ -154,24 +167,53 @@ defineExpose({ openWindow });
           <BookmarkPlus :size="17" />添加书签
         </button>
       </h2>
+      <div class="category-entry">
+        <input v-model="newCategory" maxlength="32" aria-label="新书签分类" placeholder="新书签分类（选填）" />
+        <select v-if="categories.some(Boolean)" aria-label="选择新书签分类" :value="newCategory"
+          @change="newCategory = ($event.target as HTMLSelectElement).value">
+          <option value="">未分类</option>
+          <option v-for="group in categories.filter(Boolean)" :key="group">{{ group }}</option>
+          <option v-if="newCategory && !categories.includes(newCategory)" :value="newCategory">新分类</option>
+        </select>
+      </div>
+      <div v-if="categories.some(Boolean)" class="groups" aria-label="按分类筛选">
+        <button :aria-pressed="selected === null" @click="selected = null">全部</button>
+        <button v-for="group in categories" :key="group" :aria-pressed="selected === group"
+          @click="selected = group">{{ group || "未分类" }}</button>
+      </div>
       <label v-if="bookmarks.length" class="filter"><Search :size="17" />
-        <input v-model="query" type="search" placeholder="搜索名称或网址" aria-label="搜索书签" />
+        <input v-model="query" type="search" placeholder="搜索名称、网址或分类" aria-label="搜索书签" />
       </label>
       <p v-if="!bookmarks.length" class="empty">收藏常用网站，下次一点就能打开。<br>也可在手机悬浮菜单中收藏当前页。</p>
       <p v-else-if="!filtered.length" class="empty">没有匹配的书签</p>
       <div class="bookmark" v-for="b in filtered" :key="b.url">
-        <template v-if="editing === b.url">
+        <template v-if="removing === b.url">
+          <strong>删除「{{ b.title || host(b.url) }}」？</strong>
+          <button :disabled="saving" @click="removing = ''">取消</button>
+          <button class="remove" :disabled="saving" @click="edit('remove', b.url)">确认删除</button>
+        </template>
+        <template v-else-if="editing === b.url">
+          <div class="edit-fields">
           <input class="rename" aria-label="书签名称" v-model="draft" maxlength="120" @keydown.enter.prevent="edit('rename', b.url)" @keydown.esc="editing = ''" />
-          <button class="save" :disabled="saving || !draft.trim()" @click="edit('rename', b.url)">保存名称</button>
+          <select v-if="categories.some(Boolean)" aria-label="选择已有分类" :value="draftCategory"
+            @change="draftCategory = ($event.target as HTMLSelectElement).value">
+            <option value="">未分类</option>
+            <option v-for="group in categories.filter(Boolean)" :key="group">{{ group }}</option>
+            <option v-if="draftCategory && !categories.includes(draftCategory)" :value="draftCategory">新分类</option>
+          </select>
+          <input aria-label="书签分类" v-model="draftCategory" maxlength="32"
+            placeholder="输入分类，留空为未分类" @keydown.enter.prevent="edit('rename', b.url)" />
+          </div>
+          <button class="save" :disabled="saving || !draft.trim()" @click="edit('rename', b.url)">保存修改</button>
           <button @click="editing = ''">取消</button>
         </template>
         <template v-else>
           <button class="visit" :title="b.url" @click="address = b.url; open()">
             <span class="avatar" :data-letter="host(b.url).replace(/^www\./,'').charAt(0).toUpperCase()" aria-hidden="true"></span>
-            <span class="meta"><strong>{{ b.title || b.url }}</strong><small v-if="b.title">{{ host(b.url) }}</small></span>
+            <span class="meta"><strong>{{ b.title || b.url }}</strong><small v-if="b.title || b.category">{{ [b.category, b.title && host(b.url)].filter(Boolean).join(" · ") }}</small></span>
           </button>
-          <button aria-label="编辑名称" :disabled="saving" @click="editing = b.url; draft = b.title || host(b.url)"><Pencil :size="17" /><span class="sr">编辑名称</span></button>
-          <button aria-label="删除书签" :disabled="saving" @click="edit('remove', b.url)"><Trash2 :size="17" /><span class="sr">删除书签</span></button>
+          <button aria-label="编辑书签" :disabled="saving" @click="removing = ''; editing = b.url; draftCategory = b.category || ''; draft = b.title || host(b.url)"><Pencil :size="17" /><span class="sr">编辑书签</span></button>
+          <button class="remove" aria-label="删除书签" :disabled="saving" @click="editing = ''; removing = b.url"><Trash2 :size="16" />删除</button>
         </template>
       </div>
       <p v-if="notice" role="status">{{ notice }}</p>
@@ -215,6 +257,17 @@ h1 svg, h2 svg { color: var(--primary); }
 .bookmark { display: grid; grid-template-columns: minmax(0,1fr) auto auto; align-items: center; padding-block: 8px; border-bottom: 1px solid var(--border); }
 .bookmark button { background: transparent; border: 0; box-shadow: none; padding: 8px; min-width: 44px; color: var(--muted-foreground); }
 .bookmark button:hover { background: var(--muted); }
+.category-entry { display: flex; gap: 8px; margin-bottom: 10px; }
+.category-entry input { flex: 1; min-width: 0; }
+select { max-width: 100%; min-width: 0; background: var(--background); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; }
+.category-entry select { max-width: 40%; }
+.groups { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 12px; }
+.groups button { padding: 6px 12px; border-radius: 99px; background: var(--muted); color: var(--foreground); overflow-wrap: anywhere; }
+.groups [aria-pressed=true] { background: var(--primary); color: var(--primary-foreground); }
+.edit-fields { display: grid; gap: 6px; min-width: 0; }
+.edit-fields input { min-width: 0; width: 100%; }
+.bookmark strong { overflow-wrap: anywhere; }
+.bookmark .remove { color: var(--destructive); }
 .bookmark .visit { text-align: left; justify-content: flex-start; padding-left: 0; color: var(--foreground); gap: 12px; }
 .avatar { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: var(--accent); color: var(--accent-foreground); font-size: 17px; }
 .avatar::before { content: attr(data-letter); }

@@ -443,12 +443,14 @@ pub async fn open_download_folder(app: AppHandle) -> Result<(), String> {
 
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct Bookmark {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
     pub url: String,
     pub title: String,
 }
 
 pub fn validate_bookmarks(items: &[Bookmark]) -> Result<(), String> {
-    if items.iter().any(|b| b.title.chars().count() > 120 ||
+    if items.iter().any(|b| b.title.chars().count() > 120 || b.category.chars().count() > 32 ||
         !Url::parse(&b.url).ok().is_some_and(|url| allowed_url(&url))) {
         return Err("书签包含无效网址或标题。".into());
     }
@@ -457,7 +459,7 @@ pub fn validate_bookmarks(items: &[Bookmark]) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn browser_bookmarks(
-    app: AppHandle, action: String, address: String, title: String, imported: Vec<Bookmark>,
+    app: AppHandle, action: String, address: String, title: String, imported: Vec<Bookmark>, category: Option<String>,
 ) -> Result<Option<Vec<Bookmark>>, String> {
     #[cfg(mobile)]
     {
@@ -466,12 +468,14 @@ pub async fn browser_bookmarks(
                 && !Url::parse(&address).ok().is_some_and(|url| allowed_url(&url))) {
             return Err("无效的书签网址。".into());
         }
+        let category = category.unwrap_or_default();
+        if category.chars().count() > 32 { return Err("分类名称过长。".into()); }
         validate_bookmarks(&imported)?;
         #[derive(serde::Deserialize)]
         struct Bookmarks { items: Vec<Bookmark> }
         let data: Bookmarks = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async("browserBookmarks", serde_json::json!({
-                "action":action,"address":address,"title":title,
+                "action":action,"category":category,"address":address,"title":title,
                 "imported":serde_json::json!(imported).to_string()
             }))
             .await.map_err(|_| "无法读写书签。".to_owned())?;
@@ -479,7 +483,7 @@ pub async fn browser_bookmarks(
     }
     #[cfg(not(mobile))]
     {
-        let _ = (app, action, address, title, imported);
+        let _ = (app, action, address, title, imported, category);
         Ok(None)
     }
 }

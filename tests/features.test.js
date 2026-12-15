@@ -692,16 +692,21 @@ it("浏览器书签保存、再次访问和删除", async () => {
   await click(view,"添加书签");
   await click(view,"https://example.org/");
   expect(invoke).toHaveBeenCalledWith("open_browser",{address:"https://example.org/"});
-  await click(view,"删除书签");
+  await click(view,"删除");
+  await click(view,"取消");
+  expect(view.find(".bookmark").exists()).toBe(true);
+  await click(view,"删除");
+  await click(view,"确认删除");
+  expect(JSON.parse(localStorage.getItem("browser.bookmarks"))).toEqual([]);
   expect(view.find(".bookmark").exists()).toBe(false);
 });
 
 it("旧书签可改名，重新打开和重复收藏时保留名称", async () => {
   localStorage.setItem("browser.bookmarks",JSON.stringify(["https://example.org/"]));
   const view = await render(Browser);
-  await click(view,"编辑名称");
+  await click(view,"编辑书签");
   await view.get(".bookmark input").setValue("工作资料");
-  await click(view,"保存名称");
+  await click(view,"保存修改");
   const next = await render(Browser);
   await next.get("#browser-address").setValue("example.org");
   await click(next,"添加书签");
@@ -1036,4 +1041,36 @@ it("MP3 自动播放被拦截时允许手动播放，不重新请求链接", asy
     expect(view.text()).not.toContain("播放音频");
     expect(invoke.mock.calls.filter(([cmd])=>cmd==="drive_preview")).toHaveLength(1);
   } finally { play.mockRestore(); }
+});
+
+it("自定义书签分类支持新增、筛选、修改、清空和重新加载", async () => {
+  localStorage.setItem("browser.bookmarks", JSON.stringify(["https://old.example/"]));
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("example.org");
+  await view.get('[aria-label="新书签分类"]').setValue("  工作  ");
+  await click(view, "添加书签");
+  await click(view, "未分类");
+  expect(view.findAll(".bookmark")).toHaveLength(1);
+  expect(view.get(".bookmark").text()).toContain("old.example");
+  await click(view, "工作");
+  await click(view, "编辑书签");
+  await view.get('[aria-label="书签分类"]').setValue("资料");
+  await click(view, "保存修改");
+  const next = await render(Browser);
+  await click(next, "资料");
+  expect(next.findAll(".bookmark")).toHaveLength(1);
+  await click(next, "编辑书签");
+  await next.get('[aria-label="选择已有分类"]').setValue("");
+  await click(next, "保存修改");
+  expect(next.find(".groups").exists()).toBe(false);
+  expect(next.findAll(".bookmark")).toHaveLength(2);
+});
+
+it("网盘导入保留本机分类并恢复新网址分类", async () => {
+  const { updateBookmarks } = await import("../src/bookmarks");
+  const url = "https://example.org/";
+  await updateBookmarks("add", url, "首页", [], "本机");
+  const extra = {url:"https://example.org/docs",title:"文档",category:"资料"};
+  expect(await updateBookmarks("merge", "", "", [{url,title:"旧",category:"云端"},extra]))
+    .toEqual([{url,title:"首页",category:"本机"}, extra]);
 });

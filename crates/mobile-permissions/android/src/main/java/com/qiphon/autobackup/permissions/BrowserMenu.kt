@@ -13,44 +13,46 @@ import app.tauri.annotation.InvokeArg
 
 @InvokeArg
 class BookmarkArgs {
+    var category: String = ""
     lateinit var action: String
     lateinit var address: String
     lateinit var title: String
     lateinit var imported: String
 }
 
-internal data class Bookmark(val url: String, val title: String)
+internal data class Bookmark(val url: String, val title: String, val category: String)
 
 internal object Bookmarks {
     fun json(items: List<Bookmark>) = org.json.JSONArray().apply {
-        for (item in items) put(org.json.JSONObject().put("url", item.url).put("title", item.title))
+        for (item in items) put(org.json.JSONObject().put("url", item.url).put("title", item.title).put("category", item.category))
     }
 
     fun edit(host: Activity, action: String = "list", address: String = "", title: String = "",
-             imported: String = "[]"): List<Bookmark> {
+             imported: String = "[]", category: String = ""): List<Bookmark> {
         val prefs = host.getSharedPreferences("browser", 0)
         val list = org.json.JSONArray(prefs.getString("items", null) ?: prefs.getString("urls", "[]") ?: "[]")
         val items = linkedMapOf<String, Bookmark>()
-        fun add(url: String, name: String) {
+        fun add(url: String, name: String, group: String) {
             val uri = Uri.parse(url)
             if (uri.scheme in listOf("https","http") && !uri.host.isNullOrBlank() && uri.userInfo == null && url !in items) {
-                items[url] = Bookmark(url, name.trim().take(120))
+                items[url] = Bookmark(url, name.trim().take(120), group.trim().take(32))
             }
         }
-        if (action == "add") add(address, title)
+        if (action == "add") add(address, title, category)
         for (i in 0 until list.length()) {
             val obj = list.optJSONObject(i)
             val url = obj?.getString("url") ?: list.getString(i)
             if (action == "remove" && address == url) continue
             val name = if (action == "rename" && address == url) title else obj?.optString("title").orEmpty()
-            if (action == "add" && address == url && !name.isBlank()) items.remove(url)
-            add(url, name)
+            val group = if (action == "rename" && address == url) category else obj?.optString("category").orEmpty()
+            if (action == "add" && address == url) items.remove(url)
+            add(url, name, group)
         }
         if (action == "merge") {
             val extra = org.json.JSONArray(imported)
             for (i in 0 until extra.length()) {
                 val obj = extra.getJSONObject(i)
-                add(obj.getString("url"), obj.getString("title"))
+                add(obj.getString("url"), obj.getString("title"), obj.optString("category"))
             }
         }
         val result = items.values.toList()
@@ -186,6 +188,15 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         val detailColor = if (night) Color.parseColor("#B0C5BD") else Color.DKGRAY
         val accent = if (night) Color.parseColor("#92E5C2") else green
         val badge = if (night) Color.parseColor("#20483D") else Color.parseColor("#DEF3E6")
+        fun confirmRemoval(url: String, label: String, done: () -> Unit) {
+            android.app.AlertDialog.Builder(host, dialogTheme)
+                .setTitle("删除书签？").setMessage(label)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除") { _, _ ->
+                    Bookmarks.edit(host, "remove", url)
+                    done()
+                }.show()
+        }
         fun nameDialog(url: String, initial: String, adding: Boolean) {
             val input = EditText(host).apply {
                 setText(initial)
@@ -197,23 +208,36 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 setHintTextColor(detailColor)
                 backgroundTintList = android.content.res.ColorStateList.valueOf(accent)
             }
+            val savedItems = Bookmarks.edit(host)
+            val group = AutoCompleteTextView(host).apply {
+                hint = "自定义分类（留空为未分类）"
+                setSingleLine(true)
+                filters = arrayOf(android.text.InputFilter.LengthFilter(32))
+                setTextColor(titleColor)
+                setHintTextColor(detailColor)
+                val names = savedItems.map { it.category }.filter { it.isNotBlank() }.distinct()
+                setAdapter(ArrayAdapter(host, android.R.layout.simple_dropdown_item_1line, names))
+                setText(savedItems.find { it.url == url }?.category.orEmpty(), false)
+                setOnClickListener { showDropDown() }
+            }
             val builder = android.app.AlertDialog.Builder(host, dialogTheme)
                 .setTitle(if (adding) "添加书签" else "编辑书签")
                 .setMessage(Uri.parse(url).host)
                 .setView(LinearLayout(host).apply {
                     setPadding(dp(20), dp(8), dp(20), 0)
+                    orientation = LinearLayout.VERTICAL
                     addView(input, LinearLayout.LayoutParams(-1, -2))
+                    addView(group, LinearLayout.LayoutParams(-1, -2))
                 })
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存") { _, _ ->
                     val title = input.text.toString().trim().ifBlank { initial }
-                    val items = Bookmarks.edit(host, if (adding) "add" else "rename", url, title)
+                    val items = Bookmarks.edit(host, if (adding) "add" else "rename", url, title, category = group.text.toString())
                     sheet.dismiss()
                     Toast.makeText(host, if (items.any { it.url == url }) "书签已保存" else "此页面无法收藏", Toast.LENGTH_SHORT).show()
                 }
             if (!adding) builder.setNeutralButton("删除书签") { _, _ ->
-                Bookmarks.edit(host, "remove", url)
-                sheet.dismiss()
+                confirmRemoval(url, initial) { sheet.dismiss() }
             }
             builder.show()
         }
@@ -230,52 +254,66 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 text = "暂无书签，在菜单中选择「收藏当前页」即可添加。"
                 setPadding(dp(8), dp(16), dp(8), dp(16))
             })
-            for (item in items) {
-                val domain = Uri.parse(item.url).host ?: item.url
-                val name = item.title.ifBlank { domain }
-                val row = LinearLayout(host).apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(4), dp(10), dp(4), dp(10))
-                    setOnClickListener {
-                        dialog.dismiss()
-                        address.setText(item.url)
-                        go()
+            for ((category, entries) in items.groupBy { it.category }) {
+                list.addView(TextView(host).apply {
+                    text = category.ifBlank { "未分类" } + " · " + entries.size
+                    setTextColor(detailColor)
+                    setPadding(dp(4), dp(12), 0, dp(4))
+                })
+                for (item in entries) {
+                    val domain = Uri.parse(item.url).host ?: item.url
+                    val name = item.title.ifBlank { domain }
+                    val row = LinearLayout(host).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        setOnClickListener {
+                            dialog.dismiss()
+                            address.setText(item.url)
+                            go()
+                        }
                     }
+                    row.addView(TextView(host).apply {
+                        text = domain.removePrefix("www.").take(1).uppercase()
+                        gravity = Gravity.CENTER
+                        setTextColor(accent)
+                        textSize = 18f
+                        background = tile(badge, 14)
+                    }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                    row.addView(LinearLayout(host).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), 0, dp(4), 0)
+                        addView(TextView(host).apply {
+                            text = name
+                            textSize = 16f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                            setTextColor(titleColor)
+                            maxLines = 2
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        })
+                        addView(TextView(host).apply {
+                            text = domain
+                            textSize = 12f
+                            setTextColor(detailColor)
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        })
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    row.addView(action("编辑") {
+                        dialog.dismiss()
+                        nameDialog(item.url, name, false)
+                    }.apply {
+                        setTextColor(accent)
+                        background = tile(badge, 14)
+                    }, LinearLayout.LayoutParams(dp(52), dp(44)))
+                    row.addView(action("删除") {
+                        confirmRemoval(item.url, name) {
+                            dialog.dismiss()
+                            showBookmarks()
+                        }
+                    }.apply { background = tile(Color.TRANSPARENT, 14); setTextColor(if (night) Color.rgb(255, 150, 150) else Color.rgb(180, 35, 35)) },
+                        LinearLayout.LayoutParams(dp(60), dp(44)))
+                    list.addView(row)
                 }
-                row.addView(TextView(host).apply {
-                    text = domain.removePrefix("www.").take(1).uppercase()
-                    gravity = Gravity.CENTER
-                    setTextColor(accent)
-                    textSize = 18f
-                    background = tile(badge, 14)
-                }, LinearLayout.LayoutParams(dp(40), dp(40)))
-                row.addView(LinearLayout(host).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), 0, dp(4), 0)
-                    addView(TextView(host).apply {
-                        text = name
-                        textSize = 16f
-                        setTypeface(typeface, android.graphics.Typeface.BOLD)
-                        setTextColor(titleColor)
-                        maxLines = 2
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                    })
-                    addView(TextView(host).apply {
-                        text = domain
-                        textSize = 12f
-                        setTextColor(detailColor)
-                        maxLines = 1
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                    })
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                row.addView(action("编辑") {
-                    dialog.dismiss()
-                    nameDialog(item.url, name, false)
-                }.apply {
-                    setTextColor(accent)
-                    background = tile(badge, 14)
-                }, LinearLayout.LayoutParams(dp(52), dp(44)))
-                list.addView(row)
             }
             dialog.show()
         }

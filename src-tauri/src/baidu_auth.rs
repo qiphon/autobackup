@@ -457,7 +457,7 @@ pub async fn local_profile(
     let settings = if importing { None } else {
         crate::config_backup::app_directory(&folder)?;
         Some(json!({
-            "bookmarks": crate::browser::browser_bookmarks(handle.clone(), "list".into(), String::new(), String::new(), vec![]).await?,
+            "bookmarks": crate::browser::browser_bookmarks(handle.clone(), "list".into(), String::new(), String::new(), vec![], None).await?,
             "scopes": scopes.unwrap_or_else(|| vec!["files".to_owned()]),
             "lan": lan_sharing::saved_name(&handle)?,
         }).to_string())
@@ -503,7 +503,7 @@ pub async fn local_profile(
     *state = AuthState::Idle;
     drop(state);
     if let Some(items) = settings.as_ref().and_then(|s| s.bookmarks.as_ref()) {
-        crate::browser::browser_bookmarks(handle.clone(), "merge".into(), String::new(), String::new(), items.clone()).await
+        crate::browser::browser_bookmarks(handle.clone(), "merge".into(), String::new(), String::new(), items.clone(), None).await
             .map_err(|_| "凭据已恢复，但浏览器书签合并失败。".to_string())?;
     }
     Ok(json!({

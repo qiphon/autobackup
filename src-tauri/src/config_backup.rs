@@ -19,11 +19,13 @@ mod tests {
     #[test]
     fn manual_backup_keeps_bookmark_title_and_address() {
         let item = crate::browser::Bookmark {
+            category: "工作".into(),
             title: "我的文档".to_owned(),
             url: "https://example.org/docs".to_owned(),
         };
         let body = configuration("device_code", None, Some(vec![item])).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["bookmarks"][0]["category"], "工作");
         assert_eq!(value["bookmarks"][0]["title"], "我的文档");
         assert_eq!(value["bookmarks"][0]["url"], "https://example.org/docs");
     }

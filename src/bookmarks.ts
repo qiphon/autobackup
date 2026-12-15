@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type Bookmark = { url: string; title: string };
+export type Bookmark = { url: string; title: string; category?: string };
 const key = "browser.bookmarks";
 
 export function validateUrl(value: string) {
@@ -16,18 +16,21 @@ export function parseBookmarks(list: unknown): Bookmark[] {
     const url = typeof item === "string" ? item : item.url;
     if (typeof url !== "string") throw Error();
     validateUrl(url);
-    return {url, title: typeof item.title === "string" ? item.title.trim().slice(0,120) : ""};
+    const category = typeof item.category === "string" ? item.category.trim().slice(0,32) : "";
+    return {url, ...(category ? {category} : {}), title: typeof item.title === "string" ? item.title.trim().slice(0,120) : ""};
   });
 }
 
-export async function updateBookmarks(action = "list", address = "", title = "", imported: Bookmark[] = []) {
-  const result = await invoke<Bookmark[] | null>("browser_bookmarks", {action,address,title,imported});
+export async function updateBookmarks(action = "list", address = "", title = "", imported: Bookmark[] = [], category = "") {
+  category = category.trim().slice(0,32);
+  const entry = {url:address,title,...(category ? {category} : {})};
+  const result = await invoke<Bookmark[] | null>("browser_bookmarks", {action,address,title,imported,category});
   if (result != null) return parseBookmarks(result);
   let list = parseBookmarks(JSON.parse(localStorage.getItem(key) || "[]"));
   if (action === "list") return list;
   if (action === "remove") list = list.filter(b => b.url !== address);
-  if (action === "rename") list = list.map(b => b.url === address ? {url:address,title} : b);
-  if (action === "add" && !list.some(b => b.url === address)) list.unshift({url:address,title});
+  if (action === "rename") list = list.map(b => b.url === address ? entry : b);
+  if (action === "add" && !list.some(b => b.url === address)) list.unshift(entry);
   if (action === "merge") {
     const seen = new Set(list.map(b => b.url));
     for (const b of imported) {

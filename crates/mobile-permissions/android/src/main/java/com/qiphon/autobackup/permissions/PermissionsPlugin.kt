@@ -287,7 +287,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         val args = invoke.parseArgs(BookmarkArgs::class.java)
         host.runOnUiThread {
             try {
-                val items = Bookmarks.edit(host, args.action, args.address, args.title, args.imported)
+                val items = Bookmarks.edit(host, args.action, args.address, args.title, args.imported, args.category)
                 invoke.resolve(JSObject().apply { put("items", Bookmarks.json(items)) })
             } catch (_: Exception) { invoke.reject("无法读写书签") }
         }
