@@ -13,7 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+use axum::body::Bytes;
 use url::Url;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Registration {
+    #[serde(flatten)]
+    device: Connection,
+    #[serde(default)]
+    screen_proof: Vec<u8>,
+}
+
+type Screen = Option<(String, Instant, Bytes)>;
 
 pub const SERVICE: &str = "_autobackup._tcp.local.";
 pub const CLIPBOARD_LIMIT: usize = 65536;
@@ -57,6 +68,8 @@ pub struct Sharing {
     pub pin: String,
     own: Connection,
     peers: Mutex<HashMap<String, Connection>>,
+    screen_keys: Mutex<HashMap<String, [u8; 32]>>,
+    screen: Mutex<Screen>,
     attempts: Mutex<(Instant, u32)>,
     clipboard: Mutex<Option<String>>,
 }
@@ -71,6 +84,8 @@ impl Sharing {
             pin: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(),
             own: Connection { name, link: url },
             peers: Mutex::default(),
+            screen_keys: Mutex::default(),
+            screen: Mutex::default(),
             attempts: Mutex::new((Instant::now(), 0)),
             clipboard: Mutex::default(),
         }
@@ -128,18 +143,40 @@ impl Sharing {
         }
         let registered = client
             .post(format!("{}/peer", connection.link))
-            .json(&self.own)
+            .json(&Registration {
+                device: self.own.clone(),
+                screen_proof: proof(&pin, "screen-register", &self.own.link, &connection.link)
+                    .finalize().into_bytes().to_vec(),
+            })
             .send()
             .await
             .map_err(|_| "无法建立双向连接。")?;
         if !registered.status().is_success() {
             return Err("对方拒绝了双向连接。".into());
         }
+        self.screen_keys.lock().await.insert(connection.link.clone(),
+            proof(&pin, "screen-key", &self.own.link, &connection.link).finalize().into_bytes().into());
         self.peers
             .lock()
             .await
             .insert(connection.link.clone(), connection);
         Ok(())
+    }
+
+    pub async fn screen_key(&self, link: &str) -> Result<[u8; 32], String> {
+        if !self.peers.lock().await.contains_key(link) {
+            return Err("请先配对设备。".into());
+        }
+        self.screen_keys.lock().await.get(link).copied()
+            .ok_or_else(|| "请在两端更新应用并重新配对。".into())
+    }
+
+    pub async fn publish_screen(&self, link: String, encrypted: Vec<u8>) {
+        *self.screen.lock().await = Some((link, Instant::now(), encrypted.into()));
+    }
+
+    pub async fn clear_screen(&self) {
+        self.screen.lock().await.take();
     }
 
     pub async fn send_clipboard(&self, link: &str, text: String) -> Result<(), String> {
@@ -208,8 +245,9 @@ pub(crate) async fn register_peer(
     State(receiver): State<Receiver>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     Path(token): Path<String>,
-    Json(device): Json<Connection>,
+    Json(registration): Json<Registration>,
 ) -> Result<StatusCode, HttpError> {
+    let device = registration.device;
     authorized(&receiver, &token)?;
     let sharing = receiver
         .sharing
@@ -225,8 +263,32 @@ pub(crate) async fn register_peer(
     if peers.len() >= 32 && !peers.contains_key(&device.link) {
         return Err((StatusCode::TOO_MANY_REQUESTS, "连接数量已满"));
     }
+    if proof(&sharing.pin, "screen-register", &device.link, &sharing.own.link)
+        .verify_slice(&registration.screen_proof).is_ok()
+    {
+        sharing.screen_keys.lock().await.insert(device.link.clone(),
+            proof(&sharing.pin, "screen-key", &device.link, &sharing.own.link)
+                .finalize().into_bytes().into());
+    }
     peers.insert(device.link.clone(), device);
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn screen(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+) -> Result<impl axum::response::IntoResponse, HttpError> {
+    authorized(&receiver, &token)?;
+    let sharing = receiver.sharing.as_ref().ok_or((StatusCode::NOT_FOUND, "未开启共享"))?;
+    let current = sharing.screen.lock().await;
+    let (target, time, bytes) = current.as_ref().ok_or((StatusCode::NOT_FOUND, "未投屏"))?;
+    if time.elapsed() > Duration::from_secs(3)
+        || !matches!(invite_url(target).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
+    {
+        return Err((StatusCode::NOT_FOUND, "未投屏"));
+    }
+    Ok(([("cache-control", "no-store")], bytes.clone()))
 }
 
 pub(crate) async fn clipboard(
@@ -255,6 +317,40 @@ mod tests {
         net::TcpListener,
         sync::{Semaphore, watch},
     };
+
+    #[tokio::test]
+    async fn screen_access_requires_registered_peer_and_matching_address() {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let own = format!("http://192.168.1.2:8080/{token}");
+        let link = format!("http://192.168.1.3:8081/{}", uuid::Uuid::new_v4().simple());
+        let sharing = Arc::new(Sharing::new("发送端".into(), own.clone()));
+        let (_stop, receiver_stop) = watch::channel(false);
+        let receiver = Receiver {
+            token: token.clone(),
+            directory: PathBuf::new(),
+            stop: receiver_stop,
+            slots: Arc::new(Semaphore::new(4)),
+            sharing: Some(sharing.clone()),
+        };
+        assert!(sharing.screen_key(&link).await.is_err());
+        let source: SocketAddr = "192.168.1.3:8081".parse().unwrap();
+        let registration = Registration {
+            device: Connection { name: "手机".into(), link: link.clone() },
+            screen_proof: proof(&sharing.pin, "screen-register", &link, &own)
+                .finalize().into_bytes().to_vec(),
+        };
+        register_peer(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Json(registration))
+            .await.unwrap();
+        let expected: [u8; 32] = proof(&sharing.pin, "screen-key", &link, &own)
+            .finalize().into_bytes().into();
+        assert_eq!(sharing.screen_key(&link).await.unwrap(), expected);
+        sharing.publish_screen(link, vec![1, 2, 3]).await;
+        let read = |ip| screen(State(receiver.clone()), ConnectInfo(ip), Path(token.clone()));
+        assert!(read(source).await.is_ok());
+        assert!(read("192.168.1.4:8081".parse().unwrap()).await.is_err());
+        sharing.clear_screen().await;
+        assert!(read(source).await.is_err());
+    }
 
     #[tokio::test]
     async fn verifies_pairing_proof_and_stops_clipboard_access() {

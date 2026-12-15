@@ -75,7 +75,7 @@ fn write_name(path: PathBuf, name: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(mobile)]
-async fn native<T: serde::de::DeserializeOwned>(
+pub(crate) async fn native<T: serde::de::DeserializeOwned>(
     app: &AppHandle,
     command: &str,
     payload: impl serde::Serialize,
@@ -139,6 +139,7 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
     active.take();
+    crate::cast::stop(&app).await;
     #[cfg(mobile)]
     {
         let _: serde_json::Value = native(&app, "stopDiscovery", ()).await?;
@@ -250,4 +251,10 @@ mod name_tests {
         write_name(path.clone(), Some("工作手机")).unwrap();
         assert_eq!(load_or_create_name(path).unwrap(), "工作手机");
     }
+}
+
+pub(crate) async fn shared(app: &AppHandle) -> Result<std::sync::Arc<autobackup_lan::sharing::Sharing>, String> {
+    let state = app.state::<Nearby>();
+    let active = state.0.lock().await;
+    active.as_ref().and_then(|a| a.session.sharing.clone()).ok_or_else(|| "请先开启共享。".into())
 }

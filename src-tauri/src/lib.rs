@@ -5,6 +5,7 @@ mod baidu_auth;
 mod browser;
 mod browser_download;
 mod config_backup;
+mod cast;
 mod drive;
 mod file_backup;
 mod lan;
@@ -31,6 +32,7 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
+        .manage(cast::Cast::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
             baidu_auth::baidu_auth_status,
@@ -86,6 +88,12 @@ pub fn run() {
             lan_sharing::lan_sharing_status,
             lan_sharing::lan_sharing_connect,
             lan_sharing::lan_sharing_clipboard,
+            cast::screen_platform,
+            cast::screen_start,
+            cast::screen_stop,
+            cast::screen_frame,
+            cast::screen_read,
+            cast::screen_active,
             lan_sharing::lan_sharing_files
         ])
         .run(tauri::generate_context!())

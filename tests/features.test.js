@@ -7,6 +7,7 @@ import Files from "../src/FileBackup.vue";
 import Permissions from "../src/BackupPermissions.vue";
 import Browser from "../src/BrowserTab.vue";
 import Lan from "../src/LanTransfer.vue";
+import ScreenCast from "../src/ScreenCast.vue";
 import Sharing from "../src/LanSharing.vue";
 import Update from "../src/UpdatePrompt.vue";
 
@@ -1073,4 +1074,40 @@ it("网盘导入保留本机分类并恢复新网址分类", async () => {
   const extra = {url:"https://example.org/docs",title:"文档",category:"资料"};
   expect(await updateBookmarks("merge", "", "", [{url,title:"旧",category:"云端"},extra]))
     .toEqual([{url,title:"首页",category:"本机"}, extra]);
+});
+
+it("可同时观看两台设备并向其中一台投屏，独立关闭且离开页面停止采集", async () => {
+  const phone = { name:"手机", link:"http://192.168.1.3:8080/share" };
+  responses.screen_platform = "android";
+  responses.screen_active = true;
+  responses.screen_read = ({ link }) => link === peer.link ? "YQ==" : "Yg==";
+  const view = mount(ScreenCast, { props: { peers: [peer, phone] } });
+  await flushPromises();
+  await click(view, "观看投屏");
+  await click(view, "观看投屏");
+  expect(view.findAll("figure img").map(img => img.attributes("src"))).toEqual([
+    "data:image/jpeg;base64,YQ==", "data:image/jpeg;base64,Yg=="
+  ]);
+  await click(view, "向对方投屏");
+  expect(invoke).toHaveBeenCalledWith("screen_start", { link: peer.link });
+  expect(view.findAll("figure")).toHaveLength(2);
+  await click(view, "停止观看");
+  expect(view.get("figure").text()).toContain("手机");
+  expect(view.text()).toContain("正在投屏");
+  view.unmount();
+  expect(invoke).toHaveBeenCalledWith("screen_stop");
+});
+
+it("拒绝投屏授权不影响观看，断开后清除画面", async () => {
+  responses.screen_platform = "android";
+  responses.screen_start = () => { throw "录屏未授权"; };
+  responses.screen_read = () => { throw "等待对方投屏"; };
+  const view = mount(ScreenCast, { props: { peers: [peer] } });
+  await flushPromises();
+  await click(view, "向对方投屏");
+  expect(view.text()).toContain("录屏未授权");
+  await click(view, "观看投屏");
+  expect(view.get("figure").text()).toContain("等待对方投屏");
+  await view.setProps({ peers: [] });
+  expect(view.find("figure").exists()).toBe(false);
 });

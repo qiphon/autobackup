@@ -3,6 +3,9 @@ import SafariServices
 import Security
 import Tauri
 import UIKit
+import ReplayKit
+import CoreMedia
+import CoreImage
 
 private struct AuthorizationPageArgs: Decodable {
     let url: URL
@@ -29,6 +32,71 @@ private struct DiscoveryArgs: Decodable {
 
 final class PermissionsPlugin: Plugin {
     private let discovery = LanBonjour()
+    private var castFrame = ""
+    private var casting = false
+    private var castGeneration = 0
+    private let castContext = CIContext()
+
+    @objc func screenStart(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            let recorder = RPScreenRecorder.shared()
+            guard recorder.isAvailable, !recorder.isRecording else {
+                invoke.reject("系统录屏不可用")
+                return
+            }
+            self.castGeneration += 1
+            let generation = self.castGeneration
+            recorder.isMicrophoneEnabled = false
+            var last = 0.0
+            recorder.startCapture(handler: { buffer, kind, error in
+                if error != nil {
+                    DispatchQueue.main.async {
+                        if generation == self.castGeneration { self.casting = false }
+                    }
+                    return
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard kind == .video, now - last > 0.14,
+                      let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
+                last = now
+                let image = CIImage(cvPixelBuffer: pixels)
+                let scale = min(1, 960 / max(image.extent.width, image.extent.height))
+                let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                guard let cg = self.castContext.createCGImage(scaled, from: scaled.extent),
+                      let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.65) else { return }
+                DispatchQueue.main.async {
+                    if generation == self.castGeneration { self.castFrame = data.base64EncodedString() }
+                }
+            }, completionHandler: { error in
+                DispatchQueue.main.async {
+                    guard generation == self.castGeneration, error == nil else {
+                        if error == nil { recorder.stopCapture { _ in } }
+                        invoke.reject("录屏未授权或已停止")
+                        return
+                    }
+                    self.casting = true
+                    invoke.resolve([:])
+                }
+            })
+        }
+    }
+
+    @objc func screenFrame(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            invoke.resolve(["jpeg": self.castFrame, "ended": !self.casting || !RPScreenRecorder.shared().isRecording])
+        }
+    }
+
+    @objc func screenStop(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            self.castGeneration += 1
+            self.casting = false
+            self.castFrame = ""
+            let recorder = RPScreenRecorder.shared()
+            if recorder.isRecording { recorder.stopCapture { _ in } }
+            invoke.resolve([:])
+        }
+    }
 
     private var baiduKeychainQuery: [String: Any] {
         [

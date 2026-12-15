@@ -1,0 +1,160 @@
+<script setup lang="ts">
+import { invoke } from "@tauri-apps/api/core";
+import { Monitor, ScreenShare, X } from "@lucide/vue";
+import { onMounted, onUnmounted, reactive, ref, watch } from "vue";
+
+type Peer = { name: string; link: string };
+type View = { name: string; image: string; state: string; timer?: ReturnType<typeof setTimeout> };
+const props = defineProps<{ peers: Peer[] }>();
+const platform = ref("");
+const views = reactive(new Map<string, View>());
+const sending = ref<Peer>();
+const pending = ref(false);
+const problem = ref("");
+let stream: MediaStream | undefined;
+let generation = 0;
+let timer: ReturnType<typeof setTimeout> | undefined;
+
+function closeView(link: string) {
+  clearTimeout(views.get(link)?.timer);
+  views.delete(link);
+}
+
+function watchPeer(peer: Peer) {
+  if (views.has(peer.link)) return;
+  const view = reactive<View>({ name: peer.name, image: "", state: "正在连接…" });
+  views.set(peer.link, view);
+  async function read() {
+    try {
+      const frame = await invoke<string>("screen_read", { link: peer.link });
+      if (!frame) throw "等待对方投屏…";
+      view.image = "data:image/jpeg;base64," + frame;
+      view.state = "";
+    } catch (e) {
+      view.image = "";
+      view.state = typeof e === "string" ? e : "暂时无法接收画面";
+    }
+    if (views.get(peer.link) === view)
+      view.timer = setTimeout(read, view.image ? 150 : 1100);
+  }
+  void read();
+}
+
+async function stop() {
+  generation++;
+  clearTimeout(timer);
+  stream?.getTracks().forEach(track => track.stop());
+  stream = undefined;
+  if (!sending.value) return;
+  sending.value = undefined;
+  pending.value = true;
+  try { await invoke("screen_stop"); }
+  catch { problem.value = "请通过系统录屏控件停止投屏。"; }
+  finally { pending.value = false; }
+}
+
+async function start(peer: Peer) {
+  if (pending.value || sending.value) return;
+  const id = ++generation;
+  pending.value = true;
+  sending.value = peer;
+  problem.value = "";
+  try {
+    let video: HTMLVideoElement | undefined;
+    const canvas = document.createElement("canvas");
+    if (platform.value !== "android" && platform.value !== "ios") {
+      if (!navigator.mediaDevices?.getDisplayMedia) throw "当前系统不支持屏幕采集，仍可观看其他设备。";
+      const source = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      if (id !== generation) { source.getTracks().forEach(track => track.stop()); return; }
+      stream = source;
+      source.getVideoTracks()[0].onended = () => { if (id === generation) void stop(); };
+      video = document.createElement("video");
+      video.muted = true;
+      video.srcObject = source;
+      await video.play();
+    }
+    if (id !== generation) return;
+    await invoke("screen_start", { link: peer.link });
+    if (id !== generation) return;
+    pending.value = false;
+    async function tick() {
+      if (id !== generation) return;
+      try {
+        if (video && video.videoWidth) {
+          const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+          canvas.width = Math.round(video.videoWidth * scale);
+          canvas.height = Math.round(video.videoHeight * scale);
+          canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+          await invoke("screen_frame", { frame: canvas.toDataURL("image/jpeg", 0.65).split(",")[1] });
+        } else if (!await invoke<boolean>("screen_active")) throw "投屏已结束。";
+        if (id === generation) timer = setTimeout(tick, video ? 150 : 1000);
+      } catch (e) {
+        if (id === generation) {
+          problem.value = typeof e === "string" ? e : "投屏已中断。";
+          await stop();
+        }
+      }
+    }
+    void tick();
+  } catch (e) {
+    if (id !== generation) return;
+    problem.value = typeof e === "string" ? e : "屏幕采集已取消或不可用。";
+    await stop();
+  }
+}
+
+watch(() => props.peers, peers => {
+  const links = new Set(peers.map(p => p.link));
+  for (const link of views.keys()) if (!links.has(link)) closeView(link);
+  if (sending.value && !links.has(sending.value.link)) void stop();
+});
+onMounted(async () => {
+  try { platform.value = await invoke<string>("screen_platform"); }
+  catch { problem.value = "当前版本不支持发起投屏。"; }
+});
+onUnmounted(() => {
+  for (const link of views.keys()) closeView(link);
+  void stop();
+});
+</script>
+
+<template>
+  <section class="casting" aria-label="局域网投屏">
+    <h3><ScreenShare :size="18" /> 屏幕投送</h3>
+    <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
+    <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
+    <div v-if="sending" class="live" role="status">
+      <span>{{ pending ? "等待授权" : "正在投屏" }} · {{ sending.name }}</span>
+      <button @click="stop">停止投屏</button>
+    </div>
+    <div v-for="peer in peers" :key="peer.link" class="controls">
+      <strong>{{ peer.name }}</strong>
+      <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
+      <button :aria-pressed="views.has(peer.link)" @click="views.has(peer.link) ? closeView(peer.link) : watchPeer(peer)">
+        <Monitor :size="16" />{{ views.has(peer.link) ? "停止观看" : "观看投屏" }}
+      </button>
+    </div>
+    <p v-if="problem" role="alert">{{ problem }}</p>
+    <div v-if="views.size" class="screens">
+      <figure v-for="[link, view] in views" :key="link">
+        <figcaption>{{ view.name }}<button :aria-label="'关闭 ' + view.name + ' 的投屏'" @click="closeView(link)"><X :size="16" /></button></figcaption>
+        <img v-if="view.image" :src="view.image" :alt="view.name + ' 的屏幕'" />
+        <p v-else role="status">{{ view.state }}</p>
+      </figure>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.casting { display: grid; min-width: 0; gap: 10px; padding-block: 16px; border-block: 1px solid var(--border); }
+h3, .controls, .live, figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+strong, .live span { margin-right: auto; overflow-wrap: anywhere; }
+small { color: var(--muted-foreground); }
+.live, [role=alert] { color: var(--destructive); }
+.live { padding: 10px; border-radius: var(--radius); background: var(--danger-muted); }
+.screens { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+figure { min-width: 0; margin: 0; background: var(--muted); border-radius: var(--radius); overflow: hidden; }
+figcaption { justify-content: space-between; padding: 6px 10px; overflow-wrap: anywhere; }
+figure p { padding: 20px; text-align: center; }
+img { display: block; width: 100%; max-height: 55vh; object-fit: contain; background: black; }
+</style>

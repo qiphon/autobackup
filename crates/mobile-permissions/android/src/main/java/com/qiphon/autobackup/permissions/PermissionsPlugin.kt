@@ -80,6 +80,59 @@ class BrowserArgs {
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
 
+    private var pendingScreen = false
+
+    @Command
+    fun screenStart(invoke: Invoke) {
+        host.runOnUiThread {
+            if (pendingScreen) {
+                invoke.reject("请先完成上次投屏授权")
+                return@runOnUiThread
+            }
+            val manager = host.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            pendingScreen = true
+            try {
+                startActivityForResult(invoke, requireNotNull(manager).createScreenCaptureIntent(), "screenPermission")
+            } catch (_: Exception) {
+                pendingScreen = false
+                invoke.reject("无法请求录屏授权")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun screenPermission(invoke: Invoke, result: ActivityResult) {
+        val approved = pendingScreen && result.resultCode == Activity.RESULT_OK && result.data != null
+        pendingScreen = false
+        if (!approved) {
+            invoke.reject("已取消录屏")
+            return
+        }
+        try {
+            ScreenService.ended = false
+            val intent = Intent(host, ScreenService::class.java).putExtra("permission", result.data)
+            if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent) else host.startService(intent)
+            invoke.resolve(JSObject())
+        } catch (_: Exception) { invoke.reject("无法启动投屏服务") }
+    }
+
+    @Command
+    fun screenFrame(invoke: Invoke) {
+        invoke.resolve(JSObject().apply {
+            put("ended", ScreenService.ended)
+            put("jpeg", ScreenService.latest.orEmpty())
+        })
+    }
+
+    @Command
+    fun screenStop(invoke: Invoke) {
+        host.runOnUiThread {
+            pendingScreen = false
+            host.stopService(Intent(host, ScreenService::class.java))
+            invoke.resolve(JSObject())
+        }
+    }
+
     @Command
     fun mediaBackup(invoke: Invoke) {
         val args = invoke.parseArgs(AlbumOptions::class.java)

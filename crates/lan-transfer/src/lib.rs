@@ -127,6 +127,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
             "/{token}/peer",
             post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
         )
+        .route("/{token}/screen", get(sharing::screen))
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
         .with_state(receiver)

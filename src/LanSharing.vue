@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ScreenCast from "./ScreenCast.vue";
 import { invoke } from "@tauri-apps/api/core";
 import { onMounted, onUnmounted, ref } from "vue";
 
@@ -161,6 +162,7 @@ onUnmounted(() => clearInterval(timer));
           <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">选择</button>
         </li>
       </ul>
+      <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <div v-if="peer" class="paired">
         <h3>发送给 {{ peer.name }}</h3>
         <div class="controls">
