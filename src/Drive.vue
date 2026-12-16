@@ -22,6 +22,7 @@ const currentFile = computed(() => preview.value?.file ?? pending.value);
 let timer: ReturnType<typeof setTimeout> | undefined;
 let attempt = 0;
 let resumeAt = 0;
+let refreshed = false;
 let offset = 0;
 let disposed = false;
 
@@ -29,7 +30,7 @@ function kind(file: Entry) {
   if (file.folder) return "folder";
   if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) return "photo";
   if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) return "audio";
-  return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name) ? "video" : "file";
+  return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name.trimEnd()) ? "video" : "file";
 }
 function playable(file: Entry) {
   return kind(file) === "audio" || kind(file) === "video";
@@ -79,12 +80,27 @@ async function playAudio() {
   } catch (error) {
     if (media.value !== player || !preview.value) return;
     if (error instanceof DOMException && error.name === "NotSupportedError") {
-      fail("设备不支持此音频或链接已失效，请重试或下载原文件。");
+      mediaError(player);
       return;
     }
     ready();
     manualPlay.value = true;
   }
+}
+function mediaError(player: HTMLMediaElement | null) {
+  const current = preview.value;
+  if (!current || !player || media.value !== player || disposed) return;
+  const code = player.error?.code;
+  if (code === 1) return; // User abort or a superseded resource.
+  if (!refreshed && code !== 3) {
+    refreshed = true;
+    if (player.currentTime > 0) resumeAt = player.currentTime;
+    void open(current.file, true, true);
+    return;
+  }
+  fail(code === 3 ? "设备无法解码此文件，请下载原文件后尝试其他播放器。"
+    : code === 2 ? "网盘数据传输中断，请检查网络后重试。"
+    : "已重新获取播放链接，仍无法加载。请重试或下载原文件。");
 }
 function close() {
   manualPlay.value = false;
@@ -113,9 +129,10 @@ function metadata() {
   setSpeed();
   if (media.value && resumeAt > 0 && resumeAt < media.value.duration) {
     media.value.currentTime = resumeAt;
+    resumeAt = 0;
   }
 }
-async function open(file: Entry, retry = false) {
+async function open(file: Entry, retry = false, automatic = false) {
   if (file.folder) return load((directory.value === "/" ? "" : directory.value) + "/" + file.name);
   if (kind(file) === "file") return;
   close();
@@ -123,6 +140,7 @@ async function open(file: Entry, retry = false) {
   pending.value = file;
   void nextTick(() => dialog.value?.focus());
   loading.value = true;
+  if (!automatic) refreshed = false;
   if (!retry) { speed.value = 1; resumeAt = 0; }
   message.value = "";
   timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 30000);
@@ -190,10 +208,10 @@ onUnmounted(() => { disposed = true; close(); });
       <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
       <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
       <template v-else>
-        <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" ref="media"
+        <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" :key="preview.ticket" ref="media"
           controls :autoplay="kind(preview.file) === 'video'" playsinline preload="auto" :src="preview.url"
           @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false"
-          @error="fail('媒体加载失败，可能是网络中断、链接失效或设备不支持此编码。')" />
+          @error="mediaError($event.target as HTMLMediaElement)" />
         <button v-if="manualPlay" class="primary" @click="playAudio">播放音频</button>
         <p v-else-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
       </template>

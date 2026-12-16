@@ -90,42 +90,163 @@ fn range(value: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
-async fn upstream(video: &Video, start: u64, end: u64) -> Option<reqwest::Response> {
+// A CDN may return only the first part of a valid range. Track what the
+// current response covers separately from the range promised to the player.
+struct Part {
+    response: reqwest::Response,
+    skip: u64,
+    stop: u64,
+}
+
+fn partial_end(value: &str, start: u64, size: u64) -> Option<u64> {
+    let (unit, value) = value.trim().split_once(' ')?;
+    let (span, total) = value.trim().split_once('/')?;
+    let (from, to) = span.split_once('-')?;
+    let last: u64 = to.parse().ok()?;
+    (unit.eq_ignore_ascii_case("bytes")
+        && from.parse::<u64>().ok()? == start
+        && total.parse::<u64>().ok()? == size
+        && start <= last
+        && last < size)
+        .then_some(last)
+}
+
+async fn upstream(video: &Video, start: u64, end: u64) -> Option<Part> {
     let mut link = video.link.clone();
-    for _ in 0..6 {
-        let response = video
+    let mut ranged = true;
+    for _ in 0..8 {
+        let request = video
             .client
             .get(link.clone())
             .header(header::USER_AGENT, "pan.baidu.com")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, format!("bytes={start}-{end}"))
-            .send()
-            .await
-            .ok()?;
+            .header(header::ACCEPT_ENCODING, "identity");
+        let response = if ranged {
+            request.header(header::RANGE, format!("bytes={start}-{end}"))
+        } else {
+            request
+        }
+        .send()
+        .await
+        .ok()?;
         if response.status().is_redirection() {
             let location = response.headers().get(header::LOCATION)?.to_str().ok()?;
-            link = link.join(location).ok().filter(permitted)?;
+            let mut next = link.join(location).ok()?;
+            if next.scheme() == "http" {
+                next.set_scheme("https").ok()?;
+            }
+            if !permitted(&next) {
+                return None;
+            }
+            link = next;
             continue;
         }
-        match response.status() {
+        if ranged && matches!(response.status().as_u16(), 400 | 403 | 416) {
+            ranged = false;
+            link = video.link.clone();
+            continue;
+        }
+        let headers = response.headers();
+        let mime = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if mime.starts_with("text/")
+            || mime.starts_with("application/json")
+            || headers
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|v| v != "identity")
+        {
+            return None;
+        }
+        let (skip, last) = match response.status() {
             StatusCode::PARTIAL_CONTENT => {
-                let expected = format!("bytes {start}-{end}/{}", video.size);
+                let last = partial_end(
+                    headers.get(header::CONTENT_RANGE)?.to_str().ok()?,
+                    start,
+                    video.size,
+                )?;
                 if response
-                    .headers()
-                    .get(header::CONTENT_RANGE)?
-                    .to_str()
-                    .ok()?
-                    != expected
+                    .content_length()
+                    .is_some_and(|len| len != last - start + 1)
                 {
                     return None;
                 }
+                (0, last.min(end))
             }
-            StatusCode::OK if start == 0 && response.content_length() == Some(video.size) => {}
+            // Whole-file responses can be chunked. If length is unknown,
+            // require a media type and use the size from the file metadata.
+            StatusCode::OK
+                if !headers.contains_key(header::CONTENT_RANGE)
+                    && match response.content_length() {
+                        Some(length) => length == video.size,
+                        None => {
+                            mime.starts_with("audio/")
+                                || mime.starts_with("video/")
+                                || mime.starts_with("application/octet-stream")
+                        }
+                    } =>
+            {
+                (start, end)
+            }
             _ => return None,
-        }
-        return Some(response);
+        };
+        return Some(Part {
+            response,
+            skip,
+            stop: last + 1,
+        });
     }
     None
+}
+
+async fn fetch_part(video: &Video, start: u64, end: u64) -> Result<Part, StatusCode> {
+    tokio::time::timeout(Duration::from_secs(20), upstream(video, start, end))
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .ok_or(StatusCode::BAD_GATEWAY)
+}
+
+struct Reader {
+    video: Video,
+    part: Part,
+    cursor: u64,
+    end: u64,
+    retries: u8,
+}
+
+impl Reader {
+    async fn next(&mut self) -> io::Result<Option<axum::body::Bytes>> {
+        while self.cursor <= self.end {
+            if self.cursor == self.part.stop {
+                self.part = fetch_part(&self.video, self.cursor, self.end)
+                    .await
+                    .map_err(|_| io::Error::other("next range unavailable"))?;
+            }
+            let mut bytes = match self.part.response.chunk().await {
+                Ok(Some(data)) => data,
+                _ if self.retries < 2 => {
+                    self.retries += 1;
+                    self.part.stop = self.cursor;
+                    continue;
+                }
+                _ => return Err(io::Error::other("media stream interrupted")),
+            };
+            if self.part.skip > 0 {
+                let discard = self.part.skip.min(bytes.len() as u64) as usize;
+                self.part.skip -= discard as u64;
+                bytes = bytes.slice(discard..);
+            }
+            if bytes.is_empty() {
+                continue;
+            }
+            let take = (bytes.len() as u64).min(self.part.stop - self.cursor);
+            bytes.truncate(take as usize);
+            self.cursor += take;
+            return Ok(Some(bytes));
+        }
+        Ok(None)
+    }
 }
 
 async fn serve(
@@ -165,30 +286,25 @@ async fn serve(
         return Ok(builder.body(Body::empty()).unwrap());
     }
     let mut closed = video.closed.clone();
-    let response = tokio::select! {
+    let part = tokio::select! {
         _ = closed.changed() => return Err(StatusCode::GONE),
-        result = tokio::time::timeout(Duration::from_secs(20), upstream(&video,start,end)) =>
-            result.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?.ok_or(StatusCode::BAD_GATEWAY)?,
+        result = fetch_part(&video, start, end) => result?,
     };
-    // Pull only when the player is ready. Seeking drops the old upstream body.
-    let chunks = stream::try_unfold(
-        (response, closed, length),
-        |(mut response, mut closed, remaining)| async move {
-            if remaining == 0 {
-                return Ok::<_, io::Error>(None);
-            }
-            let mut bytes = tokio::select! {
-                biased;
-                _ = closed.changed() => return Err(io::Error::other("preview closed")),
-                part = response.chunk() => part.ok().flatten().ok_or_else(||io::Error::other("interrupted video"))?,
-            };
-            if bytes.len() as u64 > remaining {
-                bytes.truncate(remaining as usize);
-            }
-            let left = remaining - bytes.len() as u64;
-            Ok(Some((bytes, (response, closed, left))))
-        },
-    );
+    let reader = Reader {
+        video,
+        part,
+        cursor: start,
+        end,
+        retries: 0,
+    };
+    let chunks = stream::try_unfold((reader, closed), |(mut reader, mut closed)| async move {
+        let bytes = tokio::select! {
+            biased;
+            _ = closed.changed() => return Err(io::Error::other("preview closed")),
+            part = reader.next() => part?,
+        };
+        Ok::<_, io::Error>(bytes.map(|data| (data, (reader, closed))))
+    });
     Ok(builder.body(Body::from_stream(chunks)).unwrap())
 }
 
@@ -199,6 +315,10 @@ mod tests {
     use axum::body::Bytes;
 
     async fn session(link: Url, size: u64) -> Playback {
+        session_with_mime(link, size, "video/mp4").await
+    }
+
+    async fn session_with_mime(link: Url, size: u64, mime: &'static str) -> Playback {
         let source = DriveSource {
             entry: Metadata {
                 fs_id: 1,
@@ -209,7 +329,7 @@ mod tests {
             },
             link,
         };
-        Playback::start(&source, "video/mp4", "0123456789abcdef0123456789abcdef")
+        Playback::start(&source, mime, "0123456789abcdef0123456789abcdef")
             .await
             .unwrap()
     }
@@ -326,5 +446,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.status(), 502);
+    }
+
+    #[tokio::test]
+    async fn stitches_short_cdn_ranges_for_mp4() {
+        let mut mock = mockito::Server::new_async().await;
+        let mut mocks = Vec::new();
+        for (start, end, data) in [(0, 2, "abc"), (3, 5, "def"), (6, 9, "ghij")] {
+            mocks.push(
+                mock.mock("GET", "/media")
+                    .match_header("range", format!("bytes={start}-9").as_str())
+                    .with_status(206)
+                    .with_header("content-range", &format!("bytes {start}-{end}/10"))
+                    .with_body(data)
+                    .create_async()
+                    .await,
+            );
+        }
+        let player = session(format!("{}/media", mock.url()).parse().unwrap(), 10).await;
+        let response = reqwest::Client::new()
+            .get(player.url())
+            .header("range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()["content-range"], "bytes 0-9/10");
+        assert_eq!(response.text().await.unwrap(), "abcdefghij");
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn seeks_in_mp3_when_server_ignores_range() {
+        let mut mock = mockito::Server::new_async().await;
+        let _full = mock
+            .mock("GET", "/song")
+            .with_status(200)
+            .with_header("content-type", "audio/mpeg")
+            .with_body("0123456789")
+            .create_async()
+            .await;
+        let player = session_with_mime(
+            format!("{}/song", mock.url()).parse().unwrap(),
+            10,
+            "audio/mpeg",
+        )
+        .await;
+        let response = reqwest::Client::new()
+            .get(player.url())
+            .header("range", "bytes=3-6")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()["content-type"], "audio/mpeg");
+        assert_eq!(response.headers()["content-range"], "bytes 3-6/10");
+        assert_eq!(response.text().await.unwrap(), "3456");
+    }
+
+    #[tokio::test]
+    async fn retries_without_range_when_cdn_refuses_it() {
+        let mut mock = mockito::Server::new_async().await;
+        let ranged = mock
+            .mock("GET", "/media")
+            .match_header("range", "bytes=1-3")
+            .with_status(416)
+            .create_async()
+            .await;
+        let full = mock
+            .mock("GET", "/media")
+            .match_header("range", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_body("abcdef")
+            .create_async()
+            .await;
+        let player = session(format!("{}/media", mock.url()).parse().unwrap(), 6).await;
+        let response = reqwest::Client::new()
+            .get(player.url())
+            .header("range", "bytes=1-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.text().await.unwrap(), "bcd");
+        ranged.assert_async().await;
+        full.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn does_not_send_baidu_error_pages_to_the_decoder() {
+        let mut mock = mockito::Server::new_async().await;
+        let _error = mock
+            .mock("GET", "/media")
+            .with_status(200)
+            .with_header("content-type", "application/json; charset=utf-8")
+            .with_body("{}")
+            .create_async()
+            .await;
+        let player = session(format!("{}/media", mock.url()).parse().unwrap(), 2).await;
+        let response = reqwest::Client::new()
+            .get(player.url())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
     }
 }

@@ -1111,3 +1111,33 @@ it("拒绝投屏授权不影响观看，断开后清除画面", async () => {
   await view.setProps({ peers: [] });
   expect(view.find("figure").exists()).toBe(false);
 });
+
+it.each([["mp4","video"],["mp3","audio"]])("网盘 %s 加载失败自动换链接一次并保留进度，避免重试循环", async (ext, tag) => {
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  try {
+    responses.baidu_auth_status = connected;
+    responses.drive_list = { items: [{ id:"22", name:"文件." + ext, size:102400 }], more:false };
+    let count = 0;
+    responses.drive_preview = () => ({ ticket:String(++count), url:"http://127.0.0.1:4000/" + count });
+    const view = await render(App);
+    await click(view,"网盘");
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+    const first = view.get(tag);
+    first.element.currentTime = 18;
+    await first.trigger("error");
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"1" });
+    const next = view.get(tag);
+    expect(next.attributes("src")).toBe("http://127.0.0.1:4000/2");
+    Object.defineProperty(next.element,"duration",{value:60});
+    await next.trigger("loadedmetadata");
+    expect(next.element.currentTime).toBe(18);
+    await next.trigger("error");
+    await flushPromises();
+    expect(count).toBe(2);
+    expect(view.text()).toContain("重试播放");
+    await click(view,"重试播放");
+    expect(count).toBe(3);
+  } finally { play.mockRestore(); }
+});
