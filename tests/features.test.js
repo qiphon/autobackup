@@ -169,6 +169,45 @@ it.each(["prompt","limited","granted","restricted"])("相册权限 %s 与后台�
   expect(invoke).toHaveBeenCalledWith("backup_permissions", { action: "open_settings" });
 });
 
+it("Android 特殊权限分别申请，回到应用后按系统状态更新，未授权不自动重试", async () => {
+  const status = { media: "prompt", background: "system_managed", battery: false, overlay: false, allFiles: false };
+  responses.backup_permissions = () => ({ ...status });
+  const view = await render(Permissions);
+  expect(view.text()).toContain("所有文件");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  for (const [key, label, action] of [
+    ["battery", "后台运行", "request_background"],
+    ["overlay", "显示指针", "request_overlay"],
+    ["allFiles", "电脑端壁纸", "request_all_files"],
+  ]) {
+    const row = view.findAll(".permission-row").find(row => row.text().includes(label));
+    expect(row.text()).toContain("未授权");
+    await row.get("button").trigger("click");
+    await flushPromises();
+    expect(invoke.mock.calls.filter(([, args]) => args.action === action)).toHaveLength(1);
+    expect(row.text()).toContain("未授权");
+    status[key] = true;
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(row.text()).toContain("已授权");
+  }
+});
+
+it("不支持所有文件访问时隐藏壁纸入口，系统设置失败后可再次申请", async () => {
+  responses.backup_permissions = ({ action }) => {
+    if (action === "request_overlay") throw "无法打开悬浮窗设置";
+    return { media: "limited", background: "restricted", battery: true, overlay: false };
+  };
+  const view = await render(Permissions);
+  expect(view.text()).not.toContain("电脑端壁纸");
+  expect(view.text()).toContain("后台运行受限");
+  const button = view.findAll(".permission-row").find(row => row.text().includes("显示指针")).get("button");
+  await button.trigger("click");
+  await flushPromises();
+  expect(view.get('[role="alert"]').text()).toContain("无法打开悬浮窗设置");
+  expect(button.element.disabled).toBe(false);
+});
+
 it("接收链接、发送页、记录下载和停止接收", async () => {
   responses.lan_history = [{ id: "item", bytes: 8, received_at: 1, name: "记录.txt" }];
   responses.lan_start = peer.link;

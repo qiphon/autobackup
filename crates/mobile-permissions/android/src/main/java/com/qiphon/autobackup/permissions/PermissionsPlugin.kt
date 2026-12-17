@@ -840,10 +840,27 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         val manager = host.getSystemService(ActivityManager::class.java)
         val restricted = Build.VERSION.SDK_INT >= 28 && manager.isBackgroundRestricted
         invoke.resolve(JSObject().apply {
+            SpecialAccess(host).status(this)
             put("media", mediaStatus())
             put("background", if (restricted) "restricted" else "system_managed")
         })
     }
+
+    private fun requestAccess(invoke: Invoke, action: String) {
+        host.runOnUiThread {
+            if (SpecialAccess(host).open(action)) status(invoke)
+            else invoke.reject("此设备无法打开对应的特殊权限设置")
+        }
+    }
+
+    @Command
+    fun requestBackground(invoke: Invoke) = requestAccess(invoke, "battery")
+
+    @Command
+    fun requestOverlay(invoke: Invoke) = requestAccess(invoke, "overlay")
+
+    @Command
+    fun requestAllFiles(invoke: Invoke) = requestAccess(invoke, "allFiles")
 
     @Command
     fun requestMedia(invoke: Invoke) {

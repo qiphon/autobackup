@@ -9,7 +9,11 @@ import android.view.Gravity
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
 import android.widget.*
+import androidx.activity.result.ActivityResultRegistryOwner
 import app.tauri.annotation.InvokeArg
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 @InvokeArg
 class BookmarkArgs {
@@ -98,7 +102,37 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             setOnClickListener { show() }
         }
     }
-    fun close() { panel?.dismiss() }
+    private val scanner = (host as? ActivityResultRegistryOwner)?.activityResultRegistry
+        ?.register("browser-qr-" + java.util.UUID.randomUUID(), ScanContract()) { result ->
+            if (!browser.isShowing || result.contents == null) return@register
+            val url = browserQrAddress(result.contents)
+            if (url == null) {
+                Toast.makeText(host, "二维码中没有有效的 HTTP 或 HTTPS 网址", Toast.LENGTH_LONG).show()
+            } else {
+                web.loadUrl(url)
+            }
+        }
+
+    private fun scan() {
+        if (scanner == null || !host.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) {
+            Toast.makeText(host, "此设备没有可用的相机", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val options = ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setBeepEnabled(false).setOrientationLocked(false)
+            .setPrompt("将网址二维码放入框内，按返回键取消")
+            .addExtra(Intents.Scan.MISSING_CAMERA_PERMISSION_DIALOG_MESSAGE, "扫码需要相机权限，请在应用设置中允许访问相机。")
+        try {
+            scanner.launch(options)
+        } catch (_: RuntimeException) {
+            Toast.makeText(host, "无法启动相机，请检查权限后重试", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun close() {
+        scanner?.unregister()
+        panel?.dismiss()
+    }
 
     fun update(data: ProgressArgs) {
         button.text = data.badge.ifEmpty { "•••" }
@@ -166,6 +200,8 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             addView(address, LinearLayout.LayoutParams(0, dp(50), 1f))
             addView(action("前往", true) { go() }, LinearLayout.LayoutParams(dp(68), dp(50)).apply { leftMargin = dp(8) })
         })
+        body.addView(action("扫一扫") { sheet.dismiss(); scan() },
+            LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         body.addView(status)
         body.addView(LinearLayout(host).apply {
             fun item(name: String, enabled: Boolean = true, click: () -> Unit) {

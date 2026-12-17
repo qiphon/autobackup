@@ -117,6 +117,24 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         activeMenu?.message = progress
     }
 
+    private func navigate(_ value: String, scanned: Bool) {
+        let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = scanned || raw.contains("://") ? raw : "https://" + raw
+        guard !address.contains("\\"), address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URL(string: address), let host = url.host?.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty,
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, (url.port ?? 0) <= 65535,
+              !["tauri.localhost", "asset.localhost", "ipc.localhost"].contains(host),
+              !(["localhost", "127.0.0.1", "[::1]", "::1"].contains(host) && url.port == 1420)
+        else {
+            progress = scanned ? "二维码中没有有效的 HTTP 或 HTTPS 网址" : "请输入有效的 HTTP 或 HTTPS 网址"
+            menu()
+            return
+        }
+        web.load(URLRequest(url: url))
+    }
+
     @objc private func menu() {
         let panel = UIAlertController(title: "浏览器操作", message: progress, preferredStyle: .alert)
         activeMenu = panel
@@ -128,18 +146,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         }
         panel.addAction(UIAlertAction(title: "前往", style: .default) { [weak self, weak panel] _ in
             let raw = panel?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard let url = URL(string: raw.contains("://") ? raw : "https://" + raw),
-                  let host = url.host?.lowercased(), !host.isEmpty,
-                  ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-                  url.user == nil, url.password == nil,
-                  !["tauri.localhost", "asset.localhost", "ipc.localhost"].contains(host),
-                  !(["localhost", "127.0.0.1", "[::1]"].contains(host) && url.port == 1420)
-            else {
-                self?.progress = "请输入有效的 HTTP 或 HTTPS 网址"
-                self?.menu()
-                return
-            }
-            self?.web.load(URLRequest(url: url))
+            self?.navigate(raw, scanned: false)
+        })
+        panel.addAction(UIAlertAction(title: "扫一扫", style: .default) { [weak self] _ in
+            let scanner = BrowserQrScanner()
+            scanner.modalPresentationStyle = .fullScreen
+            scanner.onScan = { [weak self] value in self?.navigate(value, scanned: true) }
+            self?.present(scanner, animated: true)
         })
         if let url = web.url, let scheme = url.scheme, ["http","https"].contains(scheme), url.user == nil, url.password == nil {
             let saved = Self.bookmarks().first { $0["url"] == url.absoluteString }?["title"]

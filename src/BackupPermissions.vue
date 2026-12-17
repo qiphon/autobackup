@@ -1,11 +1,20 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ArrowUpRight, Image, Settings } from "@lucide/vue";
+import { ArrowUpRight, Image, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
 
 type MediaStatus = "prompt" | "denied" | "limited" | "granted" | "restricted";
 type BackgroundStatus = "available" | "disabled" | "restricted" | "system_managed";
-type Snapshot = { media: MediaStatus; background: BackgroundStatus };
+const specialAccess = [
+  { key: "battery", title: "后台运行", icon: BatteryCharging, action: "request_background",
+    detail: "允许忽略电池优化，减少后台任务中断。" },
+  { key: "overlay", title: "显示指针", icon: MousePointer2, action: "request_overlay",
+    detail: "允许在其他应用上层显示指针。若出现应用列表，请选择 AutoBackup。" },
+  { key: "allFiles", title: "电脑端壁纸", icon: Wallpaper, action: "request_all_files",
+    detail: "可选。将允许访问共享存储中的所有文件，范围不限于壁纸。授权不会自动发送文件。" },
+] as const;
+type Access = typeof specialAccess[number];
+type Snapshot = { media: MediaStatus; background: BackgroundStatus } & Partial<Record<Access["key"], boolean>>;
 
 const state = ref<Snapshot | null>(null);
 const expanded = ref(true);
@@ -42,7 +51,7 @@ async function refresh() {
   }
 }
 
-async function act(action: "request_media" | "open_settings") {
+async function act(action: "request_media" | "open_settings" | Access["action"]) {
   if (working.value) return;
   ++revision;
   working.value = true;
@@ -92,10 +101,24 @@ onUnmounted(() => {
           {{ mediaAction }}<ArrowUpRight :size="14" aria-hidden="true" />
         </button>
       </div>
-      <div class="permission-row">
+      <template v-for="item in specialAccess" :key="item.key">
+        <div v-if="state[item.key] !== undefined" class="permission-row">
+          <component :is="item.icon" :size="18" aria-hidden="true" />
+          <div>
+            <strong>{{ item.title }}</strong>
+            <p :class="{ granted: state[item.key] }">{{ state[item.key] ? "已授权" : "未授权" }}</p>
+            <p>{{ item.detail }}</p>
+          </div>
+          <button type="button" :disabled="working" @click="act(item.action)"
+            :aria-label="(state[item.key] ? '管理' : '申请') + item.title + '权限'">
+            {{ state[item.key] ? "管理" : "申请" }}<ArrowUpRight :size="14" aria-hidden="true" />
+          </button>
+        </div>
+      </template>
+      <div v-if="state.battery === undefined || state.background === 'restricted'" class="permission-row">
         <Settings :size="18" aria-hidden="true" />
         <div>
-          <strong>后台运行</strong>
+          <strong>{{ state.battery === undefined ? "后台运行" : "系统后台限制" }}</strong>
           <p>{{ backgroundLabels[state.background] }}</p>
         </div>
         <button type="button" :disabled="working" @click="act('open_settings')">
@@ -112,7 +135,9 @@ onUnmounted(() => {
 .permissions { border-top: 1px solid var(--border); padding-top: 16px; }
 .permission-heading, .permission-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .permission-row { padding-block: 14px; border-bottom: 1px solid var(--border); }
-.permission-row div { flex: 1; }
+.permission-row div { flex: 1; min-width: 0; }
+.permission-row button { flex-shrink: 0; }
+.permission-row .granted { color: var(--primary); }
 .permission-row svg { color: var(--primary); }
 .permission-hint { margin-top: 12px; }
 @media (max-width: 380px) { .permission-row > svg { display: none; } }
