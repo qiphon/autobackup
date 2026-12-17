@@ -127,6 +127,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
             "/{token}/peer",
             post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
         )
+        .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
         .route("/{token}/screen", get(sharing::screen))
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
@@ -163,11 +164,22 @@ fn authorized(receiver: &Receiver, token: &str) -> Result<(), HttpError> {
     Ok(())
 }
 
+// One-off browser uploads use the receiving session token. Paired devices
+// each get a separate, revocable grant instead of the shared root token.
+async fn authorize_data(receiver: &Receiver, token: &str) -> Result<(), HttpError> {
+    if let Some(sharing) = &receiver.sharing {
+        authorized(receiver, &receiver.token)?;
+        sharing.granted_link(token).await.map(|_| ())
+    } else {
+        authorized(receiver, token)
+    }
+}
+
 async fn upload_page(
     State(receiver): State<Receiver>,
     RoutePath(token): RoutePath<String>,
 ) -> Result<Response, HttpError> {
-    authorized(&receiver, &token)?;
+    authorize_data(&receiver, &token).await?;
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
@@ -180,7 +192,7 @@ async fn receive(
     RoutePath((token, name)): RoutePath<(String, String)>,
     request: Request,
 ) -> Result<StatusCode, HttpError> {
-    authorized(&receiver, &token)?;
+    authorize_data(&receiver, &token).await?;
     let _slot = receiver
         .slots
         .try_acquire()

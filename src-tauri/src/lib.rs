@@ -87,6 +87,8 @@ pub fn run() {
             lan_sharing::lan_sharing_stop,
             lan_sharing::lan_sharing_status,
             lan_sharing::lan_sharing_connect,
+            lan_sharing::lan_sharing_disconnect,
+            lan_sharing::lan_scan_pair,
             lan_sharing::lan_sharing_clipboard,
             cast::screen_platform,
             cast::screen_start,

@@ -1,12 +1,16 @@
 <script setup lang="ts">
+import { QrcodeSvg } from "qrcode.vue";
+import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
+import { parseEndpoint, parsePairCode } from "./lanPairing";
 import ScreenCast from "./ScreenCast.vue";
 import { invoke } from "@tauri-apps/api/core";
-import { onMounted, onUnmounted, ref } from "vue";
+import { nextTick, onMounted, onUnmounted, ref } from "vue";
 
 type Device = { name: string; ip: string; port: number };
 type Connection = { name: string; link: string };
 type Snapshot = {
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
+  address?: string; scanner?: boolean; reconnecting?: string[];
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
@@ -16,6 +20,11 @@ const snapshot = ref<Snapshot | null>(null);
 const name = ref("");
 const device = ref<Device | null>(null);
 const pin = ref("");
+const manual = ref(false);
+const address = ref("");
+const qrVisible = ref(false);
+let revision = 0;
+const pairingForm = ref<HTMLFormElement | null>(null);
 const peer = ref<Connection | null>(null);
 const text = ref("");
 const busy = ref(false);
@@ -23,12 +32,52 @@ const problem = ref("");
 const notice = ref("");
 let timer: ReturnType<typeof setInterval> | undefined;
 
+function cancelPairing() {
+  device.value = null;
+  manual.value = false;
+  address.value = "";
+  pin.value = "";
+}
+
+function beginPairing(target: Device | null, code = "") {
+  cancelPairing();
+  manual.value = !target;
+  device.value = target;
+  pin.value = code;
+  qrVisible.value = false;
+  problem.value = notice.value = "";
+  void nextTick(() => {
+    if (!code) pairingForm.value?.querySelector("input")?.focus();
+  });
+}
+
+function scan() {
+  void run(async () => {
+    const code = await invoke<string>("lan_scan_pair");
+    if (!code) return;
+    const scanned = parsePairCode(code);
+    beginPairing(scanned.device, scanned.pin);
+  });
+}
+
+function disconnect(connection: Connection) {
+  void run(async () => {
+    await invoke("lan_sharing_disconnect", { link: connection.link });
+    notice.value = "已断开与 " + connection.name + " 的连接。";
+  });
+}
+
 async function refresh(mutation = false) {
+  const request = ++revision;
   const fresh = await invoke<Snapshot>("lan_sharing_status");
-  if (busy.value && !mutation) return;
+  if (request !== revision || (busy.value && !mutation)) return;
+  if (fresh.pin !== snapshot.value?.pin) qrVisible.value = false;
   if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
   snapshot.value = fresh;
-  if (peer.value) peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
+  if (peer.value) {
+    peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
+    if (!peer.value) text.value = "";
+  }
 }
 
 async function run(action: () => Promise<void>) {
@@ -44,6 +93,8 @@ async function run(action: () => Promise<void>) {
     await refresh(true).catch(() => {});
   } finally {
     busy.value = false;
+    if (pin.value && device.value && !problem.value)
+      void nextTick(() => pairingForm.value?.querySelector<HTMLButtonElement>("button.primary")?.focus());
   }
 }
 
@@ -65,8 +116,7 @@ function toggle() {
   void run(async () => {
     if (snapshot.value?.enabled) {
       await invoke("lan_sharing_stop");
-      device.value = null;
-      pin.value = "";
+      cancelPairing();
       peer.value = null;
       text.value = "";
     } else {
@@ -79,9 +129,11 @@ function toggle() {
 
 function connect() {
   void run(async () => {
-    await invoke("lan_sharing_connect", { device: device.value, pin: pin.value });
-    pin.value = "";
-    device.value = null;
+    const target = manual.value ? parseEndpoint(address.value) : device.value;
+    if (!target) return;
+    if (target.ip + ":" + target.port === snapshot.value?.address) throw "请选择另一台设备。";
+    await invoke("lan_sharing_connect", { device: target, pin: pin.value.trim() });
+    cancelPairing();
     notice.value = "已连接，可在下方选择共享内容。";
   });
 }
@@ -136,30 +188,61 @@ onUnmounted(() => clearInterval(timer));
     </form>
 
     <template v-if="snapshot?.enabled">
-      <p>把本机配对码告诉对方，以允许对方连接。关闭共享后，配对码和连接立即失效。</p>
+      <div class="local-endpoint">
+        <strong>本机地址</strong><code>{{ snapshot.address }}</code>
+      </div>
+      <small>本机配对码仅供可信设备使用，成功使用后自动换码。</small>
       <output class="pair-code" aria-label="本机配对码">{{ snapshot.pin }}</output>
+      <div class="controls connect-actions">
+        <button v-if="snapshot.address" type="button" :aria-expanded="qrVisible" @click="qrVisible = !qrVisible">
+          <QrCode :size="17" aria-hidden="true"/>{{ qrVisible ? "收起二维码" : "出示二维码" }}
+        </button>
+        <button v-if="snapshot.scanner" type="button" :disabled="busy" @click="scan">
+          <ScanLine :size="17" aria-hidden="true"/>扫码连接
+        </button>
+        <button type="button" :disabled="busy" :aria-expanded="manual" @click="manual ? cancelPairing() : beginPairing(null)">
+          <Cable :size="17" aria-hidden="true"/>手动连接
+        </button>
+      </div>
+      <div v-if="qrVisible && snapshot.pin && snapshot.address" class="qr">
+        <QrcodeSvg :value="`autobackup://pair/v1/${snapshot.address}/${snapshot.pin}`" :size="212" :margin="4"
+          role="img" aria-label="本机一次性配对二维码" />
+        <small>请在另一台手机的「局域网互传」中扫码连接。</small>
+      </div>
       <h3>同一网络的设备</h3>
-      <p v-if="!snapshot.devices.length">正在发现附近设备。请在另一台设备也开启共享。</p>
+      <p v-if="!snapshot.devices.length">请在另一台设备开启共享。找不到设备时可输入对方地址。</p>
       <ul v-else>
         <li v-for="entry in snapshot.devices" :key="`${entry.ip}:${entry.port}`">
           <span>{{ entry.name }} <small>{{ entry.ip }}</small></span>
-          <button :disabled="busy" type="button" @click="device = entry; pin = ''">连接</button>
+          <button :disabled="busy" type="button" @click="beginPairing(entry)">连接</button>
         </li>
       </ul>
-      <form v-if="device" class="settings pairing" @submit.prevent="connect">
-        <label for="pair-code">{{ device.name }} 的配对码</label>
+      <form v-if="manual || device" ref="pairingForm" class="settings pairing" @submit.prevent="connect">
+        <template v-if="manual">
+          <label for="device-address">对方地址和端口</label>
+          <input id="device-address" v-model="address" required maxlength="21" autocomplete="off" placeholder="192.168.1.20:52180" />
+        </template>
+        <label for="pair-code">{{ device?.name || "对方" }} 的配对码</label>
+        <small v-if="device">{{ device.ip }}:{{ device.port }}</small>
         <div class="controls">
-          <input id="pair-code" v-model="pin" required maxlength="12" autocomplete="off" autocapitalize="off" />
+          <input id="pair-code" v-model="pin" required maxlength="12" placeholder="12 位配对码" autocomplete="off" autocapitalize="off" />
           <button class="primary" :disabled="busy">确认连接</button>
-          <button type="button" @click="device = null; pin = ''">取消</button>
+          <button type="button" :disabled="busy" @click="cancelPairing">取消</button>
         </div>
       </form>
       <h3>已连接</h3>
       <p v-if="!snapshot.connections.length">完成配对后可以双向共享。</p>
       <ul v-else>
         <li v-for="connection in snapshot.connections" :key="connection.link">
-          <span>{{ connection.name }}</span>
-          <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">选择</button>
+          <span>{{ connection.name }}
+            <small v-if="snapshot.reconnecting?.includes(connection.link)" role="status">正在重连…</small>
+          </span>
+          <div class="controls">
+            <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">选择</button>
+            <button type="button" :disabled="busy" :aria-label="'断开与' + connection.name + '的连接'" @click="disconnect(connection)">
+              <Unplug :size="15" aria-hidden="true"/>断开
+            </button>
+          </div>
         </li>
       </ul>
       <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
@@ -193,5 +276,11 @@ onUnmounted(() => clearInterval(timer));
 .settings, .paired { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
 .controls input { flex: 1 1 120px; }
 li { padding-block: 10px; border-bottom: 1px solid var(--border); }
-.pair-code { padding: 14px; background: var(--accent); color: var(--accent-foreground); text-align: center; font: 600 22px monospace; letter-spacing: .14em; border-radius: var(--radius); }
+.local-endpoint { display: flex; gap: 8px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.local-endpoint code { user-select: all; font-size: 14px; }
+.connect-actions button { flex: 1 1 auto; }
+.qr { display: grid; justify-items: center; gap: 8px; text-align: center; }
+.qr svg { max-width: 100%; height: auto; border-radius: var(--radius); }
+.pairing { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.pair-code { padding: 14px 4px; background: var(--accent); color: var(--accent-foreground); text-align: center; font: 600 clamp(18px, 5vw, 22px) monospace; letter-spacing: .14em; border-radius: var(--radius); }
 </style>

@@ -1,4 +1,5 @@
 use crate::{HttpError, Receiver, authorized, invite_url, lan_ip};
+use axum::body::Bytes;
 use axum::{
     Json,
     extract::{ConnectInfo, Path, State},
@@ -10,10 +11,10 @@ use sha2::Sha256;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
-use axum::body::Bytes;
 use url::Url;
 
 #[derive(Deserialize, Serialize)]
@@ -22,6 +23,8 @@ pub(crate) struct Registration {
     device: Connection,
     #[serde(default)]
     screen_proof: Vec<u8>,
+    #[serde(default)]
+    sessions: bool,
 }
 
 type Screen = Option<(String, Instant, Bytes)>;
@@ -52,6 +55,8 @@ pub(crate) struct Pair {
 pub(crate) struct Paired {
     device: Connection,
     proof: Vec<u8>,
+    #[serde(default)]
+    sessions: bool,
 }
 
 fn proof(pin: &str, role: &str, nonce: &str, link: &str) -> Hmac<Sha256> {
@@ -64,11 +69,35 @@ fn proof(pin: &str, role: &str, nonce: &str, link: &str) -> Hmac<Sha256> {
     mac
 }
 
+struct Pairing {
+    pin: String,
+    pending: Option<(String, Instant)>,
+}
+
+impl Pairing {
+    fn new() -> Self {
+        Self {
+            pin: random_token()[..12].to_owned(),
+            pending: None,
+        }
+    }
+}
+
+fn random_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+struct Peer {
+    device: Connection,
+    grant: String,
+    key: [u8; 32],
+    missed: u32,
+}
+
 pub struct Sharing {
-    pub pin: String,
+    pairing: Mutex<Pairing>,
     own: Connection,
-    peers: Mutex<HashMap<String, Connection>>,
-    screen_keys: Mutex<HashMap<String, [u8; 32]>>,
+    peers: Mutex<HashMap<String, Peer>>,
     screen: Mutex<Screen>,
     attempts: Mutex<(Instant, u32)>,
     clipboard: Mutex<Option<String>>,
@@ -81,25 +110,138 @@ pub fn valid_name(name: &str) -> bool {
 impl Sharing {
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
-            pin: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(),
+            pairing: Mutex::new(Pairing::new()),
             own: Connection { name, link: url },
             peers: Mutex::default(),
-            screen_keys: Mutex::default(),
             screen: Mutex::default(),
             attempts: Mutex::new((Instant::now(), 0)),
             clipboard: Mutex::default(),
         }
     }
 
+    pub async fn pin(&self) -> String {
+        self.pairing.lock().await.pin.clone()
+    }
+
+    fn issue(&self, token: &str) -> Connection {
+        let base = self.own.link.rsplit_once('/').unwrap().0;
+        Connection {
+            name: self.own.name.clone(),
+            link: format!("{base}/{token}"),
+        }
+    }
+
     pub async fn connections(&self) -> Vec<Connection> {
-        self.peers.lock().await.values().cloned().collect()
+        self.peers
+            .lock()
+            .await
+            .values()
+            .map(|peer| peer.device.clone())
+            .collect()
+    }
+
+    pub async fn reconnecting(&self) -> Vec<String> {
+        self.peers
+            .lock()
+            .await
+            .values()
+            .filter(|peer| peer.missed >= 2)
+            .map(|peer| peer.device.link.clone())
+            .collect()
+    }
+
+    pub(super) async fn granted_link(&self, token: &str) -> Result<String, HttpError> {
+        self.peers
+            .lock()
+            .await
+            .values()
+            .find(|peer| peer.grant == token)
+            .map(|peer| peer.device.link.clone())
+            .ok_or((StatusCode::GONE, "连接已失效"))
+    }
+
+    async fn remember(
+        self: &Arc<Self>,
+        device: Connection,
+        grant: String,
+        key: [u8; 32],
+        sessions: bool,
+    ) -> Result<(), String> {
+        let link = device.link.clone();
+        let mut peers = self.peers.lock().await;
+        let endpoint = link.rsplit_once('/').unwrap().0;
+        if peers.len() >= 32
+            && !peers
+                .keys()
+                .any(|k| k.rsplit_once('/').unwrap().0 == endpoint)
+        {
+            return Err("连接数量已满。".into());
+        }
+        peers.retain(|k, _| k.rsplit_once('/').unwrap().0 != endpoint);
+        peers.insert(
+            link.clone(),
+            Peer {
+                device,
+                grant,
+                key,
+                missed: 0,
+            },
+        );
+        if sessions {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let Ok(http) = client() else { return };
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let Some(active) = weak.upgrade() else { break };
+                    if !active.peers.lock().await.contains_key(&link) {
+                        break;
+                    }
+                    let status = http
+                        .get(format!("{link}/session"))
+                        .send()
+                        .await
+                        .ok()
+                        .map(|r| r.status());
+                    active.record_status(&link, status).await;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn record_status(&self, link: &str, status: Option<StatusCode>) {
+        let mut peers = self.peers.lock().await;
+        let Some(peer) = peers.get_mut(link) else {
+            return;
+        };
+        if status == Some(StatusCode::NO_CONTENT) {
+            peer.missed = 0;
+        } else if status == Some(StatusCode::GONE) || peer.missed >= 23 {
+            peers.remove(link);
+        } else {
+            peer.missed += 1;
+        }
+    }
+
+    pub async fn disconnect(&self, link: &str) -> Result<(), String> {
+        if self.peers.lock().await.remove(link).is_none() {
+            return Err("设备已断开。".into());
+        }
+        // Local revocation takes effect even when the other side is offline.
+        let _ = client()?
+            .delete(format!("{link}/session"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+        Ok(())
     }
 
     pub async fn received_clipboard(&self) -> Option<String> {
         self.clipboard.lock().await.clone()
     }
 
-    pub async fn connect(&self, peer: Device, pin: String) -> Result<(), String> {
+    pub async fn connect(self: &Arc<Self>, peer: Device, pin: String) -> Result<(), String> {
         if !lan_ip(peer.ip)
             || peer.port == 0
             || !valid_name(&peer.name)
@@ -107,6 +249,13 @@ impl Sharing {
             || !pin.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err("设备或配对码无效。".into());
+        }
+        if self
+            .own
+            .link
+            .starts_with(&format!("http://{}:{}/", peer.ip, peer.port))
+        {
+            return Err("请选择另一台设备。".into());
         }
         let client = client()?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -141,12 +290,17 @@ impl Sharing {
         {
             return Err("配对响应与所选设备不匹配。".into());
         }
+        let grant = random_token();
+        let own = self.issue(&grant);
         let registered = client
             .post(format!("{}/peer", connection.link))
             .json(&Registration {
-                device: self.own.clone(),
-                screen_proof: proof(&pin, "screen-register", &self.own.link, &connection.link)
-                    .finalize().into_bytes().to_vec(),
+                device: own.clone(),
+                sessions: true,
+                screen_proof: proof(&pin, "screen-register", &own.link, &connection.link)
+                    .finalize()
+                    .into_bytes()
+                    .to_vec(),
             })
             .send()
             .await
@@ -154,21 +308,20 @@ impl Sharing {
         if !registered.status().is_success() {
             return Err("对方拒绝了双向连接。".into());
         }
-        self.screen_keys.lock().await.insert(connection.link.clone(),
-            proof(&pin, "screen-key", &self.own.link, &connection.link).finalize().into_bytes().into());
-        self.peers
-            .lock()
-            .await
-            .insert(connection.link.clone(), connection);
-        Ok(())
+        let key = proof(&pin, "screen-key", &own.link, &connection.link)
+            .finalize()
+            .into_bytes()
+            .into();
+        self.remember(connection, grant, key, paired.sessions).await
     }
 
     pub async fn screen_key(&self, link: &str) -> Result<[u8; 32], String> {
-        if !self.peers.lock().await.contains_key(link) {
-            return Err("请先配对设备。".into());
-        }
-        self.screen_keys.lock().await.get(link).copied()
-            .ok_or_else(|| "请在两端更新应用并重新配对。".into())
+        self.peers
+            .lock()
+            .await
+            .get(link)
+            .map(|peer| peer.key)
+            .ok_or_else(|| "请先配对设备。".into())
     }
 
     pub async fn publish_screen(&self, link: String, encrypted: Vec<u8>) {
@@ -225,19 +378,24 @@ pub(crate) async fn pair(
         return Err((StatusCode::TOO_MANY_REQUESTS, "请稍后重试"));
     }
     attempts.1 += 1;
+    let mut pairing = sharing.pairing.lock().await;
     if !crate::valid_id(&request.nonce)
-        || proof(&sharing.pin, "client", &request.nonce, "")
+        || proof(&pairing.pin, "client", &request.nonce, "")
             .verify_slice(&request.proof)
             .is_err()
     {
         return Err((StatusCode::FORBIDDEN, "配对码错误"));
     }
+    let token = random_token();
+    let device = sharing.issue(&token);
+    pairing.pending = Some((token, Instant::now()));
     Ok(Json(Paired {
-        proof: proof(&sharing.pin, "server", &request.nonce, &sharing.own.link)
+        proof: proof(&pairing.pin, "server", &request.nonce, &device.link)
             .finalize()
             .into_bytes()
             .to_vec(),
-        device: sharing.own.clone(),
+        device,
+        sessions: true,
     }))
 }
 
@@ -248,7 +406,7 @@ pub(crate) async fn register_peer(
     Json(registration): Json<Registration>,
 ) -> Result<StatusCode, HttpError> {
     let device = registration.device;
-    authorized(&receiver, &token)?;
+    authorized(&receiver, &receiver.token)?;
     let sharing = receiver
         .sharing
         .as_ref()
@@ -259,18 +417,45 @@ pub(crate) async fn register_peer(
     {
         return Err((StatusCode::BAD_REQUEST, "设备地址不匹配"));
     }
-    let mut peers = sharing.peers.lock().await;
-    if peers.len() >= 32 && !peers.contains_key(&device.link) {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "连接数量已满"));
-    }
-    if proof(&sharing.pin, "screen-register", &device.link, &sharing.own.link)
-        .verify_slice(&registration.screen_proof).is_ok()
+    let mut pairing = sharing.pairing.lock().await;
+    let own = sharing.issue(&token);
+    if !matches!(&pairing.pending, Some((pending, issued)) if *pending == token && issued.elapsed() < Duration::from_secs(30))
+        || proof(&pairing.pin, "screen-register", &device.link, &own.link)
+            .verify_slice(&registration.screen_proof)
+            .is_err()
     {
-        sharing.screen_keys.lock().await.insert(device.link.clone(),
-            proof(&sharing.pin, "screen-key", &device.link, &sharing.own.link)
-                .finalize().into_bytes().into());
+        return Err((StatusCode::FORBIDDEN, "配对凭据已失效"));
     }
-    peers.insert(device.link.clone(), device);
+    let key = proof(&pairing.pin, "screen-key", &device.link, &own.link)
+        .finalize()
+        .into_bytes()
+        .into();
+    sharing
+        .remember(device, token, key, registration.sessions)
+        .await
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "连接数量已满"))?;
+    *pairing = Pairing::new();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn heartbeat(
+    State(receiver): State<Receiver>,
+    Path(token): Path<String>,
+) -> Result<StatusCode, HttpError> {
+    crate::authorize_data(&receiver, &token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn leave(
+    State(receiver): State<Receiver>,
+    Path(token): Path<String>,
+) -> Result<StatusCode, HttpError> {
+    let sharing = receiver
+        .sharing
+        .as_ref()
+        .ok_or((StatusCode::NOT_FOUND, "未开启共享"))?;
+    let link = sharing.granted_link(&token).await?;
+    sharing.peers.lock().await.remove(&link);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -279,11 +464,15 @@ pub(crate) async fn screen(
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     Path(token): Path<String>,
 ) -> Result<impl axum::response::IntoResponse, HttpError> {
-    authorized(&receiver, &token)?;
-    let sharing = receiver.sharing.as_ref().ok_or((StatusCode::NOT_FOUND, "未开启共享"))?;
+    crate::authorize_data(&receiver, &token).await?;
+    let sharing = receiver
+        .sharing
+        .as_ref()
+        .ok_or((StatusCode::NOT_FOUND, "未开启共享"))?;
     let current = sharing.screen.lock().await;
     let (target, time, bytes) = current.as_ref().ok_or((StatusCode::NOT_FOUND, "未投屏"))?;
-    if time.elapsed() > Duration::from_secs(3)
+    if sharing.granted_link(&token).await? != *target
+        || time.elapsed() > Duration::from_secs(3)
         || !matches!(invite_url(target).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
     {
         return Err((StatusCode::NOT_FOUND, "未投屏"));
@@ -296,7 +485,7 @@ pub(crate) async fn clipboard(
     Path(token): Path<String>,
     text: String,
 ) -> Result<StatusCode, HttpError> {
-    authorized(&receiver, &token)?;
+    crate::authorize_data(&receiver, &token).await?;
     let sharing = receiver
         .sharing
         .as_ref()
@@ -334,18 +523,40 @@ mod tests {
         };
         assert!(sharing.screen_key(&link).await.is_err());
         let source: SocketAddr = "192.168.1.3:8081".parse().unwrap();
+        let pin = sharing.pin().await;
+        sharing.pairing.lock().await.pending = Some((token.clone(), Instant::now()));
         let registration = Registration {
-            device: Connection { name: "手机".into(), link: link.clone() },
-            screen_proof: proof(&sharing.pin, "screen-register", &link, &own)
-                .finalize().into_bytes().to_vec(),
+            sessions: true,
+            device: Connection {
+                name: "手机".into(),
+                link: link.clone(),
+            },
+            screen_proof: proof(&pin, "screen-register", &link, &own)
+                .finalize()
+                .into_bytes()
+                .to_vec(),
         };
-        register_peer(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Json(registration))
-            .await.unwrap();
-        let expected: [u8; 32] = proof(&sharing.pin, "screen-key", &link, &own)
-            .finalize().into_bytes().into();
+        register_peer(
+            State(receiver.clone()),
+            ConnectInfo(source),
+            Path(token.clone()),
+            Json(registration),
+        )
+        .await
+        .unwrap();
+        let expected: [u8; 32] = proof(&pin, "screen-key", &link, &own)
+            .finalize()
+            .into_bytes()
+            .into();
         assert_eq!(sharing.screen_key(&link).await.unwrap(), expected);
         sharing.publish_screen(link, vec![1, 2, 3]).await;
-        let read = |ip| screen(State(receiver.clone()), ConnectInfo(ip), Path(token.clone()));
+        let read = |ip| {
+            screen(
+                State(receiver.clone()),
+                ConnectInfo(ip),
+                Path(token.clone()),
+            )
+        };
         assert!(read(source).await.is_ok());
         assert!(read("192.168.1.4:8081".parse().unwrap()).await.is_err());
         sharing.clear_screen().await;
@@ -389,8 +600,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let pin = sharing.pin().await;
         let request = Pair {
-            proof: proof(&sharing.pin, "client", &nonce, "")
+            proof: proof(&pin, "client", &nonce, "")
                 .finalize()
                 .into_bytes()
                 .to_vec(),
@@ -405,18 +617,29 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(accepted.device.link, link);
+        assert_ne!(accepted.device.link, link);
+        let link = accepted.device.link;
+        let grant = link.rsplit_once('/').unwrap().1.to_owned();
+        assert!(sharing.granted_link(&grant).await.is_err());
         assert!(
-            proof(&sharing.pin, "server", &nonce, &link)
+            proof(&pin, "server", &nonce, &link)
                 .verify_slice(&accepted.proof)
                 .is_ok()
         );
         assert!(
-            proof(&sharing.pin, "server", &nonce, "other")
+            proof(&pin, "server", &nonce, "other")
                 .verify_slice(&accepted.proof)
                 .is_err()
         );
 
+        let remote = Connection {
+            name: "电脑".into(),
+            link: "http://192.168.1.1:9123/0123456789abcdef0123456789abcdef".into(),
+        };
+        sharing
+            .remember(remote, grant, [1; 32], false)
+            .await
+            .unwrap();
         let url = format!("{link}/clipboard");
         let result = client.put(&url).body("剪贴板文字").send().await.unwrap();
         assert_eq!(result.status(), StatusCode::NO_CONTENT);
@@ -428,5 +651,134 @@ mod tests {
         let denied = client.put(url).body("已关闭").send().await.unwrap();
         assert_eq!(denied.status(), StatusCode::GONE);
         server.abort();
+    }
+    #[tokio::test]
+    async fn single_use_pairing_is_bound_to_grant_and_revoked_independently() {
+        let token = random_token();
+        let sharing = Arc::new(Sharing::new(
+            "电脑".into(),
+            format!("http://192.168.1.1:8000/{token}"),
+        ));
+        let (_stop, stop) = watch::channel(false);
+        let receiver = Receiver {
+            token,
+            directory: PathBuf::new(),
+            stop,
+            slots: Arc::new(Semaphore::new(4)),
+            sharing: Some(sharing.clone()),
+        };
+        let pin = sharing.pin().await;
+        let nonce = random_token();
+        let request = || {
+            Json(Pair {
+                nonce: nonce.clone(),
+                proof: proof(&pin, "client", &nonce, "")
+                    .finalize()
+                    .into_bytes()
+                    .to_vec(),
+            })
+        };
+        let issued = pair(State(receiver.clone()), request())
+            .await
+            .unwrap()
+            .0
+            .device
+            .link;
+        let grant = issued.rsplit_once('/').unwrap().1.to_owned();
+        let source: SocketAddr = "192.168.1.2:4567".parse().unwrap();
+        let link = format!("http://192.168.1.2:8765/{}", random_token());
+        let register = |key: &str| {
+            register_peer(
+                State(receiver.clone()),
+                ConnectInfo(source),
+                Path(grant.clone()),
+                Json(Registration {
+                    device: Connection {
+                        name: "手机".into(),
+                        link: link.clone(),
+                    },
+                    screen_proof: proof(key, "screen-register", &link, &issued)
+                        .finalize()
+                        .into_bytes()
+                        .to_vec(),
+                    sessions: true,
+                }),
+            )
+        };
+        assert!(register("wrong").await.is_err());
+        assert!(sharing.connections().await.is_empty());
+        assert!(register(&pin).await.is_ok());
+        assert_ne!(sharing.pin().await, pin);
+        assert!(register(&pin).await.is_err());
+        assert!(pair(State(receiver.clone()), request()).await.is_err());
+        let other = random_token();
+        let tablet = Connection {
+            name: "平板".into(),
+            link: format!("http://192.168.1.3:8765/{}", random_token()),
+        };
+        sharing
+            .remember(tablet.clone(), other.clone(), [5; 32], false)
+            .await
+            .unwrap();
+        assert!(
+            heartbeat(State(receiver.clone()), Path(grant.clone()))
+                .await
+                .is_ok()
+        );
+        leave(State(receiver.clone()), Path(grant.clone()))
+            .await
+            .unwrap();
+        assert!(
+            heartbeat(State(receiver.clone()), Path(grant.clone()))
+                .await
+                .is_err()
+        );
+        assert!(
+            clipboard(State(receiver.clone()), Path(grant), "stale".into())
+                .await
+                .is_err()
+        );
+        assert!(sharing.screen_key(&link).await.is_err());
+        assert!(sharing.screen_key(&tablet.link).await.is_ok());
+        assert!(heartbeat(State(receiver), Path(other)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn temporary_outage_recovers_but_closed_or_expired_session_is_not_restored() {
+        let sharing = Arc::new(Sharing::new(
+            "本机".into(),
+            format!("http://192.168.1.3:8000/{}", random_token()),
+        ));
+        for closed in [false, true] {
+            let device = Connection {
+                name: "手机".into(),
+                link: format!("http://192.168.1.4:8001/{}", random_token()),
+            };
+            let link = device.link.clone();
+            sharing
+                .remember(device, random_token(), [3; 32], false)
+                .await
+                .unwrap();
+            sharing.record_status(&link, None).await;
+            assert!(sharing.reconnecting().await.is_empty());
+            sharing.record_status(&link, None).await;
+            assert_eq!(sharing.reconnecting().await, vec![link.clone()]);
+            sharing
+                .record_status(&link, Some(StatusCode::NO_CONTENT))
+                .await;
+            assert!(sharing.reconnecting().await.is_empty());
+            assert_eq!(sharing.screen_key(&link).await.unwrap(), [3; 32]);
+            if closed {
+                sharing.record_status(&link, Some(StatusCode::GONE)).await;
+            } else {
+                for _ in 0..24 {
+                    sharing.record_status(&link, None).await;
+                }
+            }
+            sharing
+                .record_status(&link, Some(StatusCode::NO_CONTENT))
+                .await;
+            assert!(sharing.connections().await.is_empty());
+        }
     }
 }

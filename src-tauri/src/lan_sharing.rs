@@ -11,7 +11,9 @@ use tokio::sync::Mutex;
 struct Active {
     session: Session,
     #[cfg(not(target_os = "ios"))]
-    discovery: autobackup_lan::discovery::Discovery,
+    discovery: Option<autobackup_lan::discovery::Discovery>,
+    address: String,
+    discovery_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -22,6 +24,9 @@ pub struct Snapshot {
     enabled: bool,
     name: Option<String>,
     pin: Option<String>,
+    address: Option<String>,
+    scanner: bool,
+    reconnecting: Vec<String>,
     devices: Vec<Device>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
@@ -114,19 +119,20 @@ pub async fn lan_sharing_start(app: AppHandle, name: String) -> Result<(), Strin
         .and_then(|url| url.port())
         .ok_or("无法确定共享端口。")?;
 
+    // Multicast discovery can be unavailable even when unicast works.
     #[cfg(not(target_os = "ios"))]
-    let discovery = autobackup_lan::discovery::Discovery::start(&name, ip, port)
-        .map_err(|_| "无法启用设备发现，请检查当前网络。")?;
+    let discovery = autobackup_lan::discovery::Discovery::start(&name, ip, port).ok();
+    #[cfg(not(target_os = "ios"))]
+    let available = discovery.is_some();
+    #[cfg(target_os = "ios")]
+    let available = true;
     #[cfg(mobile)]
-    {
-        let _: serde_json::Value = native(
-            &app,
-            "startDiscovery",
-            serde_json::json!({ "name": name, "port": port }),
-        )
-        .await?;
-    }
+    let available = native::<serde_json::Value>(
+        &app, "startDiscovery", serde_json::json!({ "name": name, "port": port }),
+    ).await.is_ok() && available;
     *active = Some(Active {
+        address: format!("{ip}:{port}"),
+        discovery_error: (!available).then(|| "附近设备发现不可用，请扫码或输入地址连接。".into()),
         session,
         #[cfg(not(target_os = "ios"))]
         discovery,
@@ -160,7 +166,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
     };
     let sharing = active.session.sharing.as_ref().ok_or("共享尚未开启。")?;
     #[cfg(not(target_os = "ios"))]
-    let (devices, error) = (active.discovery.devices(), None);
+    let (devices, error) = (active.discovery.as_ref().map(|d| d.devices()).unwrap_or_default(), None);
     #[cfg(target_os = "ios")]
     let (devices, error) = {
         #[derive(serde::Deserialize)]
@@ -168,15 +174,20 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
             devices: Vec<Device>,
             error: Option<String>,
         }
-        let snapshot: NativeSnapshot = native(&app, "discoveryStatus", ()).await?;
-        (snapshot.devices, snapshot.error)
+        match native::<NativeSnapshot>(&app, "discoveryStatus", ()).await {
+            Ok(snapshot) => (snapshot.devices, snapshot.error),
+            Err(error) => (vec![], Some(error)),
+        }
     };
     Ok(Snapshot {
         enabled: true,
         name,
-        pin: Some(sharing.pin.clone()),
+        pin: Some(sharing.pin().await),
+        address: Some(active.address.clone()),
+        scanner: cfg!(mobile),
+        reconnecting: sharing.reconnecting().await,
         devices,
-        error,
+        error: error.or_else(|| active.discovery_error.clone()),
         connections: sharing.connections().await,
         clipboard: sharing.received_clipboard().await,
     })
@@ -195,6 +206,27 @@ pub async fn lan_sharing_connect(
         .and_then(|active| active.session.sharing.as_ref())
         .ok_or("请先开启共享。")?;
     sharing.connect(device, pin.trim().to_owned()).await
+}
+
+#[tauri::command]
+pub async fn lan_sharing_disconnect(app: AppHandle, link: String) -> Result<(), String> {
+    shared(&app).await?.disconnect(&link).await
+}
+
+#[tauri::command]
+pub async fn lan_scan_pair(app: AppHandle) -> Result<String, String> {
+    #[cfg(mobile)]
+    {
+        shared(&app).await?;
+        let result: serde_json::Value = native(&app, "scanPair", ()).await
+            .map_err(|_| "无法启动扫码，请检查相机权限。")?;
+        Ok(result["code"].as_str().unwrap_or_default().to_string())
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        Err("请用手机扫描配对码。".into())
+    }
 }
 
 #[tauri::command]

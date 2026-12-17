@@ -358,6 +358,29 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun scanPair(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                val options = com.journeyapps.barcodescanner.ScanOptions()
+                    .setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                    .setBeepEnabled(false).setOrientationLocked(false)
+                    .setPrompt("扫描对方设备上的 AutoBackup 配对二维码")
+                    .addExtra(com.google.zxing.client.android.Intents.Scan.MISSING_CAMERA_PERMISSION_DIALOG_MESSAGE,
+                        "扫码需要相机权限，请在系统设置中允许访问相机。")
+                startActivityForResult(invoke, options.createScanIntent(host), "pairScanned")
+            } catch (_: RuntimeException) {
+                invoke.reject("无法启动相机")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun pairScanned(invoke: Invoke, result: ActivityResult) {
+        val value = com.journeyapps.barcodescanner.ScanContract().parseResult(result.resultCode, result.data)
+        invoke.resolve(JSObject().apply { put("code", value.contents.orEmpty()) })
+    }
+
+    @Command
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
         host.runOnUiThread {

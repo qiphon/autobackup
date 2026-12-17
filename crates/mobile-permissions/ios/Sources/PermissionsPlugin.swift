@@ -175,6 +175,21 @@ final class PermissionsPlugin: Plugin {
         } catch { invoke.reject("无法更新下载进度") }
     }
 
+    @objc func scanPair(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            guard let host = self.manager.viewController, host.presentedViewController == nil else {
+                invoke.reject("无法启动相机")
+                return
+            }
+            let scanner = BrowserQrScanner()
+            scanner.modalPresentationStyle = .fullScreen
+            scanner.instruction = "扫描对方设备上的 AutoBackup 配对二维码"
+            scanner.onCancel = { invoke.resolve(["code": ""]) }
+            scanner.onScan = { value in invoke.resolve(["code": value]) }
+            host.present(scanner, animated: true)
+        }
+    }
+
     @objc func openBrowser(_ invoke: Invoke) {
         do {
             let args = try invoke.parseArgs(BrowserArgs.self)

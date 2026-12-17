@@ -1180,3 +1180,68 @@ it.each([["mp4","video"],["mp3","audio"]])("网盘 %s 加载失败自动换链�
     expect(count).toBe(3);
   } finally { play.mockRestore(); }
 });
+
+it("扫码只预填局域网目标，确认后才发送配对请求", async () => {
+  Object.assign(responses.lan_sharing_status, {
+    enabled:true, scanner:true, address:"192.168.0.2:49152", pin:"112233445566"
+  });
+  const view = await render(Sharing);
+  await click(view, "出示二维码");
+  expect(view.find(".qr svg").exists()).toBe(true);
+  responses.lan_scan_pair = "autobackup://pair/v1/192.168.0.3:43210/abcdef012345";
+  await click(view, "扫码连接");
+  expect(view.find(".qr").exists()).toBe(false);
+  expect(view.get("#pair-code").element.value).toBe("abcdef012345");
+  expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_connect")).toBe(false);
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", {
+    device:{name:"192.168.0.3",ip:"192.168.0.3",port:43210},pin:"abcdef012345"
+  });
+  expect(view.find(".pairing").exists()).toBe(false);
+});
+
+it("取消扫码、普通网址和外网二维码都不发起配对", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled:true, scanner:true });
+  const view = await render(Sharing);
+  for (const value of ["", "https://example.org", "autobackup://pair/v1/8.8.8.8:443/1234567890ab"]) {
+    responses.lan_scan_pair = value;
+    await click(view, "扫码连接");
+    expect(view.find(".pairing").exists()).toBe(false);
+    expect(view.find('[role="alert"]').exists()).toBe(!!value);
+  }
+  expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_connect")).toBe(false);
+});
+
+it("发现失败仍能按地址配对，排除本机、非法端口和外网地址", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled:true, address:"10.0.0.1:5555", error:"附近设备发现不可用" });
+  const view = await render(Sharing);
+  await click(view, "手动连接");
+  await view.get("#pair-code").setValue("ab1234567890");
+  for (const addr of ["10.0.0.1:5555","10.0.0.7:0","10.0.0.3:65536","192.168.0.300:80","172.32.0.1:8080","localhost:3000"]) {
+    await view.get("#device-address").setValue(addr);
+    await view.get(".pairing").trigger("submit");
+    await flushPromises();
+    expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_connect")).toBe(false);
+  }
+  await view.get("#device-address").setValue("172.16.1.2:32123");
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", {
+    device:{name:"172.16.1.2",ip:"172.16.1.2",port:32123},pin:"ab1234567890"
+  });
+});
+
+it("短暂掉线显示重连，单独断开不关闭其他设备", async () => {
+  const other = { name:"平板", link:"http://192.168.1.8:8712/tablet" };
+  Object.assign(responses.lan_sharing_status, {enabled:true, connections:[peer,other], reconnecting:[peer.link]});
+  responses.lan_sharing_disconnect = () => { responses.lan_sharing_status.connections = [other]; };
+  const view = await render(Sharing);
+  expect(view.text()).toContain("正在重连");
+  await click(view,"选择");
+  await click(view,"断开");
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_disconnect",{link:peer.link});
+  expect(view.text()).toContain("平板");
+  expect(view.find("#share-text").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_stop")).toBe(false);
+});

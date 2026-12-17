@@ -2,6 +2,8 @@ import AVFoundation
 import UIKit
 
 final class BrowserQrScanner: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var instruction = "将相机对准网址二维码"
+    var onCancel: (() -> Void)?
     var onScan: ((String) -> Void)?
     private let session = AVCaptureSession()
     private let cameraQueue = DispatchQueue(label: "autobackup.browser.qr")
@@ -14,7 +16,7 @@ final class BrowserQrScanner: UIViewController, AVCaptureMetadataOutputObjectsDe
         view.backgroundColor = .black
         preview.videoGravity = .resizeAspectFill
         view.layer.addSublayer(preview)
-        prompt.text = "将相机对准网址二维码"
+        prompt.text = instruction
         prompt.textColor = .white
         prompt.backgroundColor = .black.withAlphaComponent(0.7)
         prompt.numberOfLines = 0
@@ -85,8 +87,8 @@ final class BrowserQrScanner: UIViewController, AVCaptureMetadataOutputObjectsDe
         guard !finished else { return }
         finished = true
         cameraQueue.async { [session] in session.stopRunning() }
-        dismiss(animated: true) { [onScan] in
-            if let value = value { onScan?(value) }
+        dismiss(animated: true) { [onScan, onCancel] in
+            if let value = value { onScan?(value) } else { onCancel?() }
         }
     }
 }
