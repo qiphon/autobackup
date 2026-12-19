@@ -986,6 +986,90 @@ it("视频直连本机流，缓冲超时后可重新取票并继续播放", asyn
   expect(invoke).not.toHaveBeenCalledWith("drive_download",expect.anything());
 });
 
+async function androidVideo() {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = { items:[{ name:"相机.mp4", id:"76", size:1e9 }], more:false };
+  responses.drive_preview = { ticket:"movie", url:"http://127.0.0.1:49152/movie", native_video:true };
+  const view = await render(App);
+  await click(view, "网盘");
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  return view;
+}
+
+it("Android 视频缓冲有进展时保持播放，停滞后交给系统播放器并保留进度", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    let dismiss;
+    responses.drive_native_video = () => new Promise(resolve => { dismiss = resolve; });
+    const view = await androidVideo();
+    const video = view.get("video");
+    let end = 0;
+    Object.defineProperty(video.element, "buffered", { value:{ length:1, end:() => end } });
+    video.element.currentTime = 4.25;
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(10000);
+      end += 2;
+      await video.trigger("progress");
+    }
+    expect(view.find("video").exists()).toBe(true);
+    await vi.advanceTimersByTimeAsync(10000);
+    await video.trigger("progress");
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(invoke).toHaveBeenCalledWith("drive_native_video", { ticket:"movie", position:4250 });
+    expect(view.find("video").exists()).toBe(false);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalledWith("drive_close", expect.anything());
+    dismiss();
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
+    expect(view.find("[role=dialog]").exists()).toBe(false);
+  } finally { play.mockRestore(); load.mockRestore(); }
+});
+
+it("Android 视频首帧没有进展时自动切换一次，关闭后迟到的错误不影响新预览", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockReturnValue(new Promise(() => {}));
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    let reject;
+    responses.drive_native_video = () => new Promise((_, fail) => { reject = fail; });
+    const view = await androidVideo();
+    await vi.advanceTimersByTimeAsync(31000);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "drive_native_video")).toHaveLength(1);
+    await click(view, "关闭预览");
+    responses.drive_preview = { ticket:"next", url:"http://127.0.0.1:49153/next", native_video:true };
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+    reject("系统播放器读取视频失败");
+    await flushPromises();
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    expect(view.text()).not.toContain("重试播放");
+  } finally { play.mockRestore(); load.mockRestore(); }
+});
+
+it("Android 视频自动播放被拦截时等待点击，不误报超时，系统播放失败可重试", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play")
+    .mockRejectedValueOnce(new DOMException("gesture", "NotAllowedError")).mockResolvedValue(undefined);
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    responses.drive_native_video = () => Promise.reject("系统播放器无法解码此视频");
+    const view = await androidVideo();
+    await vi.advanceTimersByTimeAsync(35000);
+    await click(view, "播放视频");
+    expect(play).toHaveBeenCalledTimes(2);
+    await view.get("video").trigger("playing");
+    await click(view, "使用系统播放器");
+    expect(invoke).toHaveBeenCalledWith("drive_native_video", { ticket:"movie", position:0 });
+    expect(view.text()).toContain("系统播放器无法解码此视频");
+    expect(view.text()).toContain("重试播放");
+    expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
+  } finally { play.mockRestore(); load.mockRestore(); }
+});
+
 it("视频链接迟到时释放过期会话，避免卡住目录", async () => {
   vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
   responses.baidu_auth_status = connected;

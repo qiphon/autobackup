@@ -111,17 +111,23 @@ fn partial_end(value: &str, start: u64, size: u64) -> Option<u64> {
         .then_some(last)
 }
 
+// A player normally asks for 0- and then seeks to the MP4 index near EOF.
+// Keep CDN requests small without shortening the HTTP response to the player.
+const WINDOW: u64 = 2 * 1024 * 1024;
+
 async fn upstream(video: &Video, start: u64, end: u64) -> Option<Part> {
     let mut link = video.link.clone();
-    let mut ranged = true;
+    let limit = end.min(start.saturating_add(WINDOW - 1));
+    let mut range = Some(format!("bytes={start}-{limit}"));
+    let mut try_open_end = start >= WINDOW;
     for _ in 0..8 {
         let request = video
             .client
             .get(link.clone())
             .header(header::USER_AGENT, "pan.baidu.com")
             .header(header::ACCEPT_ENCODING, "identity");
-        let response = if ranged {
-            request.header(header::RANGE, format!("bytes={start}-{end}"))
+        let response = if let Some(value) = &range {
+            request.header(header::RANGE, value)
         } else {
             request
         }
@@ -137,12 +143,23 @@ async fn upstream(video: &Video, start: u64, end: u64) -> Option<Part> {
             if !permitted(&next) {
                 return None;
             }
+            // A redirector may reject Range while the storage host supports it.
+            if range.is_none() {
+                range = Some(format!("bytes={start}-{limit}"));
+            }
             link = next;
             continue;
         }
-        if ranged && matches!(response.status().as_u16(), 400 | 403 | 416) {
-            ranged = false;
-            link = video.link.clone();
+        let refused = matches!(response.status().as_u16(), 400 | 403 | 416);
+        // Some hosts ignore bounded ranges. Try an open-ended seek before
+        // discarding potentially gigabytes from a whole-file response.
+        if try_open_end && (refused || response.status() == StatusCode::OK) {
+            try_open_end = false;
+            range = Some(format!("bytes={start}-"));
+            continue;
+        }
+        if range.is_some() && refused {
+            range = None;
             continue;
         }
         let headers = response.headers();
@@ -332,6 +349,61 @@ mod tests {
         Playback::start(&source, mime, "0123456789abcdef0123456789abcdef")
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn large_video_uses_bounded_reads_and_seeks_to_trailing_index() {
+        let mut mock = mockito::Server::new_async().await;
+        let size = WINDOW * 500;
+        let first = mock
+            .mock("GET", "/video")
+            .match_header("range", format!("bytes=0-{}", WINDOW - 1).as_str())
+            .with_status(206)
+            .with_header("content-range", &format!("bytes 0-3/{size}"))
+            .with_body("ftyp")
+            .create_async()
+            .await;
+        let start = size - 4;
+        let ignored = mock
+            .mock("GET", "/video")
+            .match_header("range", format!("bytes={start}-{}", size - 1).as_str())
+            .with_status(200)
+            .with_header("content-length", &size.to_string())
+            .create_async()
+            .await;
+        let tail = mock
+            .mock("GET", "/video")
+            .match_header("range", format!("bytes={start}-").as_str())
+            .with_status(206)
+            .with_header(
+                "content-range",
+                &format!("bytes {start}-{}/{size}", size - 1),
+            )
+            .with_body("moov")
+            .create_async()
+            .await;
+        let player = session(format!("{}/video", mock.url()).parse().unwrap(), size).await;
+        let http = reqwest::Client::new();
+        let mut response = http
+            .get(player.url())
+            .header("range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), Some(size));
+        assert_eq!(response.chunk().await.unwrap().unwrap(), "ftyp");
+        drop(response);
+        let response = http
+            .get(player.url())
+            .header("range", "bytes=-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.text().await.unwrap(), "moov");
+        first.assert_async().await;
+        ignored.assert_async().await;
+        tail.assert_async().await;
     }
 
     #[tokio::test]

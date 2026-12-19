@@ -4,13 +4,15 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download } from "@lucide/vue";
 
 type Entry = { id: string; name: string; folder: boolean; size: number };
+type Stream = { ticket: string; url: string; native_video?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
 const more = ref(false);
 const loading = ref(false);
 const message = ref("");
 const saving = ref("");
-const preview = ref<{ ticket: string; url: string; file: Entry }>();
+const preview = ref<Stream & { file: Entry }>();
+const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
 const dialog = ref<HTMLDivElement>();
 const speed = ref(1);
@@ -20,6 +22,7 @@ const manualPlay = ref(false);
 const pending = ref<Entry>();
 const currentFile = computed(() => preview.value?.file ?? pending.value);
 let timer: ReturnType<typeof setTimeout> | undefined;
+let bufferedUntil = 0;
 let attempt = 0;
 let resumeAt = 0;
 let refreshed = false;
@@ -70,15 +73,15 @@ function ready() {
   clearTimeout(timer);
   buffering.value = false;
 }
-async function playAudio() {
+async function playMedia() {
   const player = media.value;
-  if (!player || !preview.value || kind(preview.value.file) !== "audio") return;
+  if (!player || !preview.value || nativePlaying.value) return;
   manualPlay.value = false;
   buffer();
   try {
     await player.play();
   } catch (error) {
-    if (media.value !== player || !preview.value) return;
+    if (media.value !== player || !preview.value || nativePlaying.value) return;
     if (error instanceof DOMException && error.name === "NotSupportedError") {
       mediaError(player);
       return;
@@ -87,9 +90,30 @@ async function playAudio() {
     manualPlay.value = true;
   }
 }
+async function playNative() {
+  const current = preview.value;
+  if (!current?.native_video || nativePlaying.value) return;
+  const player = media.value;
+  if (player?.currentTime) resumeAt = player.currentTime;
+  const position = Math.min(2147483647, Math.round(resumeAt * 1000));
+  ready();
+  nativePlaying.value = true;
+  manualPlay.value = false;
+  // Stop the WebView's network request before handing the ticket to Android.
+  await nextTick();
+  if (preview.value !== current) return;
+  player?.removeAttribute("src");
+  player?.load();
+  try {
+    await invoke("drive_native_video", { ticket: current.ticket, position });
+    if (preview.value === current) close();
+  } catch (error) {
+    if (preview.value === current) fail(String(error));
+  }
+}
 function mediaError(player: HTMLMediaElement | null) {
   const current = preview.value;
-  if (!current || !player || media.value !== player || disposed) return;
+  if (!current || !player || media.value !== player || disposed || nativePlaying.value) return;
   const code = player.error?.code;
   if (code === 1) return; // User abort or a superseded resource.
   if (!refreshed && code !== 3) {
@@ -98,11 +122,16 @@ function mediaError(player: HTMLMediaElement | null) {
     void open(current.file, true, true);
     return;
   }
+  if (current.native_video) {
+    void playNative();
+    return;
+  }
   fail(code === 3 ? "设备无法解码此文件，请下载原文件后尝试其他播放器。"
     : code === 2 ? "网盘数据传输中断，请检查网络后重试。"
     : "已重新获取播放链接，仍无法加载。请重试或下载原文件。");
 }
 function close() {
+  nativePlaying.value = false;
   manualPlay.value = false;
   attempt++;
   ready();
@@ -120,12 +149,33 @@ function fail(reason: string) {
   failure.value = reason;
   void nextTick(() => dialog.value?.focus());
 }
+function watchBuffer() {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (preview.value?.native_video) void playNative();
+    else fail("缓冲超时，请检查网络后重试。");
+  }, preview.value?.native_video ? 12000 : 30000);
+}
+function bufferedEnd() {
+  const ranges = media.value?.buffered;
+  return ranges?.length ? ranges.end(ranges.length - 1) : 0;
+}
+function progress() {
+  if (!buffering.value) return;
+  const end = bufferedEnd();
+  if (end > bufferedUntil) {
+    bufferedUntil = end;
+    watchBuffer();
+  }
+}
 function buffer() {
-  if (!preview.value || buffering.value) return;
+  if (!preview.value || buffering.value || nativePlaying.value || manualPlay.value) return;
   buffering.value = true;
-  timer = setTimeout(() => fail("缓冲超时，请检查网络后重试。"), 30000);
+  bufferedUntil = bufferedEnd();
+  watchBuffer();
 }
 function metadata() {
+  if (buffering.value) watchBuffer();
   setSpeed();
   if (media.value && resumeAt > 0 && resumeAt < media.value.duration) {
     media.value.currentTime = resumeAt;
@@ -145,17 +195,17 @@ async function open(file: Entry, retry = false, automatic = false) {
   message.value = "";
   timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 30000);
   try {
-    const result = await invoke<string | {ticket:string; url:string}>("drive_preview", { directory: directory.value, id: file.id });
+    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id });
     const ticket = typeof result === "string" ? result : result.ticket;
     if (disposed || current !== attempt) return release(ticket);
     clearTimeout(timer);
     try {
-      const url = typeof result === "string" ? convertFileSrc(ticket, "drive") : result.url;
-      preview.value = { ticket, url, file };
+      const stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result;
+      preview.value = { ...stream, file };
       pending.value = undefined;
-      if (playable(file)) buffer();
-      if (kind(file) === "audio") {
-        void nextTick(() => { if (current === attempt) void playAudio(); });
+      if (playable(file)) {
+        buffer();
+        void nextTick(() => { if (current === attempt) void playMedia(); });
       }
     } catch (error) { release(ticket); throw error; }
   } catch (error) {
@@ -207,15 +257,18 @@ onUnmounted(() => { disposed = true; close(); });
       </div>
       <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
       <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
+      <p v-else-if="nativePlaying" role="status">正在使用系统播放器…</p>
       <template v-else>
         <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" :key="preview.ticket" ref="media"
-          controls :autoplay="kind(preview.file) === 'video'" playsinline preload="auto" :src="preview.url"
+          controls playsinline preload="auto" :src="preview.url" @progress="progress"
+          @play="manualPlay = false; buffer()" @pause="ready"
           @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false"
           @error="mediaError($event.target as HTMLMediaElement)" />
-        <button v-if="manualPlay" class="primary" @click="playAudio">播放音频</button>
+        <button v-if="manualPlay" class="primary" @click="playMedia">{{ kind(preview.file) === "audio" ? "播放音频" : "播放视频" }}</button>
         <p v-else-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
+        <button v-if="preview.native_video" @click="playNative">使用系统播放器</button>
       </template>
-      <footer>
+      <footer v-if="!nativePlaying">
         <label v-if="preview && playable(preview.file)">倍速
           <select v-model.number="speed" aria-label="播放速度" @change="setSpeed">
             <option v-for="rate in [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]" :key="rate" :value="rate">{{ rate }}×</option>

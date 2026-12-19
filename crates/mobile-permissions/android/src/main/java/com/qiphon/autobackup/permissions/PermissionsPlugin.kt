@@ -39,6 +39,12 @@ import app.tauri.plugin.Plugin
 private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
 @InvokeArg
+class DriveVideoArgs {
+    lateinit var url: String
+    var position: Int = 0
+}
+
+@InvokeArg
 class AuthorizationPageArgs {
     lateinit var url: String
 }
@@ -79,6 +85,31 @@ class BrowserArgs {
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
+    private var driveVideo: DriveVideoDialog? = null
+
+    @Command
+    fun playDriveVideo(invoke: Invoke) {
+        val args = invoke.parseArgs(DriveVideoArgs::class.java)
+        host.runOnUiThread {
+            try {
+                check(!host.isFinishing && !host.isDestroyed && driveVideo == null)
+                val dialog = DriveVideoDialog(host, args.url, args.position)
+                dialog.setOnDismissListener {
+                    driveVideo = null
+                    invoke.resolve(JSObject().apply { put("error", dialog.failure) })
+                }
+                dialog.show()
+                driveVideo = dialog
+            } catch (_: Exception) {
+                invoke.reject("无法启动系统播放器")
+            }
+        }
+    }
+
+    override fun onStop() {
+        driveVideo?.dismiss()
+        super.onStop()
+    }
 
     private var pendingScreen = false
 

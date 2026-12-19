@@ -102,7 +102,11 @@ struct Media {
 #[serde(untagged)]
 pub enum PreviewLocation {
     Image(String),
-    Stream { ticket: String, url: String },
+    Stream {
+        ticket: String,
+        url: String,
+        native_video: bool,
+    },
 }
 
 #[derive(Default)]
@@ -178,6 +182,7 @@ pub async fn drive_preview(
         Some(stream) => PreviewLocation::Stream {
             ticket: ticket.clone(),
             url: stream.url().to_owned(),
+            native_video: cfg!(target_os = "android") && mime.starts_with("video/"),
         },
         None => PreviewLocation::Image(ticket.clone()),
     };
@@ -193,6 +198,40 @@ pub async fn drive_preview(
         mime,
     }));
     Ok(location)
+}
+
+// Only the active preview can be opened. Never forward a caller-supplied URI
+// or the authenticated Baidu link to Android's media framework.
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn drive_native_video(
+    app: AppHandle,
+    preview: State<'_, Preview>,
+    ticket: String,
+    position: i32,
+) -> Result<(), String> {
+    let url = preview
+        .active
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|item| item.ticket == ticket && item.mime.starts_with("video/"))
+        .and_then(|item| item.playback.as_ref())
+        .map(|stream| stream.url().to_owned())
+        .ok_or("预览已关闭，请重新打开。")?;
+    let result = tauri_plugin_autobackup_permissions::handle(&app)
+        .run_mobile_plugin_async::<serde_json::Value>(
+            "playDriveVideo",
+            serde_json::json!({"url":url, "position":position.max(0)}),
+        )
+        .await
+        .map_err(|_| "无法打开 Android 播放器，请重试。")?;
+    match result["error"].as_str() {
+        Some("decode") => Err("系统播放器无法解码此视频，请下载后使用其他播放器。".into()),
+        Some("timeout") => Err("系统播放器读取视频超时，请重试或下载原文件。".into()),
+        Some(_) => Err("系统播放器读取视频失败，请重试或下载原文件。".into()),
+        None => Ok(()),
+    }
 }
 
 #[tauri::command]

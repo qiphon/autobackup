@@ -63,6 +63,8 @@ pub fn run() {
             drive::drive_list,
             drive::drive_download,
             drive::drive_preview,
+            #[cfg(target_os = "android")]
+            drive::drive_native_video,
             drive::drive_close,
             file_backup::list_file_backups,
             #[cfg(target_os = "android")]
