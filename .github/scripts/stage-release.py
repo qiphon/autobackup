@@ -1,6 +1,7 @@
 """Verify each required CI package before staging files for GitHub Releases."""
 
 import os
+import re
 import hashlib
 import json
 import shutil
@@ -34,13 +35,17 @@ def stage(downloads: Path, output: Path) -> None:
         shutil.copyfile(source, output / name)
 
 
-def blocks(data: bytes):
+FINE_MARKER = re.compile(rb"\x55[\xa8-\xaf]")
+
+
+def blocks(data: bytes, fine=False):
     """Content-defined boundaries shared with Android's ApkBlocks."""
     result = []
     start = 0
     while start < len(data):
-        limit = min(len(data), start + 524288)
-        marker = data.find(b"\x55\xaa", start + 65536, limit)
+        limit = min(len(data), start + (65536 if fine else 524288))
+        match = FINE_MARKER.search(data, start + 4096, limit) if fine else None
+        marker = (match.start() if match else -1) if fine else data.find(b"\x55\xaa", start + 65536, limit)
         end = limit if marker < 0 else marker + 2
         result.append([end - start, hashlib.sha256(data[start:end]).hexdigest()])
         start = end
@@ -58,8 +63,15 @@ def manifest(output: Path, tag: str, run_id: str) -> None:
                            state="uploaded", digest="sha256:" + digest))
     for apk in output.glob("*.apk"):
         if apk.stat().st_size >= 65536:
-            index = dict(version=1, size=apk.stat().st_size, blocks=blocks(apk.read_bytes()))
-            apk.with_suffix(".apk.blocks").write_text(json.dumps(index, separators=(",", ":")))
+            data = apk.read_bytes()
+            index = dict(version=1, size=len(data), blocks=blocks(data))
+            if len(data) <= 128 * 1024 * 1024:
+                index["fine"] = blocks(data, fine=True)
+            encoded = json.dumps(index, separators=(",", ":"))
+            if len(encoded) >= 2 * 1024 * 1024:
+                index.pop("fine", None)
+                encoded = json.dumps(index, separators=(",", ":"))
+            apk.with_suffix(".apk.blocks").write_text(encoded)
     release = dict(tag_name=tag, draft=False, assets=assets,
                    body=f"Build: https://github.com/qiphon/autobackup/actions/runs/{run_id}")
     if os.environ.get("CERTIFICATE"):

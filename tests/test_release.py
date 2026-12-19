@@ -88,3 +88,19 @@ class ReleaseTests(unittest.TestCase):
         new = blocks(b"changed" + data)
         self.assertEqual(sum(n for n,_ in new), len(data)+7)
         self.assertGreater(sum(n for n,h in new if old.get(h)==n), len(data)//2)
+
+    def test_fine_map_recovers_scattered_edits(self):
+        import json
+        import random
+        data = random.Random(17).randbytes(8 * 1024 * 1024)
+        changed = bytearray(data)
+        for pos in range(0, len(data), 65536):
+            changed[pos] ^= 1
+        self.output.mkdir()
+        (self.output / "new.apk").write_bytes(changed)
+        stage.__globals__["manifest"](self.output, "v1", "1")
+        index = json.loads((self.output / "new.apk.blocks").read_text())
+        self.assertEqual(index["blocks"], stage.__globals__["blocks"](changed))
+        old = {h for _, h in stage.__globals__["blocks"](data, fine=True)}
+        self.assertEqual(sum(n for n, _ in index["fine"]), len(data))
+        self.assertGreater(sum(n for n, h in index["fine"] if h in old), len(data) // 2)
