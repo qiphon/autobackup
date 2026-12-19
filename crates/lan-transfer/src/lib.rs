@@ -1,5 +1,8 @@
 #[cfg(not(target_os = "ios"))]
+pub mod beacon;
+#[cfg(not(target_os = "ios"))]
 pub mod discovery;
+pub mod network;
 pub mod sharing;
 
 use axum::{
@@ -135,8 +138,16 @@ fn receiver_routes(receiver: Receiver) -> Router {
 }
 
 pub fn lan_ip(ip: Ipv4Addr) -> bool {
+    // Only the isolated Linux socket fixture opts in to its loopback aliases.
+    #[cfg(all(test, target_os = "linux"))]
+    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 0, 2..=4]) {
+        return true;
+    }
     ip.is_private() || ip.is_link_local()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod socket_tests;
 
 pub fn invite_url(value: &str) -> Option<Url> {
     let url = Url::parse(value.trim()).ok()?;

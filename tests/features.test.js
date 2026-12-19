@@ -270,8 +270,13 @@ it("局域网保存用户名、发现设备并配对", async () => {
   expect(invoke).toHaveBeenCalledWith("lan_sharing_start", { name: "手机" });
   await click(view, "连接");
   await view.get("#pair-code").setValue("123456");
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(view.text()).toContain("12 位配对码");
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_connect")).toBe(false);
+  await view.get("#pair-code").setValue("ABcd-1234 5678");
   await view.get("#pair-code").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
-  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", { device, pin: "123456" });
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", { device, pin: "abcd12345678" });
 });
 
 it("向指定设备分享图片、文件和剪贴板，关闭共享", async () => {
@@ -1321,6 +1326,26 @@ it.each([["mp4","video"],["mp3","audio"]])("网盘 %s 加载失败自动换链�
     await click(view,"重试播放");
     expect(count).toBe(3);
   } finally { play.mockRestore(); }
+});
+
+it("手机和 Mac 使用相同 VPN 地址但端口不同，扫码时直接提示且不发送配对码", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled:true, scanner:true, address:"172.19.0.1:44673" });
+  const view = await render(Sharing);
+  responses.lan_scan_pair = "autobackup://pair/v1/172.19.0.1:51541/abcdef012345";
+  await click(view, "扫码连接");
+  expect(view.get('[role="alert"]').text()).toContain("两端 IP 相同");
+  expect(view.find(".pairing").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_connect")).toBe(false);
+});
+
+it("多网卡可指定共享使用的无线地址", async () => {
+  responses.lan_sharing_status.interfaces = [{name:"en1",ip:"10.0.0.2"},{name:"en0",ip:"192.168.1.50"}];
+  const view = await render(Sharing);
+  await view.get("#lan-interface").setValue("192.168.1.50");
+  await view.get("#lan-name").setValue("Mac");
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_start", {name:"Mac",localIp:"192.168.1.50"});
 });
 
 it("扫码只预填局域网目标，确认后才发送配对请求", async () => {

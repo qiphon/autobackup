@@ -95,6 +95,7 @@ struct Peer {
 }
 
 pub struct Sharing {
+    http: std::sync::OnceLock<reqwest::Client>,
     pairing: Mutex<Pairing>,
     own: Connection,
     peers: Mutex<HashMap<String, Peer>>,
@@ -110,6 +111,7 @@ pub fn valid_name(name: &str) -> bool {
 impl Sharing {
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
+            http: std::sync::OnceLock::new(),
             pairing: Mutex::new(Pairing::new()),
             own: Connection { name, link: url },
             peers: Mutex::default(),
@@ -117,6 +119,20 @@ impl Sharing {
             attempts: Mutex::new((Instant::now(), 0)),
             clipboard: Mutex::default(),
         }
+    }
+
+    // Registration and screen reads verify the socket source against the
+    // advertised address. Keep all session traffic on that same interface.
+    pub fn client(&self) -> Result<reqwest::Client, String> {
+        if let Some(client) = self.http.get() {
+            return Ok(client.clone());
+        }
+        let ip = Url::parse(&self.own.link)
+            .ok()
+            .and_then(|url| url.host_str()?.parse::<Ipv4Addr>().ok())
+            .ok_or("本机共享地址无效，请重新开启共享。")?;
+        let http = client(Some(IpAddr::V4(ip)))?;
+        Ok(self.http.get_or_init(|| http).clone())
     }
 
     pub async fn pin(&self) -> String {
@@ -189,8 +205,8 @@ impl Sharing {
         );
         if sessions {
             let weak = Arc::downgrade(self);
+            let http = self.client()?;
             tokio::spawn(async move {
-                let Ok(http) = client() else { return };
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let Some(active) = weak.upgrade() else { break };
@@ -229,7 +245,8 @@ impl Sharing {
             return Err("设备已断开。".into());
         }
         // Local revocation takes effect even when the other side is offline.
-        let _ = client()?
+        let _ = self
+            .client()?
             .delete(format!("{link}/session"))
             .timeout(Duration::from_secs(2))
             .send()
@@ -242,12 +259,10 @@ impl Sharing {
     }
 
     pub async fn connect(self: &Arc<Self>, peer: Device, pin: String) -> Result<(), String> {
-        if !lan_ip(peer.ip)
-            || peer.port == 0
-            || !valid_name(&peer.name)
-            || pin.len() != 12
-            || !pin.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if pin.len() != 12 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("请输入对方显示的 12 位配对码。".into());
+        }
+        if !lan_ip(peer.ip) || peer.port == 0 || !valid_name(&peer.name) {
             return Err("设备或配对码无效。".into());
         }
         if self
@@ -257,7 +272,10 @@ impl Sharing {
         {
             return Err("请选择另一台设备。".into());
         }
-        let client = client()?;
+        if self.own.link.starts_with(&format!("http://{}:", peer.ip)) {
+            return Err("两端 IP 相同，请检查 VPN 并选择不同的局域网地址。".into());
+        }
+        let client = self.client()?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let pin = pin.to_ascii_lowercase();
         let response = client
@@ -271,9 +289,23 @@ impl Sharing {
             })
             .send()
             .await
-            .map_err(|_| "无法连接该设备。")?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "连接超时，请确认两端连接同一局域网，并检查防火墙、VPN 和访客网络隔离。"
+                } else {
+                    "无法连接对方，请确认共享已开启，核对地址和端口，检查本机网络选择及局域网权限。"
+                }
+            })?;
         if !response.status().is_success() {
-            return Err("配对被拒绝，请核对配对码或稍后重试。".into());
+            return Err(match response.status() {
+                StatusCode::FORBIDDEN => "配对码错误或已更新，请输入对方当前的 12 位配对码。",
+                StatusCode::TOO_MANY_REQUESTS => "配对尝试过于频繁，请等一分钟再试。",
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                    "请使用「附近设备与共享」的本机地址，勿使用临时接收链接。"
+                }
+                _ => "对方暂时无法配对，请重新开启共享。",
+            }
+            .into());
         }
         let paired: Paired = response.json().await.map_err(|_| "配对响应无效。")?;
         let connection = paired.device;
@@ -306,7 +338,15 @@ impl Sharing {
             .await
             .map_err(|_| "无法建立双向连接。")?;
         if !registered.status().is_success() {
-            return Err("对方拒绝了双向连接。".into());
+            return Err(match registered.status() {
+                StatusCode::BAD_REQUEST => {
+                    "对方看到的来源地址与本机共享地址不同，请切换到同一局域网的网卡后重试。"
+                }
+                StatusCode::FORBIDDEN => "配对凭据已失效，请重新扫描二维码或输入最新配对码。",
+                StatusCode::TOO_MANY_REQUESTS => "对方连接数量已满，请先断开闲置设备。",
+                _ => "对方拒绝了双向连接。",
+            }
+            .into());
         }
         let key = proof(&pin, "screen-key", &own.link, &connection.link)
             .finalize()
@@ -339,7 +379,8 @@ impl Sharing {
         if !self.peers.lock().await.contains_key(link) {
             return Err("请先配对设备。".into());
         }
-        let response = client()?
+        let response = self
+            .client()?
             .put(format!("{link}/clipboard"))
             .body(text)
             .send()
@@ -352,8 +393,9 @@ impl Sharing {
     }
 }
 
-fn client() -> Result<reqwest::Client, String> {
+fn client(local: Option<IpAddr>) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .local_address(local)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
@@ -587,7 +629,7 @@ mod tests {
             .unwrap();
         });
 
-        let client = client().unwrap();
+        let client = client(None).unwrap();
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let url = format!("http://{address}/pair");
         let denied = client

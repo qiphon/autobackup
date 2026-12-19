@@ -1,5 +1,5 @@
 use autobackup_lan::{
-    Session,
+    Session, network,
     sharing::{Connection, Device, valid_name},
 };
 use serde::Serialize;
@@ -10,6 +10,9 @@ use tokio::sync::Mutex;
 
 struct Active {
     session: Session,
+    ip: std::net::Ipv4Addr,
+    #[cfg(not(target_os = "ios"))]
+    beacon: Option<autobackup_lan::beacon::Beacon>,
     #[cfg(not(target_os = "ios"))]
     discovery: Option<autobackup_lan::discovery::Discovery>,
     address: String,
@@ -21,6 +24,8 @@ pub struct Nearby(Mutex<Option<Active>>);
 
 #[derive(Default, Serialize)]
 pub struct Snapshot {
+    interfaces: Vec<network::Interface>,
+    network_changed: bool,
     enabled: bool,
     name: Option<String>,
     pin: Option<String>,
@@ -92,7 +97,7 @@ pub(crate) async fn native<T: serde::de::DeserializeOwned>(
 }
 
 #[tauri::command]
-pub async fn lan_sharing_start(app: AppHandle, name: String) -> Result<(), String> {
+pub async fn lan_sharing_start(app: AppHandle, name: String, local_ip: Option<std::net::Ipv4Addr>) -> Result<(), String> {
     let name = name.trim().to_owned();
     if !valid_name(&name) {
         return Err("请输入有效的用户名（最多 96 字节）。".into());
@@ -109,7 +114,9 @@ pub async fn lan_sharing_start(app: AppHandle, name: String) -> Result<(), Strin
             return Err("请允许局域网访问，再开启共享。".into());
         }
     }
-    let ip = crate::lan::address().ok_or("请连接具有 IPv4 地址的局域网。")?;
+    let interfaces = network::interfaces();
+    let interface = network::select(&interfaces, local_ip)?;
+    let ip = interface.ip;
     restore_name(&app, Some(&name))?;
     let session = Session::share(crate::lan::directory(&app)?, ip, name.clone())
         .await
@@ -123,7 +130,9 @@ pub async fn lan_sharing_start(app: AppHandle, name: String) -> Result<(), Strin
     #[cfg(not(target_os = "ios"))]
     let discovery = autobackup_lan::discovery::Discovery::start(&name, ip, port).ok();
     #[cfg(not(target_os = "ios"))]
-    let available = discovery.is_some();
+    let beacon = autobackup_lan::beacon::Beacon::start(interface, &name, port).await.ok();
+    #[cfg(not(target_os = "ios"))]
+    let available = discovery.is_some() || beacon.is_some();
     #[cfg(target_os = "ios")]
     let available = true;
     #[cfg(mobile)]
@@ -131,6 +140,9 @@ pub async fn lan_sharing_start(app: AppHandle, name: String) -> Result<(), Strin
         &app, "startDiscovery", serde_json::json!({ "name": name, "port": port }),
     ).await.is_ok() && available;
     *active = Some(Active {
+        ip,
+        #[cfg(not(target_os = "ios"))]
+        beacon,
         address: format!("{ip}:{port}"),
         discovery_error: (!available).then(|| "附近设备发现不可用，请扫码或输入地址连接。".into()),
         session,
@@ -156,11 +168,13 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
     let name = saved_name(&app)?;
+    let interfaces = network::interfaces();
     let state = app.state::<Nearby>();
     let lock = state.0.lock().await;
     let Some(active) = lock.as_ref() else {
         return Ok(Snapshot {
             name,
+            interfaces,
             ..Snapshot::default()
         });
     };
@@ -179,7 +193,18 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
             Err(error) => (vec![], Some(error)),
         }
     };
+    let mut devices = devices;
+    #[cfg(not(target_os = "ios"))]
+    if let Some(beacon) = &active.beacon {
+        beacon.append(&mut devices);
+    }
+    devices.retain(|d| autobackup_lan::lan_ip(d.ip) && d.port != 0 && valid_name(&d.name)
+        && format!("{}:{}", d.ip, d.port) != active.address);
+    devices.sort_by_key(|d| (d.ip, d.port));
+    devices.dedup_by_key(|d| (d.ip, d.port));
     Ok(Snapshot {
+        network_changed: !interfaces.iter().any(|i| i.ip == active.ip),
+        interfaces,
         enabled: true,
         name,
         pin: Some(sharing.pin().await),
@@ -199,13 +224,15 @@ pub async fn lan_sharing_connect(
     device: Device,
     pin: String,
 ) -> Result<(), String> {
-    let state = app.state::<Nearby>();
-    let active = state.0.lock().await;
-    let sharing = active
-        .as_ref()
-        .and_then(|active| active.session.sharing.as_ref())
-        .ok_or("请先开启共享。")?;
-    sharing.connect(device, pin.trim().to_owned()).await
+    let sharing = shared(&app).await?;
+    if network::interfaces().iter().any(|i| i.ip == device.ip) {
+        return Err("目标地址属于本机，请检查两端的局域网地址和 VPN 设置。".into());
+    }
+    sharing.connect(device, pin.trim().to_owned()).await?;
+    if !std::sync::Arc::ptr_eq(&sharing, &shared(&app).await?) {
+        return Err("本机共享已重启，请重新配对。".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
