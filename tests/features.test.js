@@ -334,6 +334,64 @@ it("取消文件选择不会自动上传", async () => {
   expect(invoke.mock.calls.some(([cmd]) => cmd === "upload_backup_file")).toBe(false);
 });
 
+function macBackup(enabled = false) {
+  responses.supports_file_backup = false;
+  responses.supports_mac_folder_backup = true;
+  responses.baidu_auth_status = connected;
+  let plan = { root:enabled ? "/Users/test/资料" : "", destination:"/apps/AutoBackup", enabled, lastCheck:0, lastUpload:0 };
+  const requests = [];
+  responses.mac_folder_backup = ({ folder, action }) => {
+    requests.push([action, folder]);
+    if (action === "pick") plan = { ...plan, root:"/Users/test/资料", enabled:false };
+    if (action === "enable" || action === "pause") plan = { ...plan, enabled:action === "enable" };
+    if (action === "run") plan = { ...plan, message:"已上传 1 个", lastCheck:Date.now() };
+    return plan;
+  };
+  return requests;
+}
+
+it("Mac 选择目录后确认开启，切换页面仍每小时检查，暂停后停止", async () => {
+  vi.useFakeTimers({ toFake:["setInterval", "clearInterval"] });
+  const requests = macBackup();
+  const view = await render(App);
+  await click(view, "文件备份");
+  await click(view, "选择文件夹");
+  expect(view.text()).toContain("/Users/test/资料");
+  expect(requests).toEqual([["status","AutoBackup"],["pick","AutoBackup"]]);
+  await click(view, "开启自动备份");
+  expect(requests.slice(-2)).toEqual([["enable","AutoBackup"],["run","AutoBackup"]]);
+  await click(view,"网盘");
+  await vi.advanceTimersByTimeAsync(3600000);
+  await click(view,"文件备份");
+  expect(requests.filter(([op]) => op === "run")).toHaveLength(2);
+  await click(view,"暂停自动备份");
+  await vi.advanceTimersByTimeAsync(3600000);
+  expect(requests.at(-1)[0]).toBe("pause");
+});
+
+it("Mac 重启补查，上传时允许暂停且不重复启动", async () => {
+  vi.useFakeTimers({ toFake:["setInterval", "clearInterval"] });
+  const requests = macBackup(true);
+  const original = responses.mac_folder_backup;
+  let finish;
+  responses.mac_folder_backup = args => {
+    const state = original(args);
+    return args.action === "run" ? new Promise(resolve => { finish = () => resolve({...state,enabled:false}); }) : state;
+  };
+  const view = mount(Files, { props:{ folder:"AutoBackup", macFolders:true } });
+  await flushPromises();
+  await vi.advanceTimersByTimeAsync(3600000);
+  expect(requests.map(x => x[0])).toEqual(["status","run"]);
+  await click(view,"暂停自动备份");
+  expect(view.text()).toContain("当前文件处理完成后暂停");
+  finish();
+  await flushPromises();
+  expect(view.text()).toContain("开启自动备份");
+  view.unmount();
+  await vi.advanceTimersByTimeAsync(3600000);
+  expect(requests).toHaveLength(3);
+});
+
 it("非 Android 保留网盘列表入口", async () => {
   responses.supports_file_backup = false;
   const view = await render(Files);

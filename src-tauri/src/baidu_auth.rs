@@ -96,6 +96,8 @@ async fn start_app(
     } else {
         return Err("请输入百度开放平台的 App Key 和 Secret Key。".into());
     };
+    #[cfg(target_os = "macos")]
+    crate::mac_folder::forget(handle)?;
     auth_storage::save(
         handle,
         Some(&SavedAuth {
@@ -396,6 +398,8 @@ pub async fn baidu_reset_auth(
 ) -> Result<(), String> {
     let mut state = session.0.lock().await;
     if forget || matches!(*state, AuthState::Connected { .. }) {
+        #[cfg(target_os = "macos")]
+        crate::mac_folder::forget(&handle)?;
         auth_storage::save(&handle, None).await?;
     }
     *state = AuthState::Idle;

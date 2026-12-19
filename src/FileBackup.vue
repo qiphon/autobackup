@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { Folder, FileText } from "@lucide/vue";
+import MacFolderBackup from "./MacFolderBackup.vue";
 import { computed, onUnmounted, ref, watch } from "vue";
 
 import { readScopes, saveScopes, type Scope } from "./profileSettings";
@@ -10,7 +11,8 @@ type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
 type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
-const props = defineProps<{ folder: string }>();
+const props = defineProps<{ folder: string; macFolders?: boolean }>();
+const macBusy = ref(false);
 const android = ref(false);
 type Schedule = { mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
@@ -80,7 +82,7 @@ const listingLoaded = ref(false);
 let offset = 0;
 let mounted = true;
 
-watch([active, changing], () => emit("working", !!active.value || changing.value));
+watch([active, changing, macBusy], () => emit("working", !!active.value || changing.value || macBusy.value));
 onUnmounted(() => { emit("working", false); mounted = false; clearInterval(timer); });
 
 const category = ref("");
@@ -328,6 +330,7 @@ function download(file: Backup) {
         <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
       </div>
     </template>
+    <MacFolderBackup v-else-if="macFolders" :folder="folder" @working="macBusy = $event" />
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>
     <div v-if="active || progress" class="transfer-status" role="status">
       <strong>{{ progress || active }}</strong>

@@ -87,10 +87,39 @@ pub async fn list_file_backups(
     .map_err(|error| format!("无法读取网盘备份（{error}）。"))
 }
 
+#[cfg(any(target_os = "android", target_os = "macos"))]
+pub(crate) fn transfer_open(token: &str, path: &str, mut source: std::fs::File) -> Result<(), Error> {
+    use baidu_netdisk::UploadCheckpoint;
+    let client = BaiduClient::new()?;
+    let mut checkpoint: Option<UploadCheckpoint> = None;
+    for attempt in 0..2 {
+        let previous = checkpoint.clone();
+        match client.upload_resumable(
+            token,
+            path,
+            &mut source,
+            4 * 1024 * 1024,
+            previous.as_ref(),
+            |next| {
+                checkpoint = Some(next.clone());
+                Ok(())
+            },
+        ) {
+            Ok(_) => return Ok(()),
+            Err(Error::Transport | Error::Timeout | Error::Http(500..=599))
+                if attempt == 0 =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the final attempt returns its result")
+}
+
 #[cfg(target_os = "android")]
 pub mod android {
     use super::*;
-    use baidu_netdisk::UploadCheckpoint;
     use serde::{Deserialize, de::DeserializeOwned};
     use std::{fs::File, path::PathBuf};
     use tauri::Manager;
@@ -177,32 +206,7 @@ pub mod android {
     }
 
     pub(crate) fn transfer(token: &str, path: &str, local: &std::path::Path) -> Result<(), Error> {
-        let client = BaiduClient::new()?;
-        let mut source = File::open(local)?;
-        let mut checkpoint: Option<UploadCheckpoint> = None;
-        for attempt in 0..2 {
-            let previous = checkpoint.clone();
-            match client.upload_resumable(
-                token,
-                path,
-                &mut source,
-                4 * 1024 * 1024,
-                previous.as_ref(),
-                |next| {
-                    checkpoint = Some(next.clone());
-                    Ok(())
-                },
-            ) {
-                Ok(_) => return Ok(()),
-                Err(Error::Transport | Error::Timeout | Error::Http(500..=599))
-                    if attempt == 0 =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("the final attempt returns its result")
+        transfer_open(token, path, File::open(local)?)
     }
 
     #[derive(Deserialize)]

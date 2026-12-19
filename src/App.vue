@@ -22,6 +22,7 @@ type AuthStatus = "idle" | "pending" | "connected";
 type AuthSnapshot = { recovery?: string; status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null };
 
 const status = ref<AuthStatus>("idle");
+const macFolders = ref(false);
 const buildNumber = import.meta.env.VITE_BUILD_NUMBER;
 const settingsOpen = ref(false);
 watch(settingsOpen, open => {
@@ -220,6 +221,7 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
+  void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
   window.addEventListener("autobackup-back", back);
   window.addEventListener("autobackup-exit", requestExit);
   void run(async () => {
@@ -279,7 +281,7 @@ onUnmounted(() => {
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
-      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />相册备份</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />{{ macFolders ? "文件备份" : "相册备份" }}</button>
       <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
       <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'"><Network :size="19" aria-hidden="true" />局域网互传</button>
       <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab"><Globe :size="19" aria-hidden="true" />浏览器</button>
@@ -305,7 +307,7 @@ onUnmounted(() => {
     <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
-        <FileBackup v-if="status === 'connected'" :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />
+        <FileBackup v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
         <div v-else class="welcome">
           <div class="file-stack" aria-hidden="true">
             <span><Image :size="28" /></span>
@@ -313,7 +315,7 @@ onUnmounted(() => {
             <span><CloudUpload :size="36" /></span>
           </div>
           <h1>文件备份</h1>
-          <p class="section-description">连接百度网盘后，即可上传文件或开启每小时自动备份。</p>
+          <p class="section-description">{{ macFolders ? "连接百度网盘后，即可选择 Mac 上的文件夹并开启自动备份。" : "连接百度网盘后，即可上传文件或开启每小时自动备份。" }}</p>
           <button data-variant="primary" @click="settingsOpen = true">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
         </div>
         <BackupPermissions />

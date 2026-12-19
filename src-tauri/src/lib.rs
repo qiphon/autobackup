@@ -10,12 +10,19 @@ mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod mac_folder;
 mod permissions;
 mod update;
 
 #[tauri::command]
 fn supports_file_backup() -> bool {
     cfg!(target_os = "android")
+}
+
+#[tauri::command]
+fn supports_mac_folder_backup() -> bool {
+    cfg!(target_os = "macos")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -60,6 +67,9 @@ pub fn run() {
             config_backup::read_cloud_config,
             config_backup::restore_cloud_name,
             supports_file_backup,
+            supports_mac_folder_backup,
+            #[cfg(target_os = "macos")]
+            mac_folder::mac_folder_backup,
             drive::drive_list,
             drive::drive_download,
             drive::drive_preview,
