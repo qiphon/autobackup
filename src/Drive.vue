@@ -53,6 +53,20 @@ const media = ref<HTMLMediaElement>();
 const dialog = ref<HTMLDivElement>();
 const speed = ref(1);
 const erika = ref(false);
+const software = ref(false);
+const playbackNotice = ref("");
+const hasCanvas = "OffscreenCanvas" in window;
+function erikaFailed(position: number, reason: string) {
+  if (!erika.value) return;
+  resumeAt = position;
+  if (preview.value?.native_video && !software.value) {
+    // OffscreenCanvas can only be transferred once. Remount with a fresh canvas.
+    software.value = true;
+    return;
+  }
+  playbackNotice.value = "liberika " + reason + "，已切换到应用内兼容播放。";
+  void useCompatibilityPlayer(position);
+}
 async function useCompatibilityPlayer(position: number) {
   if (!erika.value) return;
   const current = attempt;
@@ -178,7 +192,8 @@ function mediaError(player: HTMLMediaElement | null) {
     return;
   }
   if (current.native_video) {
-    void playNative();
+    ready();
+    playbackNotice.value = "兼容播放失败，请重试或手动选择系统播放器。";
     return;
   }
   fail(code === 3 ? "设备无法解码此文件，请下载原文件后尝试其他播放器。"
@@ -186,6 +201,8 @@ function mediaError(player: HTMLMediaElement | null) {
     : "已重新获取播放链接，仍无法加载。请重试或下载原文件。");
 }
 function close() {
+  software.value = false;
+  playbackNotice.value = "";
   erika.value = false;
   nativePlaying.value = false;
   manualPlay.value = false;
@@ -208,7 +225,11 @@ function fail(reason: string) {
 function watchBuffer() {
   clearTimeout(timer);
   timer = setTimeout(() => {
-    if (preview.value?.native_video) void playNative();
+    if (preview.value?.native_video) {
+      ready();
+      manualPlay.value = true;
+      playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
+    }
     else fail("缓冲超时，请检查网络后重试。");
   }, preview.value?.native_video ? 12000 : 30000);
 }
@@ -259,8 +280,11 @@ async function open(file: Entry, retry = false, automatic = false) {
       const stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result;
       preview.value = { ...stream, file };
       pending.value = undefined;
-      erika.value = kind(file) === "video" && !automatic && "VideoDecoder" in window &&
-        "AudioDecoder" in window && "OffscreenCanvas" in window;
+      erika.value = kind(file) === "video" && !automatic && hasCanvas &&
+        ("VideoDecoder" in window || !!preview.value.native_video);
+      if (kind(file) === "video" && !automatic && !erika.value) {
+        playbackNotice.value = "当前环境缺少 liberika 所需的视频接口，已使用应用内兼容播放。";
+      }
       if (playable(file) && !erika.value) {
         buffer();
         void nextTick(() => { if (current === attempt) void playMedia(); });
@@ -319,16 +343,18 @@ onUnmounted(() => { disposed = true; close(); });
       <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
       <img v-else-if="kind(preview.file) === 'photo'" :key="preview.url" :alt="preview.file.name" :src="preview.url" @error="imageError"/>
       <p v-else-if="nativePlaying" role="status">正在使用系统播放器…</p>
-      <ErikaVideo v-else-if="erika" :key="preview.ticket" :url="preview.url" :rate="speed"
+      <ErikaVideo v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
         :start="resumeAt" @fallback="useCompatibilityPlayer" />
       <template v-else>
+        <p v-if="playbackNotice" role="status">{{ playbackNotice }}</p>
         <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" :key="preview.ticket" ref="media"
           controls playsinline preload="auto" :src="preview.url" @progress="progress"
           @play="manualPlay = false; buffer()" @pause="ready"
-          @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false"
+          @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false; playbackNotice = ''"
           @error="mediaError($event.target as HTMLMediaElement)" />
         <button v-if="manualPlay" class="primary" @click="playMedia">{{ kind(preview.file) === "audio" ? "播放音频" : "播放视频" }}</button>
         <p v-else-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
+        <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, true)">重试播放</button>
         <button v-if="preview.native_video" @click="playNative">使用系统播放器</button>
       </template>
       <footer v-if="!nativePlaying">

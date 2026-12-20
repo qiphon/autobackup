@@ -1123,7 +1123,7 @@ async function androidVideo() {
   return view;
 }
 
-it("Android 视频缓冲有进展时保持播放，停滞后交给系统播放器并保留进度", async () => {
+it("Android 视频缓冲有进展时保持播放，停滞后手动切换系统播放器并保留进度", async () => {
   vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
   const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
   const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
@@ -1144,6 +1144,8 @@ it("Android 视频缓冲有进展时保持播放，停滞后交给系统播放�
     await vi.advanceTimersByTimeAsync(10000);
     await video.trigger("progress");
     await vi.advanceTimersByTimeAsync(2100);
+    expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
+    await click(view, "使用系统播放器");
     expect(invoke).toHaveBeenCalledWith("drive_native_video", { ticket:"movie", position:4250 });
     expect(view.find("video").exists()).toBe(false);
     expect(load).toHaveBeenCalledTimes(1);
@@ -1155,7 +1157,7 @@ it("Android 视频缓冲有进展时保持播放，停滞后交给系统播放�
   } finally { play.mockRestore(); load.mockRestore(); }
 });
 
-it("Android 视频首帧没有进展时自动切换一次，关闭后迟到的错误不影响新预览", async () => {
+it("Android 视频首帧没有进展时只允许手动切换，关闭后迟到的错误不影响新预览", async () => {
   vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
   const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockReturnValue(new Promise(() => {}));
   const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
@@ -1164,6 +1166,8 @@ it("Android 视频首帧没有进展时自动切换一次，关闭后迟到的�
     responses.drive_native_video = () => new Promise((_, fail) => { reject = fail; });
     const view = await androidVideo();
     await vi.advanceTimersByTimeAsync(31000);
+    expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
+    await click(view, "使用系统播放器");
     expect(invoke.mock.calls.filter(([cmd]) => cmd === "drive_native_video")).toHaveLength(1);
     await click(view, "关闭预览");
     responses.drive_preview = { ticket:"next", url:"http://127.0.0.1:49153/next", native_video:true };
@@ -1493,4 +1497,36 @@ it("短暂掉线显示重连，单独断开不关闭其他设备", async () => {
   expect(view.text()).toContain("平板");
   expect(view.find("#share-text").exists()).toBe(false);
   expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_stop")).toBe(false);
+});
+
+it("Android 在 Worker 探测解码能力，硬解失败后重建 liberika 并恢复位置", async () => {
+  const players = [0, 1].map(() => Object.assign(new EventTarget(), {
+    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}),
+    play: vi.fn(async () => {}), destroy: vi.fn(async () => {}), currentTime: 12,
+    seek: vi.fn(async () => {}),
+  }));
+  const create = vi.fn().mockResolvedValueOnce(players[0]).mockResolvedValueOnce(players[1]);
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(players[0].play).toHaveBeenCalled());
+    players[0].dispatchEvent(new Event("timeupdate"));
+    players[0].dispatchEvent(new Event("error"));
+    players[0].dispatchEvent(new Event("error"));
+    await vi.waitFor(() => expect(players[1].play).toHaveBeenCalled());
+    expect(players[0].destroy).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[1][0].canvas).not.toBe(create.mock.calls[0][0].canvas);
+    expect(create.mock.calls[1][0].renderer).toBe("webgl2");
+    expect(players[1].open).toHaveBeenCalledWith(responses.drive_preview.url, {hardwareDecode:false});
+    expect(players[1].seek).toHaveBeenCalledWith(12);
+    expect(view.find("video").exists()).toBe(false);
+    players[1].dispatchEvent(new Event("error"));
+    await flushPromises();
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
 });
