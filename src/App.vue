@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
 import Drive from "./Drive.vue";
 import Help from "./Help.vue";
+import SystemLog from "./SystemLog.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
@@ -292,6 +293,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <Help v-if="settingsOpen" />
+    <SystemLog v-if="settingsOpen" />
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen" class="page">
     <template v-if="page === 'drive' && !settingsOpen">

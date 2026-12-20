@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { record } from "./diagnostics";
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import type { Player } from "@aimessoft/liberika-web";
 
@@ -25,6 +26,7 @@ function reportFailure(error: unknown) {
     : /audio|音频/i.test(message) ? "音频解码失败"
     : /decode|codec/i.test(message) ? "视频解码失败"
     : player ? "打开视频失败" : "渲染器初始化失败";
+  record(props.software ? "erika_software" : "erika", reason);
   emit("failed", time.value, reason);
 }
 function fallback() {
@@ -44,6 +46,7 @@ watch(() => props.rate, rate => {
   if (ready.value) void player?.setRate(rate).catch(reportFailure);
 });
 onMounted(async () => {
+  record(props.software ? "erika_software" : "erika", "start");
   timeout = setTimeout(() => reportFailure("timeout"), 30000);
   try {
     const { Player } = await import("@aimessoft/liberika-web");
@@ -65,6 +68,7 @@ onMounted(async () => {
     await instance.setRate(props.rate);
     if (stopped) return;
     ready.value = true;
+    record(props.software ? "erika_software" : "erika");
     clearTimeout(timeout);
     await instance.play();
   } catch (error) { reportFailure(error); }

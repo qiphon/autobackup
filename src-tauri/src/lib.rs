@@ -14,6 +14,8 @@ mod lan_sharing;
 mod mac_folder;
 mod permissions;
 mod update;
+mod log_store;
+mod system_log;
 
 #[tauri::command]
 fn supports_file_backup() -> bool {
@@ -42,6 +44,8 @@ pub fn run() {
         .manage(cast::Cast::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
+            system_log::write_system_log,
+            system_log::read_system_log,
             baidu_auth::baidu_auth_status,
             browser::open_browser,
             browser::browser_bookmarks,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { CloudDownload } from "@lucide/vue";
 import {ref, watch} from "vue";
-import {invoke} from "@tauri-apps/api/core";
+import {invoke} from "./diagnostics";
 import {updateBookmarks, type Bookmark} from "./bookmarks";
 const props = defineProps<{folder:string; bookmarksOnly?:boolean; connected?:boolean; disabled?:boolean}>();
 const emit = defineEmits<{importBookmarks:[items:Bookmark[]]}>();

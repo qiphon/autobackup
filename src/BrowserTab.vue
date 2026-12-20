@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
 import { computed, onMounted, onUnmounted, ref } from "vue";

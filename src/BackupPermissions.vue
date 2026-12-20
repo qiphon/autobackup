@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ArrowUpRight, Image, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
 

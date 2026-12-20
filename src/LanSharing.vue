@@ -3,7 +3,7 @@ import { QrcodeSvg } from "qrcode.vue";
 import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
 import { parseEndpoint, parsePairCode } from "./lanPairing";
 import ScreenCast from "./ScreenCast.vue";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 
 type Device = { name: string; ip: string; port: number };

@@ -1530,3 +1530,34 @@ it("Android 在 Worker 探测解码能力，硬解失败后重建 liberika 并�
     vi.unstubAllGlobals();
   }
 });
+
+it("设置按需打开本机日志，支持翻页、刷新和关闭", async () => {
+  const view = await render(App);
+  await click(view, "设置");
+  expect(invoke).not.toHaveBeenCalledWith("read_system_log", expect.anything());
+  responses.read_system_log = ({offset}) => offset ? ["1 较早记录\n", null] : ["2 开始\n3 最新记录\n", 20];
+  await click(view, "打开系统日志");
+  expect(view.get("pre").text().indexOf("最新记录")).toBeLessThan(view.get("pre").text().indexOf("开始"));
+  await click(view, "查看更早日志");
+  expect(view.text()).toContain("较早记录");
+  responses.read_system_log = () => Promise.reject("private error");
+  await click(view, "刷新日志");
+  expect(view.text()).toContain("无法读取日志");
+  expect(view.text()).not.toContain("private error");
+  await click(view, "关闭系统日志");
+  expect(view.find("#system-log").exists()).toBe(false);
+});
+
+it("诊断日志只记录操作和状态，跳过轮询，不传递配对码或错误详情", async () => {
+  const { invoke: traced } = await import("../src/diagnostics");
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  try {
+    responses.lan_sharing_connect = () => Promise.reject("secret URL");
+    await expect(traced("lan_sharing_connect", {pin:"private"})).rejects.toBe("secret URL");
+    await traced("lan_sharing_status");
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "write_system_log")).toEqual([
+      ["write_system_log", {event:"lan_sharing_connect", state:"start"}],
+      ["write_system_log", {event:"lan_sharing_connect", state:"error"}],
+    ]);
+  } finally { vi.unstubAllGlobals(); }
+});

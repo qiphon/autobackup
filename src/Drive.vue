@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
@@ -171,6 +171,7 @@ async function playNative() {
   }
 }
 function imageError(event: Event) {
+  record("drive_image", "error");
   const image = preview.value;
   if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
   if (image.url.startsWith("http://127.0.0.1:")) {
