@@ -1,0 +1,9 @@
+[package]
+name = "backup-storage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+baidu-netdisk = { path = "../baidu-netdisk" }
+rusqlite = { version = "0.37", features = ["bundled"] }
