@@ -338,10 +338,10 @@ onUnmounted(() => { disposed = true; close(); });
       <header>
         <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
           @click="back"><ArrowLeft :size="18"/></button>
-        <strong>{{ directory === "/" ? "全部文件" : directory }}</strong>
+        <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
         <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
       </header>
-      <p role="status">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+      <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
       <article v-for="file in items" :key="file.id">
         <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
           <component :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
@@ -356,7 +356,7 @@ onUnmounted(() => { disposed = true; close(); });
       <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
     </div>
     <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="close">
-      <header><strong>{{ currentFile.name }}</strong><button @click="close">关闭预览</button></header>
+      <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="close">关闭预览</button></header>
       <div v-if="failure && pending" class="preview-error">
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
@@ -411,13 +411,13 @@ onUnmounted(() => { disposed = true; close(); });
 dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
 dialog::backdrop { background: #0008; }
 dialog footer button { margin-left: 0; }
-.entry-info { flex: 1; min-width: 0; overflow: hidden; }
-.file-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.entry-info { flex: 1 1 0%; width: 0; min-width: 0; overflow: hidden; }
 .entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }
 header, article, footer { display: flex; align-items: center; gap: 10px; }
 strong, .entry { flex: 1; min-width: 0; }
 header strong { font-size: 18px; }
+header button { flex: none; }
 article { border-top: 1px solid var(--border); padding-top: 8px; gap: 6px; }
 .entry { text-align: left; justify-content: start; background: transparent; box-shadow: none; border: 0; padding: 6px 2px 6px 0; gap: 8px; font-size: 15px; }
 .entry:disabled { opacity: 1; cursor: default; }

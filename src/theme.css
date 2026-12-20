@@ -47,6 +47,15 @@
 * { box-sizing: border-box; }
 body, h1, h2, h3, p, ul, fieldset { margin: 0; }
 body { overflow-wrap: anywhere; }
+.file-name {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  text-overflow: ellipsis;
+}
 ul, fieldset { list-style: none; padding: 0; border: 0; }
 fieldset, form, section, main, aside { min-width: 0; }
 svg { flex: none; }

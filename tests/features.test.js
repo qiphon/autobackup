@@ -1806,3 +1806,20 @@ it("网盘长文件名保留完整标题，紧凑操作按钮有明确的无障�
   await download.trigger("click");
   expect(invoke).toHaveBeenCalledWith("drive_download", {id:"77",directory:"/"});
 });
+
+it("待备份和网盘备份列表共用单行文件名，保留完整名称和独立的文件大小", async () => {
+  const name = "旅行照片 2026_".repeat(30) + ".jpg";
+  responses.select_backup_sources = { items: [{index:5,name}] };
+  responses.list_file_backups = {files:[{id:"7",name,size:1024}],has_more:false};
+  const view = await render(Files);
+  await click(view, "选择文件");
+  await click(view, "查看网盘备份");
+  await view.get('[aria-label="打开图片文件夹"]').trigger("click");
+  for (const selector of [".file-choice", ".cloud-file"]) {
+    const label = view.get(selector + " .file-name");
+    expect(label.text()).toBe(name);
+    expect(label.attributes("title")).toBe(name);
+  }
+  expect(view.get(".cloud-file small").text()).toBe("1.0 KB");
+  expect(view.get(".cloud-file button").attributes("aria-label")).toBe("下载 " + name);
+});
