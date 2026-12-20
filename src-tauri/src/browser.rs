@@ -310,7 +310,17 @@ async fn save_download(
 }
 
 #[tauri::command]
-pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String> {
+pub async fn open_browser(
+    app: AppHandle,
+    address: String,
+    user_agent: Option<String>,
+) -> Result<(), String> {
+    if let Some(agent) = &user_agent
+        && (agent.trim().is_empty() || agent.len() > 512
+            || !agent.bytes().all(|b| (32..=126).contains(&b)))
+    {
+        return Err("无效的浏览器 UA。".into());
+    }
     let address = address.trim();
     let value = if address.contains("://") {
         address.to_owned()
@@ -351,7 +361,7 @@ pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String>
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
                 "openBrowser",
-                serde_json::json!({ "url": url.as_str(), "downloads": channel }),
+                serde_json::json!({ "url": url.as_str(), "downloads": channel, "userAgent": user_agent }),
             )
             .await
             .map_err(|_| "无法打开应用内浏览器。")?;
@@ -362,20 +372,30 @@ pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String>
             WebviewUrl, WebviewWindowBuilder,
             webview::{DownloadEvent, NewWindowResponse},
         };
-        if let Some(browser) = app.get_webview_window("browser") {
+        // User-Agent is fixed at WebView creation. Reuse only matching windows.
+        use sha2::{Digest, Sha256};
+        let label = match &user_agent {
+            Some(agent) => format!("browser-{:x}", Sha256::digest(agent.as_bytes())),
+            None => "browser".to_owned(),
+        };
+        if let Some(browser) = app.get_webview_window(&label) {
             browser.navigate(url).map_err(|_| "无法打开网页。")?;
             browser.set_focus().map_err(|_| "无法切换到浏览器。")?;
             return Ok(());
         }
         let owner = app.clone();
-        WebviewWindowBuilder::new(&app, "browser", WebviewUrl::External(url))
+        let mut builder = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::External(url));
+        if let Some(agent) = &user_agent {
+            builder = builder.user_agent(agent);
+        }
+        builder
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
             .initialization_script(include_str!("browser_exit.js"))
             .on_navigation(move |url| {
                 if url.as_str() == "https://exit.autobackup.invalid/" {
-                    if let Some(browser) = owner.get_webview_window("browser") {
+                    if let Some(browser) = owner.get_webview_window(&label) {
                         tauri::async_runtime::spawn(async move {
                             let _ = browser.close();
                         });
@@ -385,7 +405,8 @@ pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String>
                 allowed_url(url)
             })
             .on_new_window(|_, _| NewWindowResponse::Deny)
-            .on_download(|webview, event| {
+            .on_download(move |webview, event| {
+                let user_agent = user_agent.clone();
                 if let DownloadEvent::Requested { url, destination } = event {
                     let app = webview.app_handle().clone();
                     let name = destination
@@ -405,7 +426,7 @@ pub async fn open_browser(app: AppHandle, address: String) -> Result<(), String>
                                     .join("; ")
                             })
                             .filter(|cookie| !cookie.is_empty());
-                        queue_download(app, url, name, cookie, None);
+                        queue_download(app, url, name, cookie, user_agent);
                     });
                     return false;
                 }

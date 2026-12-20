@@ -1674,3 +1674,34 @@ it("视频缓存失败可重试，成功后才播放", async () => {
   await click(view, "重试播放");
   expect(view.find("video,canvas").exists()).toBe(true);
 });
+
+it("浏览器 UA 在手机、电脑、手动输入与系统默认间切换并保留选择", async () => {
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("example.com");
+  for (const [mode, expected] of [["mobile", /Android.*Mobile/], ["desktop", /Windows NT/]]) {
+    await view.get("#ua-mode").setValue(mode);
+    await view.get("form").trigger("submit");
+    expect(invoke).toHaveBeenCalledWith("open_browser", {address:"example.com", userAgent:expect.stringMatching(expected)});
+  }
+  await view.get("#ua-mode").setValue("custom");
+  await view.get("textarea").setValue("Example/1.2 (custom)");
+  const next = await render(Browser);
+  expect(next.get("#ua-mode").element.value).toBe("custom");
+  expect(next.get("textarea").element.value).toBe("Example/1.2 (custom)");
+  await next.vm.openWindow();
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://www.baidu.com/",userAgent:"Example/1.2 (custom)"});
+  await next.get("#ua-mode").setValue("system");
+  await next.vm.openWindow();
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://www.baidu.com/"});
+});
+
+it("自定义 UA 拒绝空值、换行、非 ASCII 和超长输入", async () => {
+  const view = await render(Browser);
+  await view.get("#ua-mode").setValue("custom");
+  for (const invalid of ["  ", "agent\nX-Test: value", "中文", "a".repeat(513)]) {
+    await view.get("textarea").setValue(invalid);
+    await view.vm.openWindow();
+    expect(view.get("textarea").attributes("aria-invalid")).toBe("true");
+    expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
+  }
+});

@@ -7,10 +7,11 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private let downloads: Channel
     private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
 
-    init(address: URL, downloads: Channel) {
+    init(address: URL, downloads: Channel, userAgent: String?) {
         self.address = address
         self.downloads = downloads
         super.init(nibName: nil, bundle: nil)
+        web.customUserAgent = userAgent
         modalPresentationStyle = .fullScreen
     }
 
@@ -227,7 +228,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     private func enqueue(_ url: URL, name: String?) {
         guard let host = url.host?.lowercased() else { return }
-        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads] cookies in
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads, agent = web.customUserAgent] cookies in
             let path = url.path.isEmpty ? "/" : url.path
             let matching = cookies.filter { cookie in
                 let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -238,6 +239,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             }
             let headers = HTTPCookie.requestHeaderFields(with: matching)
             var payload: [String: String] = ["url": url.absoluteString]
+            payload["user_agent"] = agent
             payload["name"] = name
             payload["cookie"] = headers["Cookie"]
             try? downloads.send(payload)

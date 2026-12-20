@@ -73,6 +73,7 @@ class BaiduAuthArgs {
 
 @InvokeArg
 class BrowserArgs {
+    var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
 }
@@ -419,6 +420,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             val web = WebView(host)
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
+            args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
             web.webViewClient = object : WebViewClient() {
@@ -429,7 +431,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             web.setDownloadListener { url, agent, disposition, mime, _ ->
                 args.downloads.send(JSObject().apply {
                     put("url", url)
-                    put("user_agent", agent)
+                    put("user_agent", args.userAgent ?: agent)
                     put("cookie", CookieManager.getInstance().getCookie(url))
                     put("name", URLUtil.guessFileName(url, disposition, mime))
                 })

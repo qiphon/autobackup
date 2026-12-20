@@ -17,6 +17,7 @@ private struct BrowserSaveArgs: Decodable {
 }
 
 private struct BrowserArgs: Decodable {
+    let userAgent: String?
     let url: URL
     let downloads: Channel
 }
@@ -198,7 +199,7 @@ final class PermissionsPlugin: Plugin {
                     invoke.reject("无法显示浏览器")
                     return
                 }
-                host.present(BrowserViewController(address: args.url, downloads: args.downloads),
+                host.present(BrowserViewController(address: args.url, downloads: args.downloads, userAgent: args.userAgent),
                              animated: true) { invoke.resolve([:]) }
             }
         } catch {
