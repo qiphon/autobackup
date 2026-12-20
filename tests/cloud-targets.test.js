@@ -40,8 +40,25 @@ it("uses the app folder for another Baidu account and clears the previous passwo
   expect(view.get('input[pattern="/.*"]').element.value).toBe("/apps/AutoBackup");
   await view.get("form").trigger("submit");
   await flushPromises();
-  expect(view.text()).toContain("ABC");
+  expect(view.get('[aria-label="设备授权码"]').element.value).toBe("ABC");
   expect(view.html()).not.toContain("private-code");
   expect(invoke).toHaveBeenLastCalledWith("cloud_targets",{request:{action:"start",provider:"baidu",user:""}});
-  view.unmount();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable:true, value:{writeText} });
+  try {
+    const label = view.get('input[maxlength="48"]');
+    await label.setValue("家庭云盘");
+    invoke.mockResolvedValueOnce(undefined);
+    await view.get(".device-authorization .primary").trigger("click");
+    await flushPromises();
+    expect(writeText).toHaveBeenCalledWith("ABC");
+    expect(invoke).toHaveBeenLastCalledWith("open_browser",{address:"https://openapi.baidu.com/device"});
+    expect(label.element.value).toBe("家庭云盘");
+    expect(view.get('input[pattern="/.*"]').element.value).toBe("/apps/AutoBackup");
+    invoke.mockResolvedValueOnce({items:[{id:"b",label:"家庭云盘",provider:"baidu",directory:"/apps/AutoBackup",enabled:true}]});
+    await view.get("form").trigger("submit");
+    await flushPromises();
+    expect(invoke).toHaveBeenLastCalledWith("cloud_targets",{request:expect.objectContaining({action:"finish",code:"private-code",provider:"baidu",label:"家庭云盘",directory:"/apps/AutoBackup"})});
+    expect(view.text()).toContain("已保存");
+  } finally { delete navigator.clipboard; view.unmount(); }
 });

@@ -103,10 +103,15 @@ it.each([true, false])("新旧凭据均通过设备码连接，旧回调设置 %
 it("设备码等待期间可打开授权页和取消", async () => {
   responses.baidu_auth_status = { ...idle, status: "pending", user_code: "ABC123" };
   const view = await render(App);
-  expect(view.text()).toContain("ABC123");
-  await view.get(".auth .primary").trigger("click");
-  expect(invoke).toHaveBeenCalledWith("baidu_open_device_page");
-  await flushPromises();
+  expect(view.get('[aria-label="设备授权码"]').element.value).toBe("ABC123");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    await click(view, "复制验证码并打开授权页");
+    expect(writeText).toHaveBeenCalledWith("ABC123");
+    expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://openapi.baidu.com/device"});
+    expect(writeText.mock.invocationCallOrder[0]).toBeLessThan(invoke.mock.invocationCallOrder[invoke.mock.calls.findIndex(([cmd])=>cmd==="open_browser")]);
+  } finally { delete navigator.clipboard; }
   responses.baidu_auth_status = idle;
   await click(view, "取消授权");
   expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: false });

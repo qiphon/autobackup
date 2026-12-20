@@ -6,6 +6,7 @@ import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
 import Drive from "./Drive.vue";
+import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
 import SystemLog from "./SystemLog.vue";
 import FileBackup from "./FileBackup.vue";
@@ -388,14 +389,8 @@ onUnmounted(() => {
 
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
-          <template v-if="userCode">
-            <p class="section-description">把下面的设备码填到百度授权页，完成后点击授权页可拖动的「关闭浏览器」按钮，返回 AutoBackup。</p>
-            <div class="guidance">
-              <strong aria-label="设备授权码">{{ userCode }}</strong>
-            </div>
-            <button class="primary" type="button" :disabled="busy"
-              @click="run(async () => { await invoke('baidu_open_device_page'); })">打开百度授权页</button>
-          </template>
+          <DeviceAuthorization v-if="userCode" :key="userCode" provider="baidu" :code="userCode" :disabled="busy" />
+          <p v-if="userCode" class="section-description">授权完成后，退出浏览器返回本页，应用会自动检查授权状态。</p>
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">取消授权</button>
         </template>
 

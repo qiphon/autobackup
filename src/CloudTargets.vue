@@ -2,6 +2,7 @@
 import { onMounted, reactive, ref } from "vue";
 import { Cloud, Plus, Trash2 } from "@lucide/vue";
 import { invoke } from "./diagnostics";
+import DeviceAuthorization from "./DeviceAuthorization.vue";
 
 type Entry = { id: string; label: string; provider: string; directory: string; status?: string; enabled: boolean };
 const props = defineProps<{folder: string}>();
@@ -79,8 +80,9 @@ onMounted(() => run("list"));
           <input required type="password" autocomplete="new-password" v-model="form.secret" />
         </label>
         <label>目标目录<input required pattern="/.*" v-model.trim="form.directory" placeholder="/Photos" /></label>
-        <small v-if="form.provider !== 's3'">请先在云盘创建目录。<span v-if="form.provider === 'webdav'">AList 请填写挂载路径，如 /家庭网盘/照片。</span><span v-if="form.provider === 'baidu'">请在浏览器使用另一个百度账号授权。</span></small>
-        <p v-if="device" role="status">在浏览器打开 {{ form.provider === 'baidu' ? 'https://openapi.baidu.com/device' : 'https://microsoft.com/devicelogin' }}，输入 <strong>{{ device.pin }}</strong>，确认账号及权限后返回。</p>
+        <small v-if="form.provider !== 's3'">请先在云盘创建目录。<span v-if="form.provider === 'webdav'">AList 请填写挂载路径，如 /家庭网盘/照片。</span><span v-if="form.provider === 'baidu'">请在应用内浏览器切换到另一个百度账号授权。</span></small>
+        <DeviceAuthorization v-if="device" :key="device.pin" :provider="form.provider === 'baidu' ? 'baidu' : 'onedrive'" :code="device.pin" :disabled="busy" />
+        <small v-if="device">授权完成并返回本页后，再点击「已完成授权」。</small>
         <div class="row">
           <button type="button" class="secondary" @click="reset(); adding = false">取消</button>
           <button data-variant="primary" type="submit">{{ device ? '已完成授权' : ['baidu','onedrive'].includes(form.provider) ? '获取授权码' : '保存并启用' }}</button>
