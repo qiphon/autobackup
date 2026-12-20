@@ -65,8 +65,7 @@ def manifest(output: Path, tag: str, run_id: str) -> None:
         if apk.stat().st_size >= 65536:
             data = apk.read_bytes()
             index = dict(version=1, size=len(data), blocks=blocks(data))
-            if len(data) <= 128 * 1024 * 1024:
-                index["fine"] = blocks(data, fine=True)
+            index["fine"] = blocks(data, fine=True)
             encoded = json.dumps(index, separators=(",", ":"))
             if len(encoded) >= 2 * 1024 * 1024:
                 index.pop("fine", None)

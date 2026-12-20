@@ -112,7 +112,9 @@ internal object ApkBlocks {
             spans[left] = spans[left].copy(end = spans[right].end)
             spans.subList(left + 1, right + 1).clear()
         }
-        require(spans.filter { it.source != null }.sumOf { it.end - it.start } >= size / 10)
+        // Large native libraries can change almost entirely while several MiB still match.
+        val minimumSaving = minOf(size / 10, 1024L * 1024)
+        require(spans.filter { it.source != null }.sumOf { it.end - it.start } >= minimumSaving)
         return spans
     }
 }

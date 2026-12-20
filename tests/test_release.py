@@ -104,3 +104,16 @@ class ReleaseTests(unittest.TestCase):
         old = {h for _, h in stage.__globals__["blocks"](data, fine=True)}
         self.assertEqual(sum(n for n, _ in index["fine"]), len(data))
         self.assertGreater(sum(n for n, h in index["fine"] if h in old), len(data) // 2)
+
+    def test_large_apk_uses_index_size_for_fine_blocks(self):
+        import json
+        self.output.mkdir()
+        apk = self.output / "large.apk"
+        with apk.open("wb") as stream:
+            stream.truncate(222898887)
+        stage.__globals__["manifest"](self.output, "v1", "1")
+        raw = apk.with_suffix(".apk.blocks").read_bytes()
+        self.assertLess(len(raw), 2 * 1024 * 1024)
+        index = json.loads(raw)
+        for key in ("blocks", "fine"):
+            self.assertEqual(sum(n for n, _ in index[key]), apk.stat().st_size)
