@@ -34,6 +34,12 @@ jobs:
 
   android:
     env:
+      # Both signed APK variants use Cargo dev. Keep debug signing and app IDs,
+      # but do not ship volatile DWARF, local symbols or incremental codegen.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "s"
+      CARGO_INCREMENTAL: "0"
       AUTOBACKUP_UPDATE_MIRROR: ${{ vars.AUTOBACKUP_UPDATE_MIRROR }}
     runs-on: ubuntu-latest
     timeout-minutes: 35

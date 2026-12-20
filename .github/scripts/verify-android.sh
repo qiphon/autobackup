@@ -14,3 +14,7 @@ else
 fi
 [[ -n "$actual" && "$actual" == "$expected" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
 echo "Android certificate SHA-256: $actual"
+
+# Check the actual signed payload without modifying it. Dynamic symbols are
+# still required by the Android loader and JNI.
+bash .github/scripts/check-apk-library.sh "$apk"
