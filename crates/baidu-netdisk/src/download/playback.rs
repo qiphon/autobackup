@@ -13,6 +13,18 @@ use std::{io, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 use url::Url;
 
+// A range may take several minutes to arrive over a slow mobile network.
+// Limit idle reads and header requests, not the total playback duration.
+const VIDEO_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn request_timeout(mime: &str) -> Duration {
+    if mime.starts_with("video/") {
+        VIDEO_REQUEST_TIMEOUT
+    } else {
+        Duration::from_secs(20)
+    }
+}
+
 pub struct Playback {
     url: String,
     // Dropping the only sender wakes both the listener and live transfers.
@@ -45,8 +57,12 @@ impl Playback {
         let (lifetime, mut closed) = watch::channel(());
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(if mime.starts_with("video/") {
+                60
+            } else {
+                10
+            }))
+            .read_timeout(request_timeout(mime))
             .build()
             .map_err(|_| io::Error::other("video client"))?;
         let video = Video {
@@ -219,7 +235,7 @@ async fn upstream(video: &Video, start: u64, end: u64) -> Option<Part> {
 }
 
 async fn fetch_part(video: &Video, start: u64, end: u64) -> Result<Part, StatusCode> {
-    tokio::time::timeout(Duration::from_secs(20), upstream(video, start, end))
+    tokio::time::timeout(request_timeout(video.mime), upstream(video, start, end))
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .ok_or(StatusCode::BAD_GATEWAY)
@@ -368,6 +384,17 @@ mod tests {
         Playback::start(&source, mime, "0123456789abcdef0123456789abcdef")
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn video_timeout_allows_slow_mobile_reads_without_extending_other_media() {
+        assert_eq!(request_timeout("video/mp4"), Duration::from_secs(300));
+        assert_eq!(
+            request_timeout("video/x-matroska"),
+            Duration::from_secs(300)
+        );
+        assert_eq!(request_timeout("image/jpeg"), Duration::from_secs(20));
+        assert_eq!(request_timeout("audio/mpeg"), Duration::from_secs(20));
     }
 
     #[tokio::test]

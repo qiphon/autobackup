@@ -176,7 +176,7 @@ pub async fn drive_preview(
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let ticket = Uuid::new_v4().to_string();
     *preview.latest.lock().unwrap() = ticket.clone();
-    let source = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+    let source = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         let (tokens, _) = auth.config_backup_credentials(&app).await?;
         tauri::async_runtime::spawn_blocking(move || {
             BaiduClient::new()?.drive_source(&tokens.access_token, &directory, id)

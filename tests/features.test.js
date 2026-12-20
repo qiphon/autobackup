@@ -1111,7 +1111,10 @@ it("视频直连本机流，缓冲超时后可重新取票并继续播放", asyn
   await vi.advanceTimersByTimeAsync(35000);
   expect(view.find("video").exists()).toBe(true);
   await view.get("video").trigger("waiting");
-  await vi.advanceTimersByTimeAsync(31000);
+  await vi.advanceTimersByTimeAsync(299_000);
+  expect(view.find("video").exists()).toBe(true);
+  expect(view.text()).toContain("正在缓冲");
+  await vi.advanceTimersByTimeAsync(1_000);
   expect(view.text()).toContain("缓冲超时");
   expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"first"});
   responses.drive_preview = {ticket:"second",url:"http://127.0.0.1:49153/second"};
@@ -1151,9 +1154,11 @@ it("Android 视频缓冲有进展时保持播放，停滞后手动切换系统�
       await video.trigger("progress");
     }
     expect(view.find("video").exists()).toBe(true);
-    await vi.advanceTimersByTimeAsync(10000);
+    await vi.advanceTimersByTimeAsync(299_000);
     await video.trigger("progress");
-    await vi.advanceTimersByTimeAsync(2100);
+    expect(view.text()).toContain("正在缓冲");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(view.text()).toContain("视频缓冲较慢");
     expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
     await click(view, "使用系统播放器");
     expect(invoke).toHaveBeenCalledWith("drive_native_video", { ticket:"movie", position:4250 });
@@ -1219,7 +1224,9 @@ it("视频链接迟到时释放过期会话，避免卡住目录", async () => {
   const view = await render(App);
   await click(view,"网盘");
   await view.get("[data-entry]").trigger("click");
-  await vi.advanceTimersByTimeAsync(31000);
+  await vi.advanceTimersByTimeAsync(309_000);
+  expect(view.text()).toContain("正在获取网盘链接");
+  await vi.advanceTimersByTimeAsync(1_000);
   expect(view.text()).toContain("超时");
   finish({ticket:"late",url:"http://127.0.0.1:50000/late"});
   await flushPromises();
@@ -1570,4 +1577,74 @@ it("诊断日志只记录操作和状态，跳过轮询，不传递配对码或�
       ["write_system_log", {event:"lan_sharing_connect", state:"error"}],
     ]);
   } finally { vi.unstubAllGlobals(); }
+});
+
+it("liberika 慢速初始化和视频读取不会因等待时间切换解码器，首帧显示后才结束加载", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout","clearTimeout","setInterval","clearInterval","Date"] });
+  let initialize, load;
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(() => new Promise(resolve => { load = resolve; })),
+    setRate: vi.fn(async () => {}), play: vi.fn(async () => {}),
+    destroy: vi.fn(async () => {}), currentTime: 0, stats: {},
+  });
+  const create = vi.fn(() => new Promise(resolve => { initialize = resolve; }));
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(view.text()).toContain("正在初始化 liberika");
+    await vi.advanceTimersByTimeAsync(12 * 60_000);
+    expect(view.text()).toContain("已等待 12:");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(view.text()).not.toContain("软件解码");
+    initialize(player);
+    await flushPromises();
+    expect(view.text()).toContain("正在读取视频信息");
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(create).toHaveBeenCalledTimes(1);
+    load({ duration: 90 });
+    await flushPromises();
+    expect(player.setRate).not.toHaveBeenCalled();
+    expect(player.play).toHaveBeenCalledTimes(1);
+    expect(view.text()).toContain("正在缓冲首帧");
+    player.stats.hasVideo = true;
+    player.dispatchEvent(new Event("stats"));
+    await flushPromises();
+    expect(view.find(".media-loading").exists()).toBe(false);
+    expect(view.find("canvas").exists()).toBe(true);
+    await click(view, "关闭预览");
+    expect(player.destroy).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("关闭长时间加载的 liberika 释放流，迟到的初始化结果不会播放或切换解码器", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout","clearTimeout","setInterval","clearInterval","Date"] });
+  let finish;
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(), play: vi.fn(), destroy: vi.fn(async () => {}),
+  });
+  const create = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(600_000);
+    await click(view, "关闭预览");
+    expect(invoke).toHaveBeenCalledWith("drive_close", {ticket:"movie"});
+    finish(player);
+    await flushPromises();
+    expect(player.destroy).toHaveBeenCalledTimes(1);
+    expect(player.open).not.toHaveBeenCalled();
+    expect(player.play).not.toHaveBeenCalled();
+    expect(view.find(".media-loading").exists()).toBe(false);
+    expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
 });

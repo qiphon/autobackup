@@ -65,7 +65,10 @@ pub async fn write_system_log(
         | "音频解码失败"
         | "视频解码失败"
         | "打开视频失败"
-        | "渲染器初始化失败" => state.as_str(),
+        | "渲染器初始化失败"
+        | "内核初始化完成"
+        | "视频信息读取完成"
+        | "已显示首帧" => state.as_str(),
         _ => return Err("未知日志状态".into()),
     };
     let now = SystemTime::now()

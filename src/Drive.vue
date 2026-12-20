@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
+import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 
@@ -232,7 +233,7 @@ function watchBuffer() {
       playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
     }
     else fail("缓冲超时，请检查网络后重试。");
-  }, preview.value?.native_video ? 12000 : 30000);
+  }, preview.value && kind(preview.value.file) === "video" ? 300_000 : 30_000);
 }
 function bufferedEnd() {
   const ranges = media.value?.buffered;
@@ -271,7 +272,7 @@ async function open(file: Entry, retry = false, automatic = false) {
   if (!automatic) refreshed = false;
   if (!retry) { speed.value = 1; resumeAt = 0; }
   message.value = "";
-  timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 30000);
+  timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 310_000);
   try {
     const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id });
     const ticket = typeof result === "string" ? result : result.ticket;
@@ -341,9 +342,9 @@ onUnmounted(() => { disposed = true; close(); });
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
-      <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
+      <MediaLoading v-else-if="!preview" class="preview-loading" title="正在获取网盘链接…" detail="正在准备预览，可随时关闭。" />
       <img v-else-if="kind(preview.file) === 'photo'" :key="preview.url" :alt="preview.file.name" :src="preview.url" @error="imageError"/>
-      <p v-else-if="nativePlaying" role="status">正在使用系统播放器…</p>
+      <MediaLoading v-else-if="nativePlaying" class="preview-loading" title="正在使用系统播放器…" />
       <ErikaVideo v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
         :start="resumeAt" @fallback="useCompatibilityPlayer" />
       <template v-else>
@@ -354,7 +355,7 @@ onUnmounted(() => { disposed = true; close(); });
           @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false; playbackNotice = ''"
           @error="mediaError($event.target as HTMLMediaElement)" />
         <button v-if="manualPlay" class="primary" @click="playMedia">{{ kind(preview.file) === "audio" ? "播放音频" : "播放视频" }}</button>
-        <p v-else-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
+        <MediaLoading v-else-if="buffering" :title="kind(preview.file) === 'audio' ? '正在缓冲音频…' : '正在缓冲视频…'" :detail="kind(preview.file) === 'audio' ? '收到足够数据后即可播放。' : '收到足够数据后即可播放，网络较慢时请耐心等待。'" />
         <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, true)">重试播放</button>
         <button v-if="preview.native_video" @click="playNative">使用系统播放器</button>
       </template>
@@ -396,6 +397,7 @@ article { border-top: 1px solid var(--border); padding-top: 10px; }
 .entry svg { color: var(--primary); }
 small { display: block; font-weight: 400; margin-top: 4px; }
 .preview-error { display: grid; gap: 12px; }
+.preview-loading { flex: 1; }
 [role=dialog] {
   position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column;
   padding: max(18px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom));

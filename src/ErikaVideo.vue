@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MediaLoading from "./MediaLoading.vue";
 import { record } from "./diagnostics";
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import type { Player } from "@aimessoft/liberika-web";
@@ -8,17 +9,17 @@ const emit = defineEmits<{ fallback: [position: number]; failed: [position: numb
 const canvas = ref<HTMLCanvasElement>();
 const playing = ref(false);
 const ready = ref(false);
+const firstFrame = ref(false);
+const phase = ref("正在初始化 liberika…");
 const duration = ref(0);
 const time = ref(props.start);
 let player: Player | undefined;
 let stopped = false;
-let timeout: ReturnType<typeof setTimeout>;
 
 let failed = false;
 function reportFailure(error: unknown) {
   if (stopped || failed) return;
   failed = true;
-  clearTimeout(timeout);
   const cause = error instanceof CustomEvent ? error.detail : error;
   const message = String(cause);
   const reason = /timeout/i.test(message) ? "加载超时"
@@ -47,13 +48,22 @@ watch(() => props.rate, rate => {
 });
 onMounted(async () => {
   record(props.software ? "erika_software" : "erika", "start");
-  timeout = setTimeout(() => reportFailure("timeout"), 30000);
+  // Slow initialization or media reads must not force a decoder switch.
+  // Network requests have their own timeouts and the user can close the preview.
   try {
     const { Player } = await import("@aimessoft/liberika-web");
-    if (!canvas.value || stopped) return;
+    if (!canvas.value || stopped || failed) return;
     const instance = await Player.create({ canvas: canvas.value, renderer: props.software ? "webgl2" : "auto" });
-    if (stopped) return void instance.destroy().catch(() => {});
+    if (stopped || failed) return void instance.destroy().catch(() => {});
     player = instance;
+    phase.value = "正在读取视频信息…";
+    record(props.software ? "erika_software" : "erika", "内核初始化完成");
+    player.addEventListener("stats", () => {
+      if (!stopped && !failed && !firstFrame.value && instance.stats?.hasVideo) {
+        firstFrame.value = true;
+        record(props.software ? "erika_software" : "erika", "已显示首帧");
+      }
+    });
     player.addEventListener("error", reportFailure);
     player.addEventListener("timeupdate", () => { time.value = instance.currentTime; });
     player.addEventListener("play", () => { playing.value = true; });
@@ -61,28 +71,34 @@ onMounted(async () => {
       player.addEventListener(event, () => { playing.value = false; });
     }
     const info = props.software ? await player.open(props.url, { hardwareDecode: false }) : await player.open(props.url);
-    if (stopped) return;
+    if (stopped || failed) return;
+    phase.value = "正在准备播放…";
+    record(props.software ? "erika_software" : "erika", "视频信息读取完成");
     duration.value = info.duration;
     if (props.start > 0 && props.start < info.duration) await instance.seek(props.start);
-    if (stopped) return;
-    await instance.setRate(props.rate);
-    if (stopped) return;
+    if (stopped || failed) return;
+    // The default rate is already 1. Setting it again seeks and re-reads remote data.
+    if (props.rate !== 1) await instance.setRate(props.rate);
+    if (stopped || failed) return;
     ready.value = true;
     record(props.software ? "erika_software" : "erika");
-    clearTimeout(timeout);
+    phase.value = "正在缓冲首帧…";
     await instance.play();
   } catch (error) { reportFailure(error); }
 });
 onBeforeUnmount(() => {
   stopped = true;
-  clearTimeout(timeout);
   void player?.destroy().catch(() => {});
 });
 </script>
 
 <template>
-  <canvas ref="canvas" aria-label="liberika 视频画面" />
-  <p v-if="!ready" role="status">{{ software ? "liberika 正在尝试软件解码…" : "liberika 正在打开视频…" }}</p>
+  <div class="video-stage">
+    <canvas ref="canvas" aria-label="liberika 视频画面" />
+    <MediaLoading v-if="!firstFrame" class="video-loading"
+      :title="phase"
+      :detail="(software ? '软件解码' : '默认解码') + ' · ' + (ready && !playing ? '可点击播放，等待视频首帧。' : '慢速网络下请耐心等待，可随时关闭或切换播放方式。')" />
+  </div>
   <input v-if="ready && duration > 0" type="range" min="0" :max="duration" :value="time"
     step="0.1" aria-label="播放进度" @change="seek" />
   <div class="controls">
@@ -93,7 +109,13 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-canvas { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: black; }
+/* Keep the canvas measurable while WASM initializes the rendering surface. */
+.video-stage { flex: 1; min-height: 220px; position: relative; display: grid;
+  overflow: hidden; border-radius: var(--radius); background: #09090b; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.video-loading { position: relative; align-self: center; justify-self: center;
+  width: min(calc(100% - 24px), 360px); margin: 12px; box-shadow: var(--shadow); }
+@media (max-height: 500px) { .video-stage { min-height: 180px; } }
 .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 input { width: 100%; accent-color: var(--primary); }
 </style>
