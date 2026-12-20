@@ -869,7 +869,7 @@ it("增量更新显示复用量和实际目标下载量", async()=>{
   expect(view.text()).toMatch(/本次需下载 2(\.0+)? MB/);
 });
 
-it("网盘只允许删除文件，取消不请求，失败保留，成功刷新", async ({ onTestFinished }) => {
+it("网盘删除文件和文件夹，取消不请求，失败保留，成功刷新", async ({ onTestFinished }) => {
   // jsdom has no native modal dialog methods.
   const proto = HTMLDialogElement.prototype;
   if (!proto.showModal) {
@@ -883,8 +883,13 @@ it("网盘只允许删除文件，取消不请求，失败保留，成功刷新"
   responses.drive_list = {items:[{name:"目录",id:"1",folder:true},{name,id,size:8}],more:false};
   const view = await render(App);
   await click(view,"网盘");
-  const remove = () => view.get("article .remove").trigger("click");
-  expect(view.findAll("article .remove")).toHaveLength(1);
+  const remove = () => view.get('[aria-label="删除 照片 & 1.jpg"]').trigger("click");
+  const folder = () => view.get('[aria-label="删除 目录"]').trigger("click");
+  expect(view.findAll("article .remove")).toHaveLength(2);
+  await folder();
+  expect(view.get("dialog").text()).toContain("所有文件和子文件夹");
+  expect(view.get("dialog").text()).toContain("/目录");
+  await view.get("dialog button").trigger("click");
   await remove();
   expect(view.get("dialog").text()).toContain("/" + name);
   await view.get("dialog button").trigger("click");
@@ -893,10 +898,15 @@ it("网盘只允许删除文件，取消不请求，失败保留，成功刷新"
   await remove();
   await click(view,"确认删除");
   expect(view.text()).toContain("删除失败");
+  responses.drive_delete = () => { responses.drive_list = {items:[{name,id,size:8}],more:false}; };
+  await folder();
+  await click(view,"确认删除文件夹");
+  expect(invoke).toHaveBeenCalledWith("drive_delete", {directory:"/",id:"1",name:"目录",folder:true});
+  expect(view.findAll("article .remove")).toHaveLength(1);
   responses.drive_delete = () => { responses.drive_list = {items:[],more:false}; };
   await remove();
   await click(view,"确认删除");
-  expect(invoke).toHaveBeenCalledWith("drive_delete", {directory:"/",id,name});
+  expect(invoke).toHaveBeenCalledWith("drive_delete", {directory:"/",id,name,folder:false});
   expect(view.find("article .remove").exists()).toBe(false);
   expect(view.text()).toContain("已删除");
 });

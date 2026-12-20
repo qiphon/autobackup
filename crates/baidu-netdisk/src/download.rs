@@ -61,6 +61,41 @@ mod tests {
     }
 
     #[test]
+    fn delete_folder_requires_exact_child_and_type() {
+        let mut server = mockito::Server::new();
+        let mut client = BaiduClient::new().unwrap();
+        client.netdisk = Url::parse(&server.url()).unwrap();
+        let remove = |name| client.delete_drive_item("token", "/相册", 42, name, true);
+        for invalid in ["", ".", "..", "子/目录", "/"] {
+            assert!(matches!(remove(invalid), Err(Error::InvalidInput(_))));
+        }
+        for isdir in [0, 1] {
+            let meta = server.mock("GET", "/rest/2.0/xpan/multimedia")
+                .match_query(mockito::Matcher::Any)
+                .with_body(serde_json::json!({"errno":0,"list":[{"fs_id":42,"path":"/相册/旅行 & 家人","size":0,"isdir":isdir}]}).to_string())
+                .create();
+            let post = server
+                .mock("POST", "/rest/2.0/xpan/file")
+                .match_query(mockito::Matcher::UrlEncoded(
+                    "opera".into(),
+                    "delete".into(),
+                ))
+                .match_body(mockito::Matcher::UrlEncoded(
+                    "filelist".into(),
+                    r#"["/相册/旅行 & 家人"]"#.into(),
+                ))
+                .with_body(r#"{"errno":0,"info":[{"errno":0}]}"#)
+                .expect(isdir)
+                .create();
+            assert_eq!(remove("旅行 & 家人").is_ok(), isdir == 1);
+            meta.assert();
+            post.assert();
+            meta.remove();
+            post.remove();
+        }
+    }
+
+    #[test]
     fn playback_requires_the_requested_bytes_and_bounds() {
         let mut server = mockito::Server::new();
         let source = DriveSource {
@@ -231,6 +266,17 @@ impl BaiduClient {
         id: u64,
         name: &str,
     ) -> Result<(), Error> {
+        self.delete_drive_item(token, directory, id, name, false)
+    }
+
+    pub fn delete_drive_item(
+        &self,
+        token: &str,
+        directory: &str,
+        id: u64,
+        name: &str,
+        folder: bool,
+    ) -> Result<(), Error> {
         validate_directory(directory)?;
         let path = format!("{}/{}", directory.trim_end_matches('/'), name);
         if id == 0
@@ -254,7 +300,7 @@ impl BaiduClient {
             )?,
             "filemetas",
         )?;
-        if !matches!(metadata.list.as_slice(), [f] if f.fs_id == id && f.isdir == 0 && f.path == path)
+        if !matches!(metadata.list.as_slice(), [f] if f.fs_id == id && f.isdir == u8::from(folder) && f.path == path)
         {
             return Err(Error::InvalidInput("file changed"));
         }

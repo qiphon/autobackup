@@ -17,7 +17,7 @@ const confirmBox = ref<HTMLDialogElement>();
 const deleting = ref(false);
 
 async function askDelete(file: Entry) {
-  if (file.folder || saving.value || loading.value || removal.value) return;
+  if (saving.value || loading.value || removal.value) return;
   removal.value = file;
   await nextTick();
   confirmBox.value?.showModal();
@@ -31,10 +31,10 @@ function cancelDelete() {
 
 async function confirmDelete() {
   const file = removal.value;
-  if (!file || file.folder || deleting.value) return;
+  if (!file || deleting.value) return;
   deleting.value = true;
   try {
-    await invoke("drive_delete", { directory: directory.value, id: file.id, name: file.name });
+    await invoke("drive_delete", { directory: directory.value, id: file.id, name: file.name, folder: !!file.folder });
     if (disposed) return;
     items.value = items.value.filter(item => item.id !== file.id);
     offset = Math.max(0, offset - 1);
@@ -330,7 +330,7 @@ onUnmounted(() => { disposed = true; close(); });
             {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
         </button>
         <button v-if="!file.folder" :disabled="!!saving" @click="download(file)"><Download :size="14"/>下载</button>
-        <button v-if="!file.folder" class="remove" :disabled="loading || !!saving || deleting"
+        <button class="remove" :disabled="loading || !!saving || deleting"
           :aria-label="'删除 ' + file.name" @click="askDelete(file)"><Trash2 :size="17"/></button>
       </article>
       <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
@@ -368,12 +368,13 @@ onUnmounted(() => { disposed = true; close(); });
       </footer>
     </div>
     <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
-      <strong id="remove-title">删除百度网盘文件？</strong>
+      <strong id="remove-title">删除百度网盘{{ removal.folder ? "文件夹" : "文件" }}？</strong>
       <p>{{ directory === "/" ? "" : directory }}/{{ removal.name }}</p>
-      <p>仅删除网盘中的文件，本地文件会保留。</p>
+      <p v-if="removal.folder">将同时删除此文件夹内的所有文件和子文件夹。本地文件会保留。</p>
+      <p v-else>仅删除网盘中的文件，本地文件会保留。</p>
       <footer>
         <button autofocus :disabled="deleting" @click="cancelDelete">取消</button>
-        <button class="remove" :disabled="deleting" @click="confirmDelete">{{ deleting ? "正在删除…" : "确认删除" }}</button>
+        <button class="remove" :disabled="deleting" @click="confirmDelete">{{ deleting ? "正在删除…" : removal.folder ? "确认删除文件夹" : "确认删除" }}</button>
       </footer>
     </dialog>
   </section>

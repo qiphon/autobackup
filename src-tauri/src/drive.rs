@@ -38,16 +38,17 @@ pub async fn drive_delete(
     directory: String,
     id: String,
     name: String,
+    folder: bool,
 ) -> Result<(), String> {
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        BaiduClient::new()?.delete_drive_file(&tokens.access_token, &directory, id, &name)
+        BaiduClient::new()?.delete_drive_item(&tokens.access_token, &directory, id, &name, folder)
     })
     .await
     .map_err(|_| "删除任务中断，请刷新目录确认结果。")?
     .map_err(|e| match e {
-        Error::InvalidInput(_) => "文件已变化或路径无效，请刷新目录后再试。".to_owned(),
+        Error::InvalidInput(_) => "文件或文件夹已变化，或路径无效，请刷新目录后再试。".to_owned(),
         _ => format!("未能确认删除结果，请刷新目录并检查网盘文件管理权限（{e}）。"),
     })
 }
