@@ -869,6 +869,38 @@ it("增量更新显示复用量和实际目标下载量", async()=>{
   expect(view.text()).toMatch(/本次需下载 2(\.0+)? MB/);
 });
 
+it("网盘只允许删除文件，取消不请求，失败保留，成功刷新", async ({ onTestFinished }) => {
+  // jsdom has no native modal dialog methods.
+  const proto = HTMLDialogElement.prototype;
+  if (!proto.showModal) {
+    proto.showModal = function () { this.open = true; };
+    proto.close = function () { this.open = false; };
+    onTestFinished(() => { delete proto.showModal; delete proto.close; });
+  }
+  responses.baidu_auth_status = connected;
+  const id = "9007199254740993";
+  const name = "照片 & 1.jpg";
+  responses.drive_list = {items:[{name:"目录",id:"1",folder:true},{name,id,size:8}],more:false};
+  const view = await render(App);
+  await click(view,"网盘");
+  const remove = () => view.get("article .remove").trigger("click");
+  expect(view.findAll("article .remove")).toHaveLength(1);
+  await remove();
+  expect(view.get("dialog").text()).toContain("/" + name);
+  await view.get("dialog button").trigger("click");
+  expect(invoke).not.toHaveBeenCalledWith("drive_delete", expect.anything());
+  responses.drive_delete = () => { throw new Error("删除失败"); };
+  await remove();
+  await click(view,"确认删除");
+  expect(view.text()).toContain("删除失败");
+  responses.drive_delete = () => { responses.drive_list = {items:[],more:false}; };
+  await remove();
+  await click(view,"确认删除");
+  expect(invoke).toHaveBeenCalledWith("drive_delete", {directory:"/",id,name});
+  expect(view.find("article .remove").exists()).toBe(false);
+  expect(view.text()).toContain("已删除");
+});
+
 it("网盘按目录翻页，原样下载大编号文件，视频可倍速，退出释放预览", async () => {
   responses.baidu_auth_status = connected;
   const id = "9007199254740993";

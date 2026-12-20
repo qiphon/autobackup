@@ -9,6 +9,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delete_checks_identity_and_item_result() {
+        let mut server = mockito::Server::new();
+        let mut client = BaiduClient::new().unwrap();
+        client.netdisk = Url::parse(&server.url()).unwrap();
+        let meta = server
+            .mock("GET", "/rest/2.0/xpan/multimedia")
+            .match_query(mockito::Matcher::Any)
+            .with_body(r#"{"errno":0,"list":[{"fs_id":42,"path":"/a b","size":8,"isdir":0}]}"#)
+            .expect(4)
+            .create();
+        assert!(client.delete_drive_file("token", "/", 43, "a b").is_err());
+        assert!(client.delete_drive_file("token", "/", 42, "other").is_err());
+        assert!(
+            client
+                .delete_drive_file("token", "/", 42, "../a b")
+                .is_err()
+        );
+        for code in [0, -9] {
+            let post = server
+                .mock("POST", "/rest/2.0/xpan/file")
+                .match_query(mockito::Matcher::UrlEncoded(
+                    "opera".into(),
+                    "delete".into(),
+                ))
+                .match_body(mockito::Matcher::UrlEncoded(
+                    "filelist".into(),
+                    r#"["/a b"]"#.into(),
+                ))
+                .with_body(serde_json::json!({"errno":0,"info":[{"errno":code}]}).to_string())
+                .create();
+            assert_eq!(
+                client.delete_drive_file("token", "/", 42, "a b").is_ok(),
+                code == 0
+            );
+            post.assert();
+            post.remove();
+        }
+        meta.assert();
+        meta.remove();
+        let folder = server
+            .mock("GET", "/rest/2.0/xpan/multimedia")
+            .match_query(mockito::Matcher::Any)
+            .with_body(r#"{"errno":0,"list":[{"fs_id":42,"path":"/a b","size":0,"isdir":1}]}"#)
+            .create();
+        assert!(matches!(
+            client.delete_drive_file("token", "/", 42, "a b"),
+            Err(Error::InvalidInput(_))
+        ));
+        folder.assert();
+    }
+
+    #[test]
     fn playback_requires_the_requested_bytes_and_bounds() {
         let mut server = mockito::Server::new();
         let source = DriveSource {
@@ -170,6 +222,67 @@ impl BaiduClient {
             })
             .collect();
         Ok((items, has_more))
+    }
+
+    pub fn delete_drive_file(
+        &self,
+        token: &str,
+        directory: &str,
+        id: u64,
+        name: &str,
+    ) -> Result<(), Error> {
+        validate_directory(directory)?;
+        let path = format!("{}/{}", directory.trim_end_matches('/'), name);
+        if id == 0
+            || !within_directory(&path, directory)
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidInput("file"));
+        }
+        // Baidu deletes by path. Recheck the selected ID before issuing the POST.
+        let metadata: FileList<Entry> = decode(
+            netdisk_response(
+                self.http
+                    .get(endpoint(&self.netdisk, "/rest/2.0/xpan/multimedia")?)
+                    .query(&[
+                        ("method", "filemetas"),
+                        ("access_token", token),
+                        ("fsids", &format!("[{id}]")),
+                    ]),
+                "filemetas",
+            )?,
+            "filemetas",
+        )?;
+        if !matches!(metadata.list.as_slice(), [f] if f.fs_id == id && f.isdir == 0 && f.path == path)
+        {
+            return Err(Error::InvalidInput("file changed"));
+        }
+        let files = serde_json::json!([path]).to_string();
+        let response = netdisk_response(
+            self.http
+                .post(endpoint(&self.netdisk, "/rest/2.0/xpan/file")?)
+                .query(&[
+                    ("method", "filemanager"),
+                    ("opera", "delete"),
+                    ("access_token", token),
+                ])
+                .form(&[("async", "0"), ("filelist", files.as_str())]),
+            "delete",
+        )?;
+        if response["errno"].as_i64() != Some(0)
+            || response["info"].as_array().map(Vec::len) != Some(1)
+        {
+            return Err(Error::Protocol("delete"));
+        }
+        match response["info"][0]["errno"].as_i64() {
+            Some(0) => Ok(()),
+            Some(code) => Err(Error::Api {
+                operation: "delete",
+                code,
+            }),
+            None => Err(Error::Protocol("delete")),
+        }
     }
 
     pub fn drive_source(

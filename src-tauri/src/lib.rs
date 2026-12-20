@@ -71,6 +71,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             mac_folder::mac_folder_backup,
             drive::drive_list,
+            drive::drive_delete,
             drive::drive_download,
             drive::drive_preview,
             #[cfg(target_os = "android")]

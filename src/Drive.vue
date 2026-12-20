@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download } from "@lucide/vue";
+import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 
 type Entry = { id: string; name: string; folder: boolean; size: number };
 type Stream = { ticket: string; url: string; native_video?: boolean };
@@ -11,6 +11,41 @@ const more = ref(false);
 const loading = ref(false);
 const message = ref("");
 const saving = ref("");
+const removal = ref<Entry>();
+const confirmBox = ref<HTMLDialogElement>();
+const deleting = ref(false);
+
+async function askDelete(file: Entry) {
+  if (file.folder || saving.value || loading.value || removal.value) return;
+  removal.value = file;
+  await nextTick();
+  confirmBox.value?.showModal();
+}
+
+function cancelDelete() {
+  if (deleting.value) return;
+  confirmBox.value?.close();
+  removal.value = undefined;
+}
+
+async function confirmDelete() {
+  const file = removal.value;
+  if (!file || file.folder || deleting.value) return;
+  deleting.value = true;
+  try {
+    await invoke("drive_delete", { directory: directory.value, id: file.id, name: file.name });
+    if (disposed) return;
+    items.value = items.value.filter(item => item.id !== file.id);
+    offset = Math.max(0, offset - 1);
+    await load(directory.value);
+    message.value = "已删除 " + file.name + (message.value ? "。刷新失败，请重新加载目录。" : "");
+  } catch (error) {
+    message.value = String(error);
+  } finally {
+    deleting.value = false;
+    cancelDelete();
+  }
+}
 const preview = ref<Stream & { file: Entry }>();
 const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
@@ -215,6 +250,7 @@ async function open(file: Entry, retry = false, automatic = false) {
   }
 }
 function back() {
+  if (removal.value) { cancelDelete(); return true; }
   if (currentFile.value) close();
   else if (directory.value !== "/") {
     if (!loading.value) void load(directory.value.slice(0, directory.value.lastIndexOf("/")) || "/");
@@ -246,6 +282,8 @@ onUnmounted(() => { disposed = true; close(); });
             {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
         </button>
         <button v-if="!file.folder" :disabled="!!saving" @click="download(file)"><Download :size="14"/>下载</button>
+        <button v-if="!file.folder" class="remove" :disabled="loading || !!saving || deleting"
+          :aria-label="'删除 ' + file.name" @click="askDelete(file)"><Trash2 :size="17"/></button>
       </article>
       <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
     </div>
@@ -277,11 +315,25 @@ onUnmounted(() => { disposed = true; close(); });
         <button :disabled="!!saving" @click="download(currentFile); close()">下载原文件</button>
       </footer>
     </div>
+    <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
+      <strong id="remove-title">删除百度网盘文件？</strong>
+      <p>{{ directory === "/" ? "" : directory }}/{{ removal.name }}</p>
+      <p>仅删除网盘中的文件，本地文件会保留。</p>
+      <footer>
+        <button autofocus :disabled="deleting" @click="cancelDelete">取消</button>
+        <button class="remove" :disabled="deleting" @click="confirmDelete">{{ deleting ? "正在删除…" : "确认删除" }}</button>
+      </footer>
+    </dialog>
   </section>
 </template>
 
 <style scoped>
 .listing { display: flex; flex-direction: column; gap: 10px; }
+.remove { color: var(--destructive); background: var(--danger-muted); }
+dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+dialog::backdrop { background: #0008; }
+dialog footer button { margin-left: 0; }
+.entry span { overflow-wrap: anywhere; min-width: 0; }
 header, article, footer { display: flex; align-items: center; gap: 10px; }
 strong, .entry { flex: 1; min-width: 0; }
 header strong { font-size: 18px; }
