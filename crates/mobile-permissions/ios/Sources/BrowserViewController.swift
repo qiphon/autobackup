@@ -5,11 +5,19 @@ import WebKit
 final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private let address: URL
     private let downloads: Channel
-    private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+    private let web: WKWebView
 
-    init(address: URL, downloads: Channel, userAgent: String?) {
+    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?) {
         self.address = address
         self.downloads = downloads
+        let config = WKWebViewConfiguration()
+        if let script = desktopViewport {
+            config.defaultWebpagePreferences.preferredContentMode = .desktop
+            config.ignoresViewportScaleLimits = true
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        web = WKWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)
         web.customUserAgent = userAgent
         modalPresentationStyle = .fullScreen

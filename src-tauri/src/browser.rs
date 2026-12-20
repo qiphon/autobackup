@@ -314,6 +314,7 @@ pub async fn open_browser(
     app: AppHandle,
     address: String,
     user_agent: Option<String>,
+    desktop_mode: Option<bool>,
 ) -> Result<(), String> {
     if let Some(agent) = &user_agent
         && (agent.trim().is_empty() || agent.len() > 512
@@ -361,13 +362,17 @@ pub async fn open_browser(
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
                 "openBrowser",
-                serde_json::json!({ "url": url.as_str(), "downloads": channel, "userAgent": user_agent }),
+                serde_json::json!({
+                    "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
+                    "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
+                }),
             )
             .await
             .map_err(|_| "无法打开应用内浏览器。")?;
     }
     #[cfg(not(mobile))]
     {
+        let _ = desktop_mode;
         use tauri::{
             WebviewUrl, WebviewWindowBuilder,
             webview::{DownloadEvent, NewWindowResponse},

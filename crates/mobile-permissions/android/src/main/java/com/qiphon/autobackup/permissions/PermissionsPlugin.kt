@@ -73,6 +73,7 @@ class BaiduAuthArgs {
 
 @InvokeArg
 class BrowserArgs {
+    var desktopViewport: String? = null
     var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
@@ -423,7 +424,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
+            val fallback = args.desktopViewport?.let { web.configureDesktopViewport(it) }
             web.webViewClient = object : WebViewClient() {
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    fallback?.let { view.evaluateJavascript(it, null) }
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     return request.url.scheme !in setOf("http", "https")
                 }

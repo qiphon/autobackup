@@ -1682,7 +1682,10 @@ it("浏览器 UA 在手机、电脑、手动输入与系统默认间切换并保
   for (const [mode, expected] of [["mobile", /Android.*Mobile/], ["desktop", /Windows NT/]]) {
     await view.get("#ua-mode").setValue(mode);
     await view.get("form").trigger("submit");
-    expect(invoke).toHaveBeenCalledWith("open_browser", {address:"example.com", userAgent:expect.stringMatching(expected)});
+    expect(invoke).toHaveBeenCalledWith("open_browser", {
+      address:"example.com", userAgent:expect.stringMatching(expected),
+      ...(mode === "desktop" ? {desktopMode:true} : {}),
+    });
   }
   await view.get("#ua-mode").setValue("custom");
   await view.get("textarea").setValue("Example/1.2 (custom)");

@@ -177,7 +177,11 @@ async function open() {
   error.value = "";
   try {
     const userAgent = mode.value === "custom" ? custom.value.trim() : agents[mode.value];
-    await invoke("open_browser", { address: address.value, ...(userAgent ? { userAgent } : {}) });
+    await invoke("open_browser", {
+      address: address.value,
+      ...(userAgent ? { userAgent } : {}),
+      ...(mode.value === "desktop" ? { desktopMode: true } : {}),
+    });
   } catch (problem) {
     error.value = String(problem);
   } finally {
@@ -221,7 +225,7 @@ defineExpose({ openWindow });
         <select id="ua-mode" v-model="mode">
           <option value="system">系统默认</option>
           <option value="mobile">手机端 · Android</option>
-          <option value="desktop">电脑端 · Windows</option>
+          <option value="desktop">电脑端 · Windows 桌面布局</option>
           <option value="custom">自定义</option>
         </select>
       </div>
