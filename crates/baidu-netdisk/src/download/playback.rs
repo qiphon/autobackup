@@ -561,7 +561,7 @@ mod tests {
                 .match_header("range", format!("bytes={start}-3").as_str())
                 .with_status(206)
                 .with_header("content-range", &format!("bytes {start}-{}/4", start + 1))
-                .with_body(data.to_vec())
+                .with_body(data)
                 .create_async()
                 .await;
         }
