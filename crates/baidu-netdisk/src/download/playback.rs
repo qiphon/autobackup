@@ -9,7 +9,15 @@ use axum::{
     routing::get,
 };
 use futures_util::stream;
-use std::{io, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::watch};
 use url::Url;
 
@@ -34,7 +42,7 @@ pub struct Playback {
 
 #[derive(Clone)]
 struct Video {
-    cache: std::sync::Arc<std::sync::OnceLock<LocalFile>>,
+    cache: std::sync::Arc<std::sync::OnceLock<VideoCache>>,
     authority: String,
     link: Url,
     size: u64,
@@ -249,6 +257,51 @@ async fn fetch_part(video: &Video, start: u64, end: u64) -> Result<Part, StatusC
 
 type LocalFile = std::sync::Arc<std::sync::Mutex<std::fs::File>>;
 
+#[derive(Clone)]
+struct VideoCache {
+    file: LocalFile,
+    // Only publish a contiguous prefix of each range after write_all succeeds.
+    ends: watch::Receiver<HashMap<u64, u64>>,
+    priority: Arc<AtomicU64>,
+    span: u64,
+    closed: watch::Receiver<()>,
+}
+
+struct Queue {
+    next: u64,
+    reserved: BTreeSet<u64>,
+}
+
+impl Queue {
+    fn take(&mut self, requested: u64, count: u64) -> u64 {
+        if requested > self.next && requested < count && self.reserved.insert(requested) {
+            return requested;
+        }
+        while self.reserved.remove(&self.next) {
+            self.next += 1;
+        }
+        self.next += 1;
+        self.next - 1
+    }
+}
+
+// Reuse the storage endpoint resolved by the first validated byte range.
+// Signed links may expire or be range-specific. Retry via the original link.
+async fn cache_range(video: &Video, endpoint: &Url, start: u64, end: u64) -> io::Result<Part> {
+    if endpoint != &video.link {
+        let mut direct = video.clone();
+        direct.link = endpoint.clone();
+        if let Ok(part) = fetch_part(&direct, start, end).await
+            && part.response.status() == StatusCode::PARTIAL_CONTENT
+        {
+            return Ok(part);
+        }
+    }
+    fetch_part(video, start, end)
+        .await
+        .map_err(|_| io::Error::other("range unavailable"))
+}
+
 impl Playback {
     // The future owns only a receiver. Closing the preview drops the sender
     // and cancels all outstanding HTTP reads, including a stalled first byte.
@@ -290,12 +343,39 @@ async fn fill_cache(
     } else {
         WINDOW
     };
+    let endpoint = first.response.url().clone();
+    let count = size.div_ceil(span);
+    let (publish, ends) = watch::channel(HashMap::new());
+    let priority = Arc::new(AtomicU64::new(u64::MAX));
+    let mut queue = Queue {
+        next: 0,
+        reserved: BTreeSet::new(),
+    };
+    video
+        .cache
+        .set(VideoCache {
+            file: local.clone(),
+            ends,
+            priority: priority.clone(),
+            span,
+            closed: video.closed.clone(),
+        })
+        .map_err(|_| io::Error::other("already caching"))?;
     let mut first = Some(first);
     let written = std::sync::atomic::AtomicU64::new(0);
     progress(0, size);
-    stream::iter(0..size.div_ceil(span))
+    stream::iter(0..count)
         .map(Ok::<_, io::Error>)
-        .try_for_each_concurrent(4, |index| {
+        .try_for_each_concurrent(6, |slot| {
+            // MP4 metadata often lives at EOF. Later seeks jump the queue.
+            let requested = match slot {
+                0 => 0,
+                1 => count - 1,
+                _ => priority.swap(u64::MAX, Ordering::Relaxed),
+            };
+            let index = queue.take(requested, count);
+            let publish = &publish;
+            let endpoint = &endpoint;
             let initial = first.take();
             let video = video.clone();
             let local = local.clone();
@@ -306,9 +386,7 @@ async fn fill_cache(
                 let end = start.saturating_add(span - 1).min(size - 1);
                 let mut part = match initial {
                     Some(part) => part,
-                    None => fetch_part(&video, start, end)
-                        .await
-                        .map_err(|_| io::Error::other("range unavailable"))?,
+                    None => cache_range(&video, endpoint, start, end).await?,
                 };
                 part.stop = part.stop.min(end + 1);
                 let mut reader = Reader {
@@ -320,8 +398,13 @@ async fn fill_cache(
                 };
                 let mut offset = start;
                 while offset <= end {
-                    let mut data = Vec::with_capacity(WINDOW as usize);
-                    while data.len() < WINDOW as usize && reader.cursor <= end {
+                    let batch = if offset == 0 || span == size {
+                        256 * 1024
+                    } else {
+                        WINDOW as usize
+                    };
+                    let mut data = Vec::with_capacity(batch);
+                    while data.len() < batch && reader.cursor <= end {
                         let chunk = reader
                             .next()
                             .await?
@@ -343,6 +426,9 @@ async fn fill_cache(
                     .await
                     .map_err(io::Error::other)??;
                     offset += len;
+                    publish.send_modify(|ends| {
+                        ends.insert(index, offset);
+                    });
                     progress(
                         written.fetch_add(len, std::sync::atomic::Ordering::Relaxed) + len,
                         size,
@@ -351,23 +437,39 @@ async fn fill_cache(
                 Ok(())
             }
         })
-        .await?;
-    video
-        .cache
-        .set(local)
-        .map_err(|_| io::Error::other("already cached"))
+        .await
 }
 
-fn cached_body(file: LocalFile, start: u64, end: u64) -> Body {
+fn cached_body(cache: VideoCache, start: u64, end: u64) -> Body {
     use std::io::{Read, Seek, SeekFrom};
     Body::from_stream(stream::try_unfold(
-        (file, start),
-        move |(file, pos)| async move {
+        (cache, start),
+        move |(mut cache, pos)| async move {
             if pos > end {
                 return Ok::<_, io::Error>(None);
             }
-            let len = (end - pos + 1).min(256 * 1024) as usize;
-            let input = file.clone();
+            let index = pos / cache.span;
+            let stop = loop {
+                if cache.closed.has_changed().is_err() {
+                    return Err(io::Error::other("preview closed"));
+                }
+                let ready = cache
+                    .ends
+                    .borrow_and_update()
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(0);
+                if ready > pos {
+                    break ready;
+                }
+                cache.priority.store(index, Ordering::Relaxed);
+                tokio::select! {
+                    _=cache.closed.changed()=>return Err(io::Error::other("preview closed")),
+                    result=cache.ends.changed()=>result.map_err(|_|io::Error::other("cache interrupted"))?,
+                }
+            };
+            let len = (end - pos + 1).min(stop - pos).min(256 * 1024) as usize;
+            let input = cache.file.clone();
             let bytes = tokio::task::spawn_blocking(move || {
                 let mut data = vec![0; len];
                 let mut f = input
@@ -379,7 +481,7 @@ fn cached_body(file: LocalFile, start: u64, end: u64) -> Body {
             })
             .await
             .map_err(io::Error::other)??;
-            Ok(Some((bytes, (file, pos + len as u64))))
+            Ok(Some((bytes, (cache, pos + len as u64))))
         },
     ))
 }
@@ -545,6 +647,55 @@ mod tests {
             .open(&path)
             .unwrap();
         (path, file)
+    }
+
+    #[test]
+    fn seek_priority_visits_each_range_once() {
+        let mut q = Queue {
+            next: 0,
+            reserved: BTreeSet::new(),
+        };
+        let order = [0, 7, 5, 5, 7, 0, u64::MAX, 4].map(|n| q.take(n, 8));
+        assert_eq!(order, [0, 7, 5, 1, 2, 3, 4, 6]);
+    }
+
+    #[tokio::test]
+    async fn partial_cache_waits_for_missing_bytes_and_wakes_on_close() {
+        use futures_util::StreamExt;
+        use std::io::Write;
+        let (path, mut file) = cache_file();
+        file.write_all(b"abcdWXYZ").unwrap();
+        let (tx, ends) = watch::channel(HashMap::from([(0, 2)]));
+        let (close, closed) = watch::channel(());
+        let cache = VideoCache {
+            file: Arc::new(std::sync::Mutex::new(file)),
+            ends,
+            closed,
+            priority: Arc::new(AtomicU64::new(u64::MAX)),
+            span: 4,
+        };
+        let mut body = cached_body(cache.clone(), 0, 7).into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), "ab");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), body.next())
+                .await
+                .is_err()
+        );
+        tx.send_modify(|m| {
+            m.insert(0, 4);
+        });
+        assert_eq!(body.next().await.unwrap().unwrap(), "cd");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), body.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(cache.priority.load(Ordering::Relaxed), 1);
+        drop(close);
+        assert!(body.next().await.unwrap().is_err());
+        drop(body);
+        drop(cache);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

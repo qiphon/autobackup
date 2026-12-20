@@ -1705,3 +1705,23 @@ it("自定义 UA 拒绝空值、换行、非 ASCII 和超长输入", async () =>
     expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
   }
 });
+
+it("视频可提前播放，后台缓存完成后保持同一播放器和进度", async () => {
+  let finish;
+  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
+    progress.onmessage([256000, 1000000]);
+    finish = resolve;
+  });
+  const view = await androidVideo();
+  await click(view, "边缓存边播放");
+  const video = view.get("video").element;
+  video.currentTime = 12;
+  expect(view.text()).toContain("后台缓存");
+  finish();
+  await flushPromises();
+  expect(view.text()).not.toContain("后台缓存");
+  expect(view.get("video").element).toBe(video);
+  expect(video.currentTime).toBe(12);
+  await click(view, "关闭预览");
+  expect(invoke.mock.calls.filter(([op]) => op === "drive_close")).toHaveLength(1);
+});
