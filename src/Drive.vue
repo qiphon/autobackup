@@ -345,12 +345,13 @@ onUnmounted(() => { disposed = true; close(); });
       <article v-for="file in items" :key="file.id">
         <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
           <component :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
-          <span>{{ file.name }}<small>{{ file.folder ? "文件夹" : size(file.size) }}
+          <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
             {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
         </button>
-        <button v-if="!file.folder" :disabled="!!saving" @click="download(file)"><Download :size="14"/>下载</button>
-        <button class="remove" :disabled="loading || !!saving || deleting"
-          :aria-label="'删除 ' + file.name" @click="askDelete(file)"><Trash2 :size="17"/></button>
+        <button v-if="!file.folder" class="file-action" :disabled="!!saving"
+          :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
+        <button class="file-action remove" :disabled="loading || !!saving || deleting"
+          :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
       </article>
       <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
     </div>
@@ -410,12 +411,15 @@ onUnmounted(() => { disposed = true; close(); });
 dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
 dialog::backdrop { background: #0008; }
 dialog footer button { margin-left: 0; }
-.entry span { overflow-wrap: anywhere; min-width: 0; }
+.entry-info { flex: 1; min-width: 0; overflow: hidden; }
+.file-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }
 header, article, footer { display: flex; align-items: center; gap: 10px; }
 strong, .entry { flex: 1; min-width: 0; }
 header strong { font-size: 18px; }
-article { border-top: 1px solid var(--border); padding-top: 10px; }
-.entry { text-align: left; justify-content: start; background: transparent; box-shadow: none; border: 0; padding-left: 0; gap: 12px; font-size: 15px; }
+article { border-top: 1px solid var(--border); padding-top: 8px; gap: 6px; }
+.entry { text-align: left; justify-content: start; background: transparent; box-shadow: none; border: 0; padding: 6px 2px 6px 0; gap: 8px; font-size: 15px; }
 .entry:disabled { opacity: 1; cursor: default; }
 .entry svg { color: var(--primary); }
 small { display: block; font-weight: 400; margin-top: 4px; }

@@ -924,7 +924,7 @@ it("网盘按目录翻页，原样下载大编号文件，视频可倍速，退�
   await flushPromises();
   await click(view,"加载更多");
   expect(invoke).toHaveBeenCalledWith("drive_list",{directory:"/旅行",offset:100});
-  await click(view,"下载");
+  await view.get('[aria-label="下载 海.MP4"]').trigger("click");
   expect(invoke).toHaveBeenCalledWith("drive_download",{directory:"/旅行",id});
   await view.get("[data-entry]").trigger("click");
   await flushPromises();
@@ -953,7 +953,7 @@ it("网盘授权被拒后允许刷新，非媒体文件只能下载", async () =
   await view.get("[aria-label='刷新目录']").trigger("click");
   await flushPromises();
   expect(view.get("[data-entry]").attributes("disabled")).toBeDefined();
-  await click(view, "下载");
+  await view.get('[aria-label="下载 报告.pdf"]').trigger("click");
   expect(invoke).toHaveBeenCalledWith("drive_download", {id:"4",directory:"/"});
   expect(invoke).not.toHaveBeenCalledWith("drive_preview", expect.anything());
 });
@@ -1780,4 +1780,24 @@ it("仅含首页的配置确认后生效，旧配置保持本机首页", async (
   await click(view,"确认恢复");
   expect(view.get("#browser-address").element.value).toBe(homepage);
   expect(invoke).not.toHaveBeenCalledWith("open_browser",{address:homepage});
+});
+
+it("网盘长文件名保留完整标题，紧凑操作按钮有明确的无障碍名称", async () => {
+  responses.baidu_auth_status = connected;
+  const name = "超长视频文件名" + "abcdefghijklmnop".repeat(8) + ".mp4";
+  responses.drive_list = {items:[{name,id:"77",size:1048576},{name:"超长文件夹".repeat(10),id:"78",folder:true}],more:false};
+  const view = await render(App);
+  await click(view, "网盘");
+  const rows = view.findAll(".listing article");
+  expect(rows).toHaveLength(2);
+  expect(rows[0].get(".file-name").text()).toBe(name);
+  expect(rows[0].get(".file-name").attributes("title")).toBe(name);
+  expect(rows[0].get(".entry-info small").text()).toContain("播放");
+  const download = rows[0].get('.file-action[aria-label="下载 ' + name + '"]');
+  const remove = rows[0].get('.file-action[aria-label="删除 ' + name + '"]');
+  expect(download.get("svg").attributes("width")).toBe("14");
+  expect(remove.get("svg").attributes("width")).toBe("14");
+  expect(rows[1].find('.file-action[title="下载"]').exists()).toBe(false);
+  await download.trigger("click");
+  expect(invoke).toHaveBeenCalledWith("drive_download", {id:"77",directory:"/"});
 });
