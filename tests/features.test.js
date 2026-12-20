@@ -1055,6 +1055,37 @@ it("网盘未连接时导入书签提示先授权", async () => {
   expect(invoke).not.toHaveBeenCalledWith("list_file_backups",expect.anything());
 });
 
+it("视频优先使用 liberika，解码失败释放内核并复用原播放链接", async () => {
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}),
+    play: vi.fn(async () => {}), destroy: vi.fn(async () => {}), currentTime: 12,
+  });
+  for (const api of ["VideoDecoder", "AudioDecoder", "OffscreenCanvas"]) vi.stubGlobal(api, class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({Player:{create:async () => player}}));
+  try {
+    responses.baidu_auth_status = connected;
+    responses.drive_list = {items:[{name:"电影.mkv", id:"101", size:3000}],more:false};
+    responses.drive_preview = {ticket:"abc",url:"http://127.0.0.1:49152/abc"};
+    const view = await render(App);
+    await click(view,"网盘");
+    await view.get("[data-entry]").trigger("click");
+    await vi.waitFor(() => expect(player.play).toHaveBeenCalled());
+    expect(player.open).toHaveBeenCalledWith(responses.drive_preview.url);
+    expect(view.find("video").exists()).toBe(false);
+    player.dispatchEvent(new Event("timeupdate"));
+    player.dispatchEvent(new Event("error"));
+    await flushPromises();
+    expect(player.destroy).toHaveBeenCalledTimes(1);
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    Object.defineProperty(view.get("video").element, "duration", {value:90});
+    await view.get("video").trigger("loadedmetadata");
+    expect(view.get("video").element.currentTime).toBe(12);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
 it("视频直连本机流，缓冲超时后可重新取票并继续播放", async () => {
   vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
   responses.baidu_auth_status = connected;

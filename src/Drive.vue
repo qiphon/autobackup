@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import ErikaVideo from "./ErikaVideo.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 
@@ -51,6 +52,15 @@ const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
 const dialog = ref<HTMLDivElement>();
 const speed = ref(1);
+const erika = ref(false);
+async function useCompatibilityPlayer(position: number) {
+  if (!erika.value) return;
+  const current = attempt;
+  resumeAt = position;
+  erika.value = false;
+  await nextTick();
+  if (current === attempt) await playMedia();
+}
 const failure = ref("");
 const buffering = ref(false);
 const manualPlay = ref(false);
@@ -166,6 +176,7 @@ function mediaError(player: HTMLMediaElement | null) {
     : "已重新获取播放链接，仍无法加载。请重试或下载原文件。");
 }
 function close() {
+  erika.value = false;
   nativePlaying.value = false;
   manualPlay.value = false;
   attempt++;
@@ -238,7 +249,9 @@ async function open(file: Entry, retry = false, automatic = false) {
       const stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result;
       preview.value = { ...stream, file };
       pending.value = undefined;
-      if (playable(file)) {
+      erika.value = kind(file) === "video" && !automatic && "VideoDecoder" in window &&
+        "AudioDecoder" in window && "OffscreenCanvas" in window;
+      if (playable(file) && !erika.value) {
         buffer();
         void nextTick(() => { if (current === attempt) void playMedia(); });
       }
@@ -296,6 +309,8 @@ onUnmounted(() => { disposed = true; close(); });
       <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
       <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
       <p v-else-if="nativePlaying" role="status">正在使用系统播放器…</p>
+      <ErikaVideo v-else-if="erika" :key="preview.ticket" :url="preview.url" :rate="speed"
+        :start="resumeAt" @fallback="useCompatibilityPlayer" />
       <template v-else>
         <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" :key="preview.ticket" ref="media"
           controls playsinline preload="auto" :src="preview.url" @progress="progress"

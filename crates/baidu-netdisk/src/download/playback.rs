@@ -282,6 +282,24 @@ async fn serve(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff");
+    // The bundled player reads ranges in a Web Worker. Keep the ticket private
+    // to the app's origins and expose the total length for seeking.
+    if let Some(origin) = headers.get(header::ORIGIN)
+        && matches!(
+            origin.to_str().ok(),
+            Some(
+                "tauri://localhost"
+                    | "http://tauri.localhost"
+                    | "https://tauri.localhost"
+                    | "http://localhost:1420"
+            )
+        )
+    {
+        builder = builder
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone())
+            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range")
+            .header(header::VARY, "Origin");
+    }
     let (start, end) = if let Some(raw) = headers.get(header::RANGE) {
         let Some((a, b)) = raw.to_str().ok().and_then(|v| range(v, size)) else {
             return Ok(builder
@@ -390,15 +408,29 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert!(
+            !response
+                .headers()
+                .contains_key("access-control-allow-origin")
+        );
         assert_eq!(response.content_length(), Some(size));
         assert_eq!(response.chunk().await.unwrap().unwrap(), "ftyp");
         drop(response);
         let response = http
             .get(player.url())
             .header("range", "bytes=-4")
+            .header("origin", "http://tauri.localhost")
             .send()
             .await
             .unwrap();
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            "http://tauri.localhost"
+        );
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "Content-Range"
+        );
         assert_eq!(response.status(), 206);
         assert_eq!(response.text().await.unwrap(), "moov");
         first.assert_async().await;
