@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
+import { savedHomepage } from "./homepage";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
@@ -91,7 +92,10 @@ async function backupConfiguration(withBookmarks = false) {
       try {
         const options = withBookmarks ? {bookmarks: await updateBookmarks()} : {};
         withBookmarks = false;
-        const path = await invoke<string>("backup_configuration", { folder: backupFolder.value, ...options });
+        const homepage = savedHomepage();
+        const path = await invoke<string>("backup_configuration", {
+          folder: backupFolder.value, ...options, ...(homepage ? { homepage } : {}),
+        });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
         if (status.value === "connected") {
@@ -306,7 +310,8 @@ onUnmounted(() => {
       </section>
     </template>
     <LanTransfer v-if="page === 'lan'" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
-    <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
+    <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()"
+      :sync-status="backupRunning ? '正在备份配置…' : backupError || (backupPath ? '已备份到百度网盘。' : '')" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
         <FileBackup v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
@@ -409,7 +414,7 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <small>配置包含已保存的局域网用户名。</small>
+            <small>配置包含已保存的局域网用户名和浏览器首页完整网址。</small>
             <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
               本次备份包含浏览器书签</label>
             <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>

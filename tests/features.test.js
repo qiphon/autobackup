@@ -1042,7 +1042,7 @@ it("浏览器直接读取百度网盘配置，确认后仅合并书签", async (
   responses.baidu_auth_status = connected;
   localStorage.setItem("autobackup.baidu-app-folder", "Photos");
   responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:99}],has_more:false};
-  responses.read_cloud_config = {lan_display_name:"旧设备",bookmarks:[{title:"云端资料",url:"https://example.org/"}]};
+  responses.read_cloud_config = {homepage:"https://example.org/other",lan_display_name:"旧设备",bookmarks:[{title:"云端资料",url:"https://example.org/"}]};
   const view = await render(App);
   await click(view,"浏览器");
   expect(view.find('.shelf input[type=file]').exists()).toBe(false);
@@ -1054,6 +1054,7 @@ it("浏览器直接读取百度网盘配置，确认后仅合并书签", async (
   expect(view.find(".bookmark").exists()).toBe(false);
   await click(view,"确认导入书签");
   expect(view.get(".bookmark").text()).toContain("云端资料");
+  expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
   expect(invoke).not.toHaveBeenCalledWith("restore_cloud_name",expect.anything());
 });
 
@@ -1724,4 +1725,56 @@ it("视频可提前播放，后台缓存完成后保持同一播放器和进度"
   expect(video.currentTime).toBe(12);
   await click(view, "关闭预览");
   expect(invoke.mock.calls.filter(([op]) => op === "drive_close")).toHaveLength(1);
+});
+
+it("设置首页后独立备份，重新进入浏览器使用保存的网址，可恢复默认", async () => {
+  responses.baidu_auth_status = connected;
+  const view = await render(App);
+  await click(view, "浏览器");
+  await view.get("#browser-address").setValue("example.org/start?q=1");
+  await click(view, "设为首页");
+  const homepage = "https://example.org/start?q=1";
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage });
+  await click(view, "局域网互传");
+  await click(view, "浏览器");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address: homepage });
+  await view.get("#browser-address").setValue("other.example");
+  await click(view, "打开首页");
+  expect(view.get("#browser-address").element.value).toBe(homepage);
+  await click(view, "恢复默认");
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage: "https://www.baidu.com/" });
+});
+
+it("不将含账号密码的网址、脚本和应用内部地址设为首页", async () => {
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("https://example.org");
+  await click(view,"设为首页");
+  for (const bad of ["https://user:pw@example.org", "javascript:alert(1)", "https://ipc.localhost./", "file:///tmp/example"]) {
+    await view.get("#browser-address").setValue(bad);
+    await click(view,"设为首页");
+    expect(view.text()).toContain("无法保存首页");
+  }
+  await click(view,"打开首页");
+  expect(invoke).toHaveBeenCalledWith("open_browser",{address:"https://example.org/"});
+});
+
+it("仅含首页的配置确认后生效，旧配置保持本机首页", async () => {
+  responses.baidu_auth_status = connected;
+  responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:90}],has_more:false};
+  const homepage = "https://example.org/cloud";
+  responses.read_cloud_config = {homepage};
+  const view = await render(App);
+  await click(view,"浏览器");
+  await click(view,"设置");
+  await click(view,"从百度网盘恢复");
+  await click(view,"预览");
+  expect(view.text()).toContain(homepage);
+  expect(view.get("#browser-address").element.value).not.toBe(homepage);
+  await click(view,"确认恢复");
+  expect(view.get("#browser-address").element.value).toBe(homepage);
+  responses.read_cloud_config = {lan_display_name:"老手机"};
+  await click(view,"预览");
+  await click(view,"确认恢复");
+  expect(view.get("#browser-address").element.value).toBe(homepage);
+  expect(invoke).not.toHaveBeenCalledWith("open_browser",{address:homepage});
 });

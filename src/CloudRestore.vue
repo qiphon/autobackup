@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { saveHomepage } from "./homepage";
 import { CloudDownload } from "@lucide/vue";
 import {ref, watch} from "vue";
 import {invoke} from "./diagnostics";
@@ -6,7 +7,7 @@ import {updateBookmarks, type Bookmark} from "./bookmarks";
 const props = defineProps<{folder:string; bookmarksOnly?:boolean; connected?:boolean; disabled?:boolean}>();
 const emit = defineEmits<{importBookmarks:[items:Bookmark[]]}>();
 type Entry = {name:string;id:string;size:number;config:boolean};
-type Config = {lan_display_name?:string;bookmarks?:Bookmark[]};
+type Config = {homepage?:string;lan_display_name?:string;bookmarks?:Bookmark[]};
 const entries = ref<Entry[]>([]);
 const selected = ref("");
 const preview = ref<Config>();
@@ -67,10 +68,11 @@ async function restore(){
   try{
     if(data.bookmarks?.length){await updateBookmarks("merge","","",data.bookmarks);merged=true;}
     if(data.lan_display_name)await invoke("restore_cloud_name",{name:data.lan_display_name});
-    message.value="配置已恢复。局域网名称在下次开启共享时生效。";
+    if(data.homepage)saveHomepage(data.homepage);
+    message.value="配置已恢复。" + (data.lan_display_name ? "局域网名称在下次开启共享时生效。" : "");
     preview.value=undefined;
     window.dispatchEvent(new Event("bookmarks-restored"));
-  }catch(e){message.value=(merged?"书签已合并，用户名恢复失败。":"恢复失败。")+String(e);}
+  }catch(e){message.value=(merged?"书签已合并，其他设置未全部恢复。":"恢复失败。")+String(e);}
   finally{busy.value=false;}
 }
 </script>
@@ -92,8 +94,9 @@ async function restore(){
   <div v-if="preview" class="preview">
     <strong>备份 {{selected}}</strong>
     <p v-if="!bookmarksOnly">局域网用户名：{{preview.lan_display_name || "保持不变"}}</p>
+    <p v-if="!bookmarksOnly && preview.homepage">浏览器首页：{{preview.homepage}}</p>
     <p>书签：{{preview.bookmarks?.length || 0}} 条，相同网址保留本机的名称和分类。</p>
-    <div class="row" v-if="(!bookmarksOnly && preview.lan_display_name) || preview.bookmarks?.length">
+    <div class="row" v-if="(!bookmarksOnly && (preview.lan_display_name || preview.homepage)) || preview.bookmarks?.length">
       <button class="secondary" :disabled="busy" @click="preview=undefined">取消</button>
       <button class="primary" :disabled="busy || disabled" @click="restore">{{ bookmarksOnly ? "确认导入书签" : "确认恢复" }}</button>
     </div>

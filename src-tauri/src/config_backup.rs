@@ -4,7 +4,7 @@ mod tests {
 
     #[test]
     fn backup_only_serializes_supported_preferences() {
-        let content = configuration("device_code", Some("手机".into()), None).unwrap();
+        let content = configuration("device_code", Some("手机".into()), None, None).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&content).unwrap();
         assert_eq!(
             value,
@@ -23,11 +23,25 @@ mod tests {
             title: "我的文档".to_owned(),
             url: "https://example.org/docs".to_owned(),
         };
-        let body = configuration("device_code", None, Some(vec![item])).unwrap();
+        let body = configuration("device_code", None, Some(vec![item]), None).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["bookmarks"][0]["category"], "工作");
         assert_eq!(value["bookmarks"][0]["title"], "我的文档");
         assert_eq!(value["bookmarks"][0]["url"], "https://example.org/docs");
+    }
+
+    #[test]
+    fn homepage_is_independent_of_bookmarks() {
+        let homepage = "https://example.org/start?q=1";
+        let body = configuration("device_code", None, None, Some(homepage.into())).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["homepage"], homepage);
+        assert!(data.get("bookmarks").is_none());
+        assert!(validate_homepage(data["homepage"].as_str()).is_ok());
+        assert!(validate_homepage(None).is_ok());
+        for bad in ["javascript:alert(1)", "https://a:b@example.org", "http://ipc.localhost/"] {
+            assert!(validate_homepage(Some(bad)).is_err());
+        }
     }
 
     #[test]
@@ -60,16 +74,31 @@ struct Preferences {
     lan_display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bookmarks: Option<Vec<crate::browser::Bookmark>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: Option<String>,
+}
+
+fn validate_homepage(value: Option<&str>) -> Result<(), String> {
+    if let Some(raw) = value {
+        if raw.len() > 4096 || raw.contains(char::is_whitespace) || raw.contains('\\')
+            || !url::Url::parse(raw).is_ok_and(|url| crate::browser_download::allowed_url(&url))
+        {
+            return Err("浏览器首页网址无效。".into());
+        }
+    }
+    Ok(())
 }
 
 fn configuration(
     mode: &'static str,
     name: Option<String>,
     bookmarks: Option<Vec<crate::browser::Bookmark>>,
+    homepage: Option<String>,
 ) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec_pretty(&Preferences {
         schema_version: if bookmarks.is_some() { 2 } else { 1 },
         bookmarks,
+        homepage,
         authorization_mode: mode,
         lan_display_name: name,
     })
@@ -101,13 +130,15 @@ pub async fn backup_configuration(
     upload: State<'_, ConfigUpload>,
     folder: String,
     bookmarks: Option<Vec<crate::browser::Bookmark>>,
+    homepage: Option<String>,
 ) -> Result<String, String> {
     let path = backup_path(&folder, Uuid::new_v4())?;
     let _guard = upload.0.try_lock().map_err(|_| "配置备份正在上传。")?;
     let (tokens, mode) = auth.config_backup_credentials(&app).await?;
     let name = lan_sharing::saved_name(&app)?;
     crate::browser::validate_bookmarks(bookmarks.as_deref().unwrap_or_default())?;
-    let content = configuration(mode, name, bookmarks).map_err(|_| "无法生成配置备份。")?;
+    validate_homepage(homepage.as_deref())?;
+    let content = configuration(mode, name, bookmarks, homepage).map_err(|_| "无法生成配置备份。")?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = BaiduClient::new().map_err(|error| error.to_string())?;
         client
@@ -176,10 +207,13 @@ pub async fn read_cloud_config(
         if name.is_some_and(|s| !autobackup_lan::sharing::valid_name(s)) {
             return Err("无效的局域网名称。".to_owned());
         }
+        let homepage: Option<String> = serde_json::from_value(data["homepage"].clone())
+            .map_err(|_| "首页格式异常。")?;
+        validate_homepage(homepage.as_deref())?;
         let items: Option<Vec<crate::browser::Bookmark>> =
             serde_json::from_value(data["bookmarks"].clone()).map_err(|_| "书签格式异常。")?;
         crate::browser::validate_bookmarks(items.as_deref().unwrap_or_default())?;
-        Ok(serde_json::json!({"lan_display_name":name,"bookmarks":items}))
+        Ok(serde_json::json!({"lan_display_name":name,"bookmarks":items,"homepage":homepage}))
     })
     .await
     .map_err(|_| "读取云端配置中断。".to_owned())?
