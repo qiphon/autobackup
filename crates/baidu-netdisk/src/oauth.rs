@@ -72,7 +72,7 @@ impl fmt::Debug for Tokens {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct DeviceCode {
     pub user_code: String,
     pub expires_in: u64,

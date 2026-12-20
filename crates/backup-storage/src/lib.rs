@@ -3,6 +3,7 @@ use baidu_netdisk::{BaiduClient, Error as BaiduError, UploadCheckpoint};
 use std::{error::Error, fs::File};
 
 pub mod catalog;
+pub mod cloud;
 pub type StorageError = Box<dyn Error + Send + Sync>;
 pub trait UploadDriver {
     fn upload(&self, path: &str, source: File) -> Result<(), StorageError>;

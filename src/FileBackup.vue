@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
 import { Folder, FileText } from "@lucide/vue";
 import MacFolderBackup from "./MacFolderBackup.vue";
@@ -328,6 +329,7 @@ function download(file: Backup) {
           <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
         </div>
         <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
+        <CloudTargets :folder="folder" />
       </div>
     </template>
     <MacFolderBackup v-else-if="macFolders" :folder="folder" @working="macBusy = $event" />

@@ -629,6 +629,16 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun cloudTargets(invoke: Invoke) {
+        val value = invoke.parseArgs(BaiduAuthArgs::class.java).value
+        authWorker.execute {
+            try {
+                invoke.resolve(CloudTargets.manage(host.applicationContext, org.json.JSONObject(requireNotNull(value))))
+            } catch (_: Exception) { invoke.reject("无法访问云盘凭据") }
+        }
+    }
+
+    @Command
     fun readBaiduAuth(invoke: Invoke) {
         authWorker.execute {
             try {
@@ -647,6 +657,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             try {
                 if (value == null || org.json.JSONObject(value).isNull("tokens")) {
                     AlbumWorker.disable(host.applicationContext)
+                    CloudTargets.pauseAll(host.applicationContext)
                 }
                 baiduAuthStore.write(value)
                 invoke.resolve(JSObject())

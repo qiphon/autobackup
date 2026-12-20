@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod album_worker;
+#[cfg(target_os = "android")]
+mod cloud_targets;
 mod auth_storage;
 mod baidu_auth;
 mod browser;
@@ -85,6 +87,8 @@ pub fn run() {
             file_backup::list_file_backups,
             #[cfg(target_os = "android")]
             album_worker::media_backup,
+            #[cfg(target_os = "android")]
+            cloud_targets::cloud_targets,
             #[cfg(target_os = "android")]
             baidu_auth::local_profile,
             #[cfg(target_os = "android")]

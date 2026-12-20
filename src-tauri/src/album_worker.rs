@@ -17,6 +17,7 @@ fn run(input: &str) -> Option<Value> {
     let job: Value = serde_json::from_str(input).ok()?;
     let directory = app_directory(job["folder"].as_str()?).ok()?;
     match job["op"].as_str()? {
+        "renew" | "plan" | "mirror" => crate::cloud_targets::worker(&job),
         "refresh" => {
             let mut record: SavedAuth = serde_json::from_str(job["record"].as_str()?).ok()?;
             let token = record.tokens.as_ref()?;

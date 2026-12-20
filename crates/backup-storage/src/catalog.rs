@@ -132,3 +132,29 @@ fn reopening_keeps_queue_and_isolates_directories() -> Result<()> {
     std::fs::remove_file(path).unwrap();
     Ok(())
 }
+
+impl Catalog {
+    /// Called by the single Android WorkManager consumer before staging a file.
+    pub fn plan(
+        &mut self,
+        target: &crate::cloud::Target,
+        asset: &str,
+        version: &str,
+    ) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        let prior = self.0.query_row(
+            "SELECT u.id, u.state FROM upload_tasks u JOIN backup_targets t ON t.id=u.target_id
+             JOIN storage_accounts a ON a.id=t.account_id
+             WHERE a.provider=? AND a.subject=? AND t.directory=? AND u.asset_id=? AND u.asset_version=?",
+            params![target.provider,target.id,target.directory,asset,version],
+            |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?))).optional()?;
+        if let Some((id, state)) = prior {
+            return Ok((state == "pending").then_some(id));
+        }
+        let account = self.account(&target.provider, &target.id, &target.id)?;
+        let dest = self.target(account, &target.directory)?;
+        self.enqueue(asset, version, &[dest])?;
+        self.0.query_row("SELECT id FROM upload_tasks WHERE target_id=? AND asset_id=? AND asset_version=? AND state='pending'",
+            params![dest,asset,version],|row|row.get(0)).optional()
+    }
+}
