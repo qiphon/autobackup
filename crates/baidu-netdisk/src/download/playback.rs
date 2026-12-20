@@ -26,6 +26,7 @@ fn request_timeout(mime: &str) -> Duration {
 }
 
 pub struct Playback {
+    video: Video,
     url: String,
     // Dropping the only sender wakes both the listener and live transfers.
     _lifetime: watch::Sender<()>,
@@ -33,6 +34,7 @@ pub struct Playback {
 
 #[derive(Clone)]
 struct Video {
+    cache: std::sync::Arc<std::sync::OnceLock<LocalFile>>,
     authority: String,
     link: Url,
     size: u64,
@@ -66,6 +68,7 @@ impl Playback {
             .build()
             .map_err(|_| io::Error::other("video client"))?;
         let video = Video {
+            cache: Default::default(),
             authority,
             link: source.link.clone(),
             size: source.size(),
@@ -73,7 +76,9 @@ impl Playback {
             client,
             closed: closed.clone(),
         };
-        let router = Router::new().route(&path, get(serve)).with_state(video);
+        let router = Router::new()
+            .route(&path, get(serve))
+            .with_state(video.clone());
         tokio::spawn(async move {
             let _ = axum::serve(socket, router)
                 .with_graceful_shutdown(async move {
@@ -83,6 +88,7 @@ impl Playback {
         });
         Ok(Self {
             url,
+            video,
             _lifetime: lifetime,
         })
     }
@@ -241,6 +247,143 @@ async fn fetch_part(video: &Video, start: u64, end: u64) -> Result<Part, StatusC
         .ok_or(StatusCode::BAD_GATEWAY)
 }
 
+type LocalFile = std::sync::Arc<std::sync::Mutex<std::fs::File>>;
+
+impl Playback {
+    // The future owns only a receiver. Closing the preview drops the sender
+    // and cancels all outstanding HTTP reads, including a stalled first byte.
+    pub fn cache_video<F: Fn(u64, u64) + Send + Sync + 'static>(
+        &self,
+        file: std::fs::File,
+        progress: F,
+    ) -> impl Future<Output = io::Result<()>> + Send + use<F> {
+        let video = self.video.clone();
+        async move {
+            let mut closed = video.closed.clone();
+            tokio::select! {
+                biased;
+                _ = closed.changed() => Err(io::Error::other("preview closed")),
+                result = fill_cache(video,file,progress) => result,
+            }
+        }
+    }
+}
+
+async fn fill_cache(
+    video: Video,
+    file: std::fs::File,
+    progress: impl Fn(u64, u64) + Send + Sync,
+) -> io::Result<()> {
+    use futures_util::{StreamExt, TryStreamExt};
+    use std::io::{Seek, SeekFrom, Write};
+    if !video.mime.starts_with("video/") || video.size == 0 {
+        return Err(io::Error::other("invalid video"));
+    }
+    let size = video.size;
+    let local = std::sync::Arc::new(std::sync::Mutex::new(file));
+    let first = fetch_part(&video, 0, size - 1)
+        .await
+        .map_err(|_| io::Error::other("video unavailable"))?;
+    // A server ignoring Range must only be downloaded once.
+    let span = if first.response.status() == StatusCode::OK {
+        size
+    } else {
+        WINDOW
+    };
+    let mut first = Some(first);
+    let written = std::sync::atomic::AtomicU64::new(0);
+    progress(0, size);
+    stream::iter(0..size.div_ceil(span))
+        .map(Ok::<_, io::Error>)
+        .try_for_each_concurrent(4, |index| {
+            let initial = first.take();
+            let video = video.clone();
+            let local = local.clone();
+            let written = &written;
+            let progress = &progress;
+            async move {
+                let start = index * span;
+                let end = start.saturating_add(span - 1).min(size - 1);
+                let mut part = match initial {
+                    Some(part) => part,
+                    None => fetch_part(&video, start, end)
+                        .await
+                        .map_err(|_| io::Error::other("range unavailable"))?,
+                };
+                part.stop = part.stop.min(end + 1);
+                let mut reader = Reader {
+                    video,
+                    part,
+                    cursor: start,
+                    end,
+                    retries: 0,
+                };
+                let mut offset = start;
+                while offset <= end {
+                    let mut data = Vec::with_capacity(WINDOW as usize);
+                    while data.len() < WINDOW as usize && reader.cursor <= end {
+                        let chunk = reader
+                            .next()
+                            .await?
+                            .ok_or_else(|| io::Error::other("short video"))?;
+                        data.extend_from_slice(&chunk);
+                    }
+                    let len = data.len() as u64;
+                    if len == 0 || len > end - offset + 1 {
+                        return Err(io::Error::other("bad range length"));
+                    }
+                    let output = local.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut out = output
+                            .lock()
+                            .map_err(|_| io::Error::other("cache unavailable"))?;
+                        out.seek(SeekFrom::Start(offset))?;
+                        out.write_all(&data)
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    offset += len;
+                    progress(
+                        written.fetch_add(len, std::sync::atomic::Ordering::Relaxed) + len,
+                        size,
+                    );
+                }
+                Ok(())
+            }
+        })
+        .await?;
+    video
+        .cache
+        .set(local)
+        .map_err(|_| io::Error::other("already cached"))
+}
+
+fn cached_body(file: LocalFile, start: u64, end: u64) -> Body {
+    use std::io::{Read, Seek, SeekFrom};
+    Body::from_stream(stream::try_unfold(
+        (file, start),
+        move |(file, pos)| async move {
+            if pos > end {
+                return Ok::<_, io::Error>(None);
+            }
+            let len = (end - pos + 1).min(256 * 1024) as usize;
+            let input = file.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut data = vec![0; len];
+                let mut f = input
+                    .lock()
+                    .map_err(|_| io::Error::other("cache unavailable"))?;
+                f.seek(SeekFrom::Start(pos))?;
+                f.read_exact(&mut data)?;
+                Ok::<_, io::Error>(axum::body::Bytes::from(data))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            Ok(Some((bytes, (file, pos + len as u64))))
+        },
+    ))
+}
+
 struct Reader {
     video: Video,
     part: Part,
@@ -337,6 +480,9 @@ async fn serve(
     if method == Method::HEAD {
         return Ok(builder.body(Body::empty()).unwrap());
     }
+    if let Some(file) = video.cache.get() {
+        return Ok(builder.body(cached_body(file.clone(), start, end)).unwrap());
+    }
     let mut closed = video.closed.clone();
     let part = tokio::select! {
         _ = closed.changed() => return Err(StatusCode::GONE),
@@ -384,6 +530,89 @@ mod tests {
         Playback::start(&source, mime, "0123456789abcdef0123456789abcdef")
             .await
             .unwrap()
+    }
+
+    fn cache_file() -> (std::path::PathBuf, std::fs::File) {
+        let path = std::env::temp_dir().join(format!(
+            "autobackup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        (path, file)
+    }
+
+    #[tokio::test]
+    async fn cache_serves_cross_boundary_seek_without_redownloading() {
+        let mut mock = mockito::Server::new_async().await;
+        let size = WINDOW + 4;
+        let head = mock
+            .mock("GET", "/video")
+            .match_header("range", format!("bytes=0-{}", WINDOW - 1).as_str())
+            .with_status(206)
+            .with_header("content-range", &format!("bytes 0-{}/{size}", WINDOW - 1))
+            .with_body(vec![b'x'; WINDOW as usize])
+            .expect(1)
+            .create_async()
+            .await;
+        let tail = mock
+            .mock("GET", "/video")
+            .match_header("range", format!("bytes={WINDOW}-{}", size - 1).as_str())
+            .with_status(206)
+            .with_header(
+                "content-range",
+                &format!("bytes {WINDOW}-{}/{size}", size - 1),
+            )
+            .with_body("tail")
+            .expect(1)
+            .create_async()
+            .await;
+        let playback = session(format!("{}/video", mock.url()).parse().unwrap(), size).await;
+        let (path, file) = cache_file();
+        let (tx, rx) = std::sync::mpsc::channel();
+        playback
+            .cache_video(file, move |n, total| tx.send((n, total)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rx.try_iter().last(), Some((size, size)));
+        let response = reqwest::Client::new()
+            .get(playback.url())
+            .header("range", format!("bytes={}-", WINDOW - 2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(&response.bytes().await.unwrap()[..], b"xxtail");
+        head.assert_async().await;
+        tail.assert_async().await;
+        drop(playback);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_file_cache_uses_single_request_and_stops_on_close() {
+        let mut mock = mockito::Server::new_async().await;
+        let size = WINDOW + 1;
+        let whole = mock
+            .mock("GET", "/video")
+            .with_body(vec![42; size as usize])
+            .expect(1)
+            .create_async()
+            .await;
+        let playback = session(format!("{}/video", mock.url()).parse().unwrap(), size).await;
+        let (path, file) = cache_file();
+        playback.cache_video(file, |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        let task = playback.cache_video(std::fs::File::open(&path).unwrap(), |_, _| {});
+        drop(playback);
+        assert!(task.await.is_err());
+        whole.assert_async().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub async fn write_system_log(
         "mac_folder_backup" => "Mac 文件夹备份",
         "backup_permissions" => "备份权限与任务",
         "drive_list" => "网盘列表",
+        "drive_cache_video" => "视频本地缓存",
         "drive_preview" => "获取预览链接",
         "drive_delete" => "删除网盘文件",
         "drive_download" => "网盘下载",

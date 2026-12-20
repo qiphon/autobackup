@@ -11,7 +11,7 @@ import ScreenCast from "../src/ScreenCast.vue";
 import Sharing from "../src/LanSharing.vue";
 import Update from "../src/UpdatePrompt.vue";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (id, scheme) => scheme + "://localhost/" + id }));
+vi.mock("@tauri-apps/api/core", () => ({ Channel: class {}, invoke: vi.fn(), convertFileSrc: (id, scheme) => scheme + "://localhost/" + id }));
 enableAutoUnmount(afterEach);
 let responses;
 const idle = { status: "idle", saved_app_key: null, user_code: null };
@@ -1647,4 +1647,30 @@ it("关闭长时间加载的 liberika 释放流，迟到的初始化结果不会
     vi.doUnmock("@aimessoft/liberika-web");
     vi.unstubAllGlobals();
   }
+});
+
+it("视频缓存完成前不启动播放器，关闭时取消并忽略迟到的结果", async () => {
+  let finish;
+  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
+    progress.onmessage([512, 1024]);
+    finish = resolve;
+  });
+  const view = await androidVideo();
+  expect(view.text()).toContain("正在缓存视频 · 50%");
+  expect(view.find("video,canvas").exists()).toBe(false);
+  await click(view, "关闭预览");
+  expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
+  finish();
+  await flushPromises();
+  expect(view.find("video,canvas").exists()).toBe(false);
+});
+
+it("视频缓存失败可重试，成功后才播放", async () => {
+  responses.drive_cache_video = () => Promise.reject("视频缓存失败");
+  const view = await androidVideo();
+  expect(view.text()).toContain("视频缓存失败");
+  expect(view.find("video,canvas").exists()).toBe(false);
+  responses.drive_cache_video = () => Promise.resolve();
+  await click(view, "重试播放");
+  expect(view.find("video,canvas").exists()).toBe(true);
 });

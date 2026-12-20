@@ -218,6 +218,32 @@ pub async fn drive_preview(
     Ok(location)
 }
 
+#[tauri::command]
+pub async fn drive_cache_video(
+    app: AppHandle,
+    preview: State<'_, Preview>,
+    ticket: String,
+    progress: tauri::ipc::Channel<(u64, u64)>,
+) -> Result<(), String> {
+    let dir = app.path().app_cache_dir().map_err(|_| "无法打开缓存目录")?;
+    std::fs::create_dir_all(&dir).map_err(|_| "无法创建缓存目录")?;
+    let file = tempfile::tempfile_in(dir).map_err(|_| "无法创建视频缓存，请检查可用空间。")?;
+    let download = {
+        let active = preview.active.lock().unwrap();
+        let stream = active
+            .as_ref()
+            .filter(|item| item.ticket == ticket && item.mime.starts_with("video/"))
+            .and_then(|item| item.playback.as_ref())
+            .ok_or("视频预览已关闭")?;
+        stream.cache_video(file, move |done, total| {
+            let _ = progress.send((done, total));
+        })
+    };
+    download
+        .await
+        .map_err(|_| "视频缓存失败，请检查网络及本地可用空间后重试。".to_owned())
+}
+
 // Only the active preview can be opened. Never forward a caller-supplied URI
 // or the authenticated Baidu link to Android's media framework.
 #[cfg(target_os = "android")]

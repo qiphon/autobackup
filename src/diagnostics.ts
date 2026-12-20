@@ -11,7 +11,7 @@ export function record(event: string, state = "ok") {
 const operations = new Set([
   "baidu_start_device_auth", "baidu_reset_auth", "backup_configuration", "read_cloud_config",
   "media_backup", "upload_backup_file", "download_backup_file", "mac_folder_backup", "backup_permissions",
-  "drive_list", "drive_preview", "drive_download", "drive_delete", "drive_native_video",
+  "drive_list", "drive_preview", "drive_cache_video", "drive_download", "drive_delete", "drive_native_video",
   "check_update", "install_update", "reset_update", "finish_update",
   "lan_sharing_start", "lan_sharing_connect", "lan_sharing_files", "lan_send", "lan_download",
   "screen_start", "screen_stop", "open_browser", "retry_browser_download",

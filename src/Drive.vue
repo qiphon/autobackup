@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Channel } from "@tauri-apps/api/core";
 import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
 import MediaLoading from "./MediaLoading.vue";
@@ -48,6 +49,7 @@ async function confirmDelete() {
     cancelDelete();
   }
 }
+const cache = ref<{ ticket: string; done: number; total: number }>();
 const preview = ref<Stream & { file: Entry }>();
 const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
@@ -210,6 +212,8 @@ function close() {
   manualPlay.value = false;
   attempt++;
   ready();
+  if (cache.value) release(cache.value.ticket);
+  cache.value = undefined;
   if (preview.value?.ticket) release(preview.value.ticket);
   preview.value = pending.value = undefined;
   loading.value = false;
@@ -280,6 +284,16 @@ async function open(file: Entry, retry = false, automatic = false) {
     clearTimeout(timer);
     try {
       const stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result;
+      if (kind(file) === "video") {
+        cache.value = { ticket, done: 0, total: file.size };
+        const progress = new Channel<[number, number]>();
+        progress.onmessage = ([done, total]) => {
+          if (current === attempt && cache.value) cache.value = { ticket, done, total };
+        };
+        await invoke("drive_cache_video", { ticket, progress });
+        if (disposed || current !== attempt) return;
+        cache.value = undefined;
+      }
       preview.value = { ...stream, file };
       pending.value = undefined;
       erika.value = kind(file) === "video" && !automatic && hasCanvas &&
@@ -291,7 +305,7 @@ async function open(file: Entry, retry = false, automatic = false) {
         buffer();
         void nextTick(() => { if (current === attempt) void playMedia(); });
       }
-    } catch (error) { release(ticket); throw error; }
+    } catch (error) { if (current === attempt && !cache.value) release(ticket); throw error; }
   } catch (error) {
     if (current === attempt) fail(String(error));
   } finally {
@@ -342,6 +356,9 @@ onUnmounted(() => { disposed = true; close(); });
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
+      <MediaLoading v-else-if="cache" class="preview-loading"
+        :title="'正在缓存视频 · ' + (cache.total ? Math.floor(cache.done * 100 / cache.total) : 0) + '%'"
+        :detail="size(cache.done) + ' / ' + size(cache.total) + '，缓存完成后自动播放。关闭预览将清除缓存。'" />
       <MediaLoading v-else-if="!preview" class="preview-loading" title="正在获取网盘链接…" detail="正在准备预览，可随时关闭。" />
       <img v-else-if="kind(preview.file) === 'photo'" :key="preview.url" :alt="preview.file.name" :src="preview.url" @error="imageError"/>
       <MediaLoading v-else-if="nativePlaying" class="preview-loading" title="正在使用系统播放器…" />
