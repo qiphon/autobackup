@@ -190,14 +190,10 @@ pub async fn drive_preview(
     if source.size() == 0 || (mime.starts_with("image/") && source.size() > 32 * 1024 * 1024) {
         return Err("空文件或图片超过 32 MiB，请下载后查看。".into());
     }
-    let playback = if mime.starts_with("video/") || mime.starts_with("audio/") {
-        Some(
-            Playback::start(&source, mime, &ticket)
-                .await
-                .map_err(|_| "无法启动本机媒体流。")?,
-        )
-    } else {
-        None
+    let playback = match Playback::start(&source, mime, &ticket).await {
+        Ok(stream) => Some(stream),
+        Err(_) if mime.starts_with("image/") => None,
+        Err(_) => return Err("无法启动本机媒体流。".into()),
     };
     let location = match &playback {
         Some(stream) => PreviewLocation::Stream {
@@ -339,7 +335,7 @@ pub fn protocol(
         .unwrap()
         .clone();
     if let Some(item) = active.filter(|item| {
-        item.playback.is_none()
+        item.mime.starts_with("image/")
             && ctx.webview_label() == "main"
             && request.uri().path().strip_prefix('/') == Some(item.ticket.as_str())
     }) {

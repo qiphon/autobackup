@@ -199,6 +199,7 @@ async fn upstream(video: &Video, start: u64, end: u64) -> Option<Part> {
                         Some(length) => length == video.size,
                         None => {
                             mime.starts_with("audio/")
+                                || (video.mime.starts_with("image/") && mime.starts_with("image/"))
                                 || mime.starts_with("video/")
                                 || mime.starts_with("application/octet-stream")
                         }
@@ -550,6 +551,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.status(), 502);
+    }
+
+    #[tokio::test]
+    async fn jpeg_preview_joins_short_ranges_without_a_browser_range() {
+        let mut mock = mockito::Server::new_async().await;
+        for (start, data) in [(0, [0xff_u8, 0xd8]), (2, [0xff, 0xd9])] {
+            mock.mock("GET", "/photo")
+                .match_header("range", format!("bytes={start}-3").as_str())
+                .with_status(206)
+                .with_header("content-range", &format!("bytes {start}-{}/4", start + 1))
+                .with_body(data.to_vec())
+                .create_async()
+                .await;
+        }
+        let image = session_with_mime(
+            format!("{}/photo", mock.url()).parse().unwrap(),
+            4,
+            "image/jpeg",
+        )
+        .await;
+        let response = reqwest::get(image.url()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert_eq!(
+            &response.bytes().await.unwrap()[..],
+            &[0xff, 0xd8, 0xff, 0xd9]
+        );
     }
 
     #[tokio::test]

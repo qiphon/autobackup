@@ -1241,6 +1241,25 @@ it("系统返回依次关闭音频预览、回到父目录、最后才交给退�
   expect(invoke).not.toHaveBeenCalledWith("drive_download",expect.anything());
 });
 
+it("网盘 JPG 优先使用本机流，失败仅回退一次并在重试时换票", async () => {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[{id:"5",name:"照片.jpg",size:20}],more:false};
+  responses.drive_preview = {ticket:"one",url:"http://127.0.0.1:45001/one"};
+  const view = await render(App);
+  await click(view,"网盘");
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  const image = () => view.get("img[alt='照片.jpg']");
+  expect(image().attributes("src")).toBe(responses.drive_preview.url);
+  await image().trigger("error");
+  expect(image().attributes("src")).toBe("drive://localhost/one");
+  await image().trigger("error");
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"one"});
+  responses.drive_preview = {ticket:"two",url:"http://127.0.0.1:45002/two"};
+  await click(view,"重试预览");
+  expect(image().attributes("src")).toBe(responses.drive_preview.url);
+});
+
 it("系统返回可取消正在获取的预览", async () => {
   responses.baidu_auth_status = connected;
   responses.drive_list = {items:[{id:"5",name:"照片.jpg",size:20}],more:false};

@@ -156,6 +156,16 @@ async function playNative() {
     if (preview.value === current) fail(String(error));
   }
 }
+function imageError(event: Event) {
+  const image = preview.value;
+  if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
+  if (image.url.startsWith("http://127.0.0.1:")) {
+    image.url = convertFileSrc(image.ticket, "drive");
+    return;
+  }
+  fail("图片预览失败，请重试或下载原文件。");
+}
+
 function mediaError(player: HTMLMediaElement | null) {
   const current = preview.value;
   if (!current || !player || media.value !== player || disposed || nativePlaying.value) return;
@@ -307,7 +317,7 @@ onUnmounted(() => { disposed = true; close(); });
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
       <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
-      <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
+      <img v-else-if="kind(preview.file) === 'photo'" :key="preview.url" :alt="preview.file.name" :src="preview.url" @error="imageError"/>
       <p v-else-if="nativePlaying" role="status">正在使用系统播放器…</p>
       <ErikaVideo v-else-if="erika" :key="preview.ticket" :url="preview.url" :rate="speed"
         :start="resumeAt" @fallback="useCompatibilityPlayer" />
