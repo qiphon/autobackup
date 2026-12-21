@@ -119,11 +119,8 @@ pub async fn screen_frame(app: AppHandle, frame: String) -> Result<(), String> {
 pub async fn screen_read(app: AppHandle, link: String) -> Result<String, String> {
     let sharing = shared(&app).await?;
     let key = cipher(&sharing.screen_key(&link).await?);
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy()
-        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(3))
-        .build().expect("LAN client"));
-    let response = client.get(format!("{link}/screen")).send().await.map_err(|_| "设备无法连接。")?;
+    let response = sharing.client()?.get(format!("{link}/screen"))
+        .timeout(Duration::from_secs(3)).send().await.map_err(|_| "设备无法连接。")?;
     if !response.status().is_success() { return Err("等待对方向本机投屏…".into()); }
     let mut response = response;
     let mut data = Vec::new();

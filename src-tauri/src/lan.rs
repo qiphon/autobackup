@@ -1,8 +1,5 @@
-use autobackup_lan::{Record, Session, invite_url, lan_ip};
-use std::{
-    net::{IpAddr, Ipv4Addr, UdpSocket},
-    path::PathBuf,
-};
+use autobackup_lan::{Record, Session, invite_url, network};
+use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
@@ -15,16 +12,6 @@ pub(crate) fn directory(app: &AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map(|dir| dir.join("lan-received"))
         .map_err(|_| "无法打开应用数据目录。".into())
-}
-
-pub(crate) fn address() -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    // UDP connect selects a local interface without sending any datagram.
-    socket.connect("192.0.2.1:9").ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if lan_ip(ip) => Some(ip),
-        _ => None,
-    }
 }
 
 #[tauri::command]
@@ -44,7 +31,7 @@ pub async fn lan_start(app: AppHandle) -> Result<String, String> {
     if let Some(session) = running.as_ref().filter(|session| session.active()) {
         return Ok(session.url.clone());
     }
-    let ip = address().ok_or("请先连接具有 IPv4 地址的 Wi-Fi 或有线局域网。")?;
+    let ip = network::select(&network::interfaces(), None)?.ip;
     let session = Session::start(directory(&app)?, ip)
         .await
         .map_err(|_| "无法开启接收，请检查局域网权限和网络连接。")?;

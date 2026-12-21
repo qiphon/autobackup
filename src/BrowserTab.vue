@@ -1,9 +1,10 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
+import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { ArrowRight, Download, Globe, BookmarkPlus, BookMarked, Pencil, Trash2, Search } from "@lucide/vue";
 
 type DownloadRecord = { id: string; name: string; status: "downloading" | "saving" | "cancelled" | "saved" | "failed"; detail: string; received: number; total: number | null };
@@ -20,7 +21,51 @@ function label(d: DownloadRecord) {
   if (d.total == null) return "正在下载";
   return d.received >= d.total ? "正在保存" : Math.floor(d.received * 100 / d.total) + "%";
 }
+const agents = {
+  system: "",
+  mobile: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36",
+  desktop: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+};
+type Mode = keyof typeof agents | "custom";
+const mode = ref<Mode>("system");
+const custom = ref("");
+const uaKey = "browser.ua.v1";
+try {
+  const saved = JSON.parse(localStorage.getItem(uaKey) || "{}");
+  if (["system","mobile","desktop","custom"].includes(saved.mode)) mode.value = saved.mode;
+  if (typeof saved.custom === "string") custom.value = saved.custom;
+} catch { /* Keep system defaults when storage is unavailable. */ }
+const uaError = computed(() => mode.value === "custom" &&
+  (!custom.value.trim() || !/^[ -~]{1,512}$/.test(custom.value))
+  ? "请输入 1–512 个可打印的英文字符，不能包含换行。" : "");
+watch([mode, custom], () => {
+  if (uaError.value) return;
+  try {
+    localStorage.setItem(uaKey, JSON.stringify({ mode: mode.value, custom: custom.value }));
+  } catch { error.value = "无法保存 UA，仅本次生效。"; }
+});
 const address = ref("");
+const homepage = ref(savedHomepage() ?? defaultHomepage);
+const homeSaved = ref(false);
+const homeError = ref("");
+const emit = defineEmits<{ homepageSaved: [] }>();
+function loadHomepage() {
+  homepage.value = savedHomepage() ?? defaultHomepage;
+  address.value = homepage.value;
+  homeSaved.value = false;
+  homeError.value = "";
+}
+function setHome(value: string) {
+  try {
+    saveHomepage(value);
+    homeSaved.value = true;
+    emit("homepageSaved");
+  } catch {
+    homeSaved.value = false;
+    homeError.value = "无法保存首页，请检查网址和本机存储。仅支持不含账号密码的 HTTP 或 HTTPS 网址。";
+  }
+}
+
 const opening = ref(false);
 const error = ref("");
 const downloads = ref<DownloadRecord[]>([]);
@@ -99,7 +144,7 @@ async function edit(action = "list", value = "", imported: Bookmark[] = []) {
   } catch { error.value = "无法保存或读取书签，请检查网址。"; }
   finally { if (current === revision) saving.value = false; }
 }
-defineProps<{ folder?: string; connected?: boolean }>();
+defineProps<{ folder?: string; connected?: boolean; syncStatus?: string }>();
 async function importBookmarks(items: Bookmark[]) {
   try {
     await edit("merge", "", parseBookmarks(items));
@@ -109,13 +154,14 @@ async function importBookmarks(items: Bookmark[]) {
 }
 function loadBookmarks() { void edit(); }
 onMounted(() => {
+  window.addEventListener("homepage-changed", loadHomepage);
   loadBookmarks();
   window.addEventListener("focus", loadBookmarks);
   window.addEventListener("bookmarks-restored", loadBookmarks);
   void refresh();
   timer = setInterval(refresh, 1000);
 });
-onUnmounted(() => { clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
+onUnmounted(() => { window.removeEventListener("homepage-changed", loadHomepage); clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
 
 async function openFolder() {
   error.value = "";
@@ -127,11 +173,16 @@ async function openFolder() {
 }
 
 async function open() {
-  if (opening.value || !address.value.trim()) return;
+  if (opening.value || uaError.value || !address.value.trim()) return;
   opening.value = true;
   error.value = "";
   try {
-    await invoke("open_browser", { address: address.value });
+    const userAgent = mode.value === "custom" ? custom.value.trim() : agents[mode.value];
+    await invoke("open_browser", {
+      address: address.value,
+      ...(userAgent ? { userAgent } : {}),
+      ...(mode.value === "desktop" ? { desktopMode: true } : {}),
+    });
   } catch (problem) {
     error.value = String(problem);
   } finally {
@@ -140,7 +191,7 @@ async function open() {
 }
 
 async function openWindow() {
-  if (!address.value.trim()) address.value = "https://www.baidu.com/";
+  if (!address.value.trim()) address.value = homepage.value;
   await open();
 }
 
@@ -157,10 +208,32 @@ defineExpose({ openWindow });
           <input id="browser-address" v-model="address" placeholder="https://example.com"
             inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false" required />
         </div>
-        <button class="primary" type="submit" :disabled="opening">
+        <button class="primary" type="submit" :disabled="opening || !!uaError">
           {{ opening ? "正在打开" : "打开" }} <ArrowRight :size="18" aria-hidden="true" />
         </button>
       </div>
+      <div class="home-actions">
+        <button type="button" class="secondary" :disabled="!address.trim() || opening" @click="setHome(address)">设为首页</button>
+        <button type="button" class="secondary" :disabled="opening || !!uaError" @click="address = homepage; open()">打开首页</button>
+        <button v-if="homepage !== defaultHomepage" type="button" class="secondary" :disabled="opening" @click="setHome(defaultHomepage)">恢复默认</button>
+      </div>
+      <small class="home-url">首页：{{ homepage }}</small>
+      <small>完整首页网址会随配置备份到百度网盘，请勿保存含私密信息的链接。</small>
+      <small v-if="homeError" role="alert">{{ homeError }}</small>
+      <small v-if="homeSaved" role="status">已保存到本机。{{ connected ? syncStatus : "" }}</small>
+      <div class="browser-ua">
+        <label for="ua-mode">浏览器 UA</label>
+        <select id="ua-mode" v-model="mode">
+          <option value="system">系统默认</option>
+          <option value="mobile">手机端 · Android</option>
+          <option value="desktop">电脑端 · Windows 桌面布局</option>
+          <option value="custom">自定义</option>
+        </select>
+      </div>
+      <textarea v-if="mode === 'custom'" v-model="custom" aria-label="自定义 User-Agent"
+        :aria-invalid="!!uaError" rows="3" maxlength="512" placeholder="输入完整的 User-Agent"
+        autocapitalize="none" autocomplete="off" spellcheck="false" />
+      <small v-if="uaError" role="alert">{{ uaError }}</small>
     </form>
     <section class="download-section shelf">
       <h2><BookMarked :size="20" />我的书签<span class="count">{{ bookmarks.length }}</span>
@@ -222,7 +295,7 @@ defineExpose({ openWindow });
         :disabled="saving" @import-bookmarks="importBookmarks" />
     </section>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <p v-if="harmony" class="section-description">请在系统浏览器管理下载任务。</p>
+    <p v-if="harmony" class="section-description">鸿蒙版暂不支持网页下载管理。</p>
     <section v-else class="download-section" aria-labelledby="browser-downloads">
       <h2 id="browser-downloads"><Download :size="20" aria-hidden="true" />下载<button type="button" class="secondary" @click="openFolder">打开下载目录</button></h2>
       <p v-if="actionError" class="error" role="alert">{{ actionError }}</p>
@@ -252,6 +325,12 @@ h1, h2, .address-bar, .visit { display: flex; align-items: center; gap: 8px; }
 h2 { flex-wrap: wrap; margin-bottom: 12px; }
 h2 button { margin-left: auto; font-size: 13px; padding-inline: 10px; }
 h1 svg, h2 svg { color: var(--primary); }
+.browser-ua { display: flex; align-items: center; gap: 12px; }
+.browser-ua select { flex: 1; min-height: 44px; }
+.auth-form textarea { width: 100%; box-sizing: border-box; resize: vertical; padding: 10px; background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); }
+.auth-form [role=alert] { color: var(--destructive); }
+.home-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-url { overflow-wrap: anywhere; }
 .address-bar .field { flex: 1; }
 .address-bar button { min-height: 46px; }
 .count, li span { font-size: 12px; border-radius: 99px; padding: 3px 8px; color: var(--accent-foreground); background: var(--accent); }

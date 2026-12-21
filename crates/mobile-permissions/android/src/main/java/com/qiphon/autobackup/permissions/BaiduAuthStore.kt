@@ -11,9 +11,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class BaiduAuthStore(context: Context) {
-    private val file = AtomicFile(File(context.noBackupFilesDir, "baidu-auth-v1"))
-    private val alias = "autobackup-baidu-auth-v1"
+internal class BaiduAuthStore(context: Context, namespace: String = "baidu-auth-v1") {
+    private val file = AtomicFile(File(context.noBackupFilesDir, namespace))
+    private val alias = "autobackup-$namespace"
 
     private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 

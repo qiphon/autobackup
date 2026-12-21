@@ -5,12 +5,21 @@ import WebKit
 final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private let address: URL
     private let downloads: Channel
-    private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+    private let web: WKWebView
 
-    init(address: URL, downloads: Channel) {
+    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?) {
         self.address = address
         self.downloads = downloads
+        let config = WKWebViewConfiguration()
+        if let script = desktopViewport {
+            config.defaultWebpagePreferences.preferredContentMode = .desktop
+            config.ignoresViewportScaleLimits = true
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        web = WKWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)
+        web.customUserAgent = userAgent
         modalPresentationStyle = .fullScreen
     }
 
@@ -117,6 +126,24 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         activeMenu?.message = progress
     }
 
+    private func navigate(_ value: String, scanned: Bool) {
+        let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = scanned || raw.contains("://") ? raw : "https://" + raw
+        guard !address.contains("\\"), address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URL(string: address), let host = url.host?.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty,
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, (url.port ?? 0) <= 65535,
+              !["tauri.localhost", "asset.localhost", "ipc.localhost"].contains(host),
+              !(["localhost", "127.0.0.1", "[::1]", "::1"].contains(host) && url.port == 1420)
+        else {
+            progress = scanned ? "二维码中没有有效的 HTTP 或 HTTPS 网址" : "请输入有效的 HTTP 或 HTTPS 网址"
+            menu()
+            return
+        }
+        web.load(URLRequest(url: url))
+    }
+
     @objc private func menu() {
         let panel = UIAlertController(title: "浏览器操作", message: progress, preferredStyle: .alert)
         activeMenu = panel
@@ -128,18 +155,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         }
         panel.addAction(UIAlertAction(title: "前往", style: .default) { [weak self, weak panel] _ in
             let raw = panel?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard let url = URL(string: raw.contains("://") ? raw : "https://" + raw),
-                  let host = url.host?.lowercased(), !host.isEmpty,
-                  ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-                  url.user == nil, url.password == nil,
-                  !["tauri.localhost", "asset.localhost", "ipc.localhost"].contains(host),
-                  !(["localhost", "127.0.0.1", "[::1]"].contains(host) && url.port == 1420)
-            else {
-                self?.progress = "请输入有效的 HTTP 或 HTTPS 网址"
-                self?.menu()
-                return
-            }
-            self?.web.load(URLRequest(url: url))
+            self?.navigate(raw, scanned: false)
+        })
+        panel.addAction(UIAlertAction(title: "扫一扫", style: .default) { [weak self] _ in
+            let scanner = BrowserQrScanner()
+            scanner.modalPresentationStyle = .fullScreen
+            scanner.onScan = { [weak self] value in self?.navigate(value, scanned: true) }
+            self?.present(scanner, animated: true)
         })
         if let url = web.url, let scheme = url.scheme, ["http","https"].contains(scheme), url.user == nil, url.password == nil {
             let saved = Self.bookmarks().first { $0["url"] == url.absoluteString }?["title"]
@@ -214,7 +236,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     private func enqueue(_ url: URL, name: String?) {
         guard let host = url.host?.lowercased() else { return }
-        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads] cookies in
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads, agent = web.customUserAgent] cookies in
             let path = url.path.isEmpty ? "/" : url.path
             let matching = cookies.filter { cookie in
                 let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -225,6 +247,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             }
             let headers = HTTPCookie.requestHeaderFields(with: matching)
             var payload: [String: String] = ["url": url.absoluteString]
+            payload["user_agent"] = agent
             payload["name"] = name
             payload["cookie"] = headers["Cookie"]
             try? downloads.send(payload)

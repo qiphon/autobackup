@@ -10,6 +10,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 const CHUNK = 4 * 1024 * 1024;
 interface Args {
   url: string;
+  userAgent?: string;
   mode: string;
   name: string;
   index: number;
@@ -27,7 +28,9 @@ class Bridge {
   private controller: webview.WebviewController;
   private context: common.UIAbilityContext;
   private sources: string[] = [];
-  constructor(controller: webview.WebviewController, context: common.UIAbilityContext) {
+  private openPage: (url: string, ua: string) => void;
+  constructor(controller: webview.WebviewController, context: common.UIAbilityContext, openPage: (url: string, ua: string) => void) {
+    this.openPage = openPage;
     this.controller = controller;
     this.context = context;
   }
@@ -193,7 +196,7 @@ class Bridge {
       case 'save': return this.request(a, true);
       case 'open':
         if (!/^https?:\/\//.test(a.url)) throw new Error('scheme');
-        await this.context.startAbility({ action: 'ohos.want.action.viewData', uri: a.url });
+        this.openPage(a.url, a.userAgent ?? '');
         return true;
       case 'exit': await this.context.terminateSelf(); return true;
       default: throw new Error('action');
@@ -205,24 +208,54 @@ class Bridge {
 @Component
 struct Index {
   private controller: webview.WebviewController = new webview.WebviewController();
-  private bridge: Bridge = new Bridge(this.controller, getContext(this) as common.UIAbilityContext);
+  @State private pageUrl: string = '';
+  private pageUA: string = '';
+  private browser: webview.WebviewController = new webview.WebviewController();
+  private bridge: Bridge = new Bridge(this.controller, getContext(this) as common.UIAbilityContext,
+    (url: string, ua: string) => {
+      this.browser = new webview.WebviewController();
+      this.pageUA = ua;
+      this.pageUrl = url;
+    });
 
   onBackPress(): boolean {
+    if (this.pageUrl.length > 0) {
+      if (this.browser.accessBackward()) this.browser.backward();
+      else this.pageUrl = '';
+      return true;
+    }
     this.controller.runJavaScript("if(window.dispatchEvent(new Event('autobackup-back',{cancelable:true}))) window.dispatchEvent(new Event('autobackup-exit'))");
     return true;
   }
 
   build() {
-    Column() {
+    Stack() {
       Web({ src: $rawfile('index.html'), controller: this.controller })
         .width('100%').height('100%')
         .javaScriptAccess(true).domStorageAccess(true)
+        .visibility(this.pageUrl.length > 0 ? Visibility.Hidden : Visibility.Visible)
         .javaScriptProxy({ object: this.bridge, name: 'AutoBackup', methodList: ['call'], controller: this.controller })
         .onLoadIntercept((event) => {
           if (!event || !event.data.isMainFrame()) return false;
           const url = event.data.getRequestUrl();
           return !/^(resource|file):\/\/[^?#]*\/index\.html$/.test(url);
         })
+      // Remote content never gets the local AutoBackup JS proxy.
+      if (this.pageUrl.length > 0) {
+        Column() {
+          Button('关闭浏览器').onClick(() => { this.pageUrl = ''; })
+          Web({ src: this.pageUrl, controller: this.browser })
+            .width('100%').layoutWeight(1)
+            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
+            .onControllerAttached(() => {
+              if (this.pageUA.length > 0) this.browser.setCustomUserAgent(this.pageUA);
+            })
+            .onLoadIntercept((event) => {
+              if (!event || !event.data.isMainFrame()) return false;
+              return !/^https?:\/\//i.test(event.data.getRequestUrl());
+            })
+        }.width('100%').height('100%')
+      }
     }
   }
 }

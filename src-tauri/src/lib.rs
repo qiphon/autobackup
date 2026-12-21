@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod album_worker;
+#[cfg(target_os = "android")]
+mod cloud_targets;
 mod auth_storage;
 mod baidu_auth;
 mod browser;
@@ -10,12 +12,21 @@ mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod mac_folder;
 mod permissions;
 mod update;
+mod log_store;
+mod system_log;
 
 #[tauri::command]
 fn supports_file_backup() -> bool {
     cfg!(target_os = "android")
+}
+
+#[tauri::command]
+fn supports_mac_folder_backup() -> bool {
+    cfg!(target_os = "macos")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -35,6 +46,8 @@ pub fn run() {
         .manage(cast::Cast::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
+            system_log::write_system_log,
+            system_log::read_system_log,
             baidu_auth::baidu_auth_status,
             browser::open_browser,
             browser::browser_bookmarks,
@@ -60,13 +73,22 @@ pub fn run() {
             config_backup::read_cloud_config,
             config_backup::restore_cloud_name,
             supports_file_backup,
+            supports_mac_folder_backup,
+            #[cfg(target_os = "macos")]
+            mac_folder::mac_folder_backup,
             drive::drive_list,
+            drive::drive_delete,
             drive::drive_download,
             drive::drive_preview,
+            drive::drive_cache_video,
+            #[cfg(target_os = "android")]
+            drive::drive_native_video,
             drive::drive_close,
             file_backup::list_file_backups,
             #[cfg(target_os = "android")]
             album_worker::media_backup,
+            #[cfg(target_os = "android")]
+            cloud_targets::cloud_targets,
             #[cfg(target_os = "android")]
             baidu_auth::local_profile,
             #[cfg(target_os = "android")]
@@ -87,6 +109,8 @@ pub fn run() {
             lan_sharing::lan_sharing_stop,
             lan_sharing::lan_sharing_status,
             lan_sharing::lan_sharing_connect,
+            lan_sharing::lan_sharing_disconnect,
+            lan_sharing::lan_scan_pair,
             lan_sharing::lan_sharing_clipboard,
             cast::screen_platform,
             cast::screen_start,

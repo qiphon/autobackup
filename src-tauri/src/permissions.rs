@@ -9,6 +9,12 @@ pub async fn backup_permissions(
             "status" => "status",
             "request_media" => "requestMedia",
             "open_settings" => "openSettings",
+            #[cfg(target_os = "android")]
+            "request_background" => "requestBackground",
+            #[cfg(target_os = "android")]
+            "request_overlay" => "requestOverlay",
+            #[cfg(target_os = "android")]
+            "request_all_files" => "requestAllFiles",
             _ => return Err("未知的权限操作。".into()),
         };
         tauri_plugin_autobackup_permissions::handle(&app)

@@ -110,6 +110,18 @@ export function createCommands(native, storage = globalThis.localStorage) {
           name:f.name.replace(/^autobackup-file-[\da-f-]{36}-/i,'')}))
         return {files:entries,names:entries.map(f=>f.name),has_more:more}
       }
+      case 'drive_delete': {
+        const item = files.get(a.id)
+        if (!item || item.dir !== a.directory || item.name !== a.name || item.folder !== a.folder ||
+            !item.dir.startsWith('/') || !item.name || /[\\/]/.test(item.name) ||
+            [...item.dir.split('/'),item.name].some(part=>part==='.' || part==='..')) throw '文件信息已变化，请刷新目录'
+        const path = (item.dir === '/' ? '' : item.dir) + '/' + item.name
+        const result = await disk(api+'file',{method:'filemanager',opera:'delete'},
+          {body:form({async:0,filelist:JSON.stringify([path])})})
+        if (result.errno !== 0 || result.info?.some(row=>row.errno !== 0)) throw '删除失败，请刷新目录'
+        files.delete(a.id)
+        return
+      }
       case 'drive_preview': return {ticket:a.id,url:(await download(a)).url}
       case 'drive_close': return
       case 'drive_download':
@@ -125,17 +137,18 @@ export function createCommands(native, storage = globalThis.localStorage) {
           if (!Array.isArray(data.bookmarks)) throw '书签格式无效'
           for (const entry of data.bookmarks) link(typeof entry==='string'?entry:entry.url)
         }
-        return {lan_display_name:data.lan_display_name, bookmarks:data.bookmarks}
+        return {homepage:data.homepage == null ? undefined : link(data.homepage),lan_display_name:data.lan_display_name, bookmarks:data.bookmarks}
       }
       case 'backup_configuration': {
         const path=directory(a.folder)+'/autobackup-config-'+await native('uuid')+'.json'
         return upload(path,{text:JSON.stringify({schema_version:a.bookmarks?2:1,authorization_mode:'device_code',
-          lan_display_name:name(),bookmarks:a.bookmarks})})
+          homepage:a.homepage ? link(a.homepage) : undefined,lan_display_name:name(),bookmarks:a.bookmarks})})
       }
       case 'upload_backup_file': {
         if (!a.name || /[\\/]/.test(a.name)) throw '文件名无效'
         return upload(directory(a.folder)+'/autobackup-file-'+await native('uuid')+'-'+a.name,{index:a.index})
       }
+      case 'supports_mac_folder_backup': return false
       case 'supports_file_backup': return true
       case 'select_backup_sources': return native('pick',a)
       case 'media_backup':
@@ -149,7 +162,11 @@ export function createCommands(native, storage = globalThis.localStorage) {
           !/^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) || !/^\/[0-9a-f]{32}$/i.test(u.pathname)) throw '局域网邀请无效'
         return native('open',{url:u.href})
       }
-      case 'open_browser': return native('open',{url:link(a.address)})
+      case 'open_browser': {
+        const userAgent = a.userAgent || ''
+        if (typeof userAgent !== 'string' || /[^\x20-\x7e]/.test(userAgent) || userAgent.length > 2048) throw 'UA 无效'
+        return native('open',{url:link(a.address),userAgent})
+      }
       case 'bookmark_title': return new URL(link(a.address)).hostname
       case 'restore_cloud_name': storage.setItem('lan.name',a.name.trim()); return
       case 'lan_sharing_status': return {enabled:false,name:name(),devices:[],connections:[],error:null}

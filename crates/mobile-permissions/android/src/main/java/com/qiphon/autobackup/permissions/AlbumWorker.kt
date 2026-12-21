@@ -158,27 +158,70 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             }
             System.loadLibrary("autobackup_lib")
             report("正在核对网盘文件名…")
-            val store = BaiduAuthStore(c)
-            val original = store.read() ?: return Result.success()
-            if (JSONObject(original).isNull("tokens")) {
-                report("请重新授权百度网盘。")
-                return Result.success()
-            }
-            val refreshed = call("refresh") { put("record", original) }
-            val record = refreshed.optString("record", original)
-            if (record != original) synchronized(BaiduAuthStore::class.java) {
-                check(valid() && store.read() == original)
-                store.write(record)
-            }
-            val token = JSONObject(record).getJSONObject("tokens").getString("access_token")
             val known = HashSet<String>()
-            var offset = 0
-            do {
-                val page = call("list") { put("token", token); put("offset", offset) }
-                val names = page.getJSONArray("names")
-                for (i in 0 until names.length()) known.add(names.getString(i))
-                offset += 100
-            } while (page.getBoolean("more"))
+            var failed = 0
+            val token = try {
+                val store = BaiduAuthStore(c)
+                val original = checkNotNull(store.read())
+                if (JSONObject(original).isNull("tokens")) {
+                    report("请重新授权百度网盘。")
+                    error("auth")
+                }
+                val refreshed = call("refresh") { put("record", original) }
+                val record = refreshed.optString("record", original)
+                if (record != original) synchronized(BaiduAuthStore::class.java) {
+                    check(valid() && store.read() == original)
+                    store.write(record)
+                }
+                val refreshedToken = JSONObject(record).getJSONObject("tokens").getString("access_token")
+                var offset = 0
+                do {
+                    val page = call("list") { put("token", refreshedToken); put("offset", offset) }
+                    val names = page.getJSONArray("names")
+                    for (i in 0 until names.length()) known.add(names.getString(i))
+                    offset += 100
+                } while (page.getBoolean("more"))
+                refreshedToken
+            } catch (_: Exception) {
+                failed++
+                null
+            }
+            val errors = mutableSetOf<String>()
+            fun failedAuth(entry: JSONObject): Boolean {
+                failed++
+                CloudTargets.status(c, entry.getString("id"), "授权刷新失败，请检查网络或重新添加")
+                return false
+            }
+            val targets = try {
+                CloudTargets.active(c)
+            } catch (_: Exception) {
+                failed++
+                emptyList()
+            }.filter { entry ->
+                if (entry.getString("provider") == "baidu") try {
+                    val original = entry.getString("secret")
+                    val updated = call("refresh") { put("record", original) }.optString("record", original)
+                    if (original != updated) CloudTargets.rotate(c, entry.getString("id"), updated)
+                    entry.put("secret", JSONObject(updated).getJSONObject("tokens").getString("access_token"))
+                    true
+                } catch (_: Exception) {
+                    failedAuth(entry)
+                } else if (entry.getString("provider") != "onedrive") true
+                else try {
+                    val fresh = call("renew") { put("target", entry) }
+                    if (!fresh.isNull("refresh")) {
+                        CloudTargets.rotate(c, entry.getString("id"), fresh.getString("refresh"))
+                    }
+                    entry.put("secret", fresh.getString("access"))
+                    true
+                } catch (_: Exception) {
+                    failedAuth(entry)
+                }
+            }
+            if (token == null && targets.isEmpty()) {
+                report("请检查网络及云盘授权。")
+                return Result.retry()
+            }
             val images = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val videos = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             val collections = if (!media) emptyList() else when (mode) {
@@ -186,45 +229,84 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 "videos" -> listOf(videos)
                 else -> listOf(images, videos)
             }
-            val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
+            val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE)
             val resolver = c.contentResolver
             var saved = 0
             var skipped = 0
-            var failed = 0
-            fun upload(uri: Uri, name: String) {
+            val database = File(c.noBackupFilesDir, "cloud-tasks.sqlite").absolutePath
+            fun upload(uri: Uri, name: String, version: String) {
                 check(valid())
                 val key = call("name") { put("name", name) }.getString("name")
-                if (known.contains(key)) { skipped++; return }
+                val primary = token != null && !known.contains(key)
+                fun cloud(op: String, target: JSONObject, file: File? = null) = call(op) {
+                    put("asset", uri.toString()); put("version", version); put("name", name)
+                    put("target", target); put("db", database)
+                    if (file != null) put("path", file.absolutePath)
+                }
+                val pending = targets.filter { target ->
+                    try {
+                        cloud("plan", target).getBoolean("pending")
+                    } catch (_: Exception) { errors.add(target.getString("id")); failed++; false }
+                }
+                if (!primary && pending.isEmpty()) { skipped++; return }
                 report("后台上传 · 已完成 $saved · $name")
                 val file = File.createTempFile("album-", ".tmp", c.cacheDir)
+                fun send(block: () -> Unit) {
+                    try {
+                        check(valid())
+                        block()
+                        saved++
+                        if (valid()) p.edit().putLong("lastUpload", System.currentTimeMillis()).apply()
+                    } catch (_: Exception) { failed++ }
+                }
                 try {
                     checkNotNull(resolver.openInputStream(uri)).use { input ->
                         file.outputStream().use { output -> input.copyTo(output) }
                     }
                     check(file.length() > 0)
-                    call("upload") {
-                        put("token", token); put("path", file.absolutePath); put("name", name)
+                    if (primary) send {
+                        call("upload") {
+                            put("token", token); put("path", file.absolutePath); put("name", name)
+                        }
+                        known.add(key)
                     }
-                    known.add(key)
-                    saved++
-                    if (valid()) p.edit().putLong("lastUpload", System.currentTimeMillis()).apply()
+                    for (target in pending) {
+                        if (CloudTargets.current(c, target.getString("id"))) send {
+                            try {
+                                cloud("mirror", target, file)
+                            } catch (e: Exception) {
+                                errors.add(target.getString("id"))
+                                throw e
+                            }
+                        }
+                    }
                 } catch (_: Exception) {
+                    pending.forEach { errors.add(it.getString("id")) }
                     failed++
                 } finally {
                     file.delete()
                 }
             }
-            val pending = mutableListOf<Pair<Uri, String>>()
+            val pending = mutableListOf<Triple<Uri, String, String>>()
             fun collect(uri: Uri, name: String) {
                 check(valid())
-                pending.add(uri to name)
+                val version = if (targets.isEmpty()) "" else runCatching {
+                    val fields = arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                        DocumentsContract.Document.COLUMN_SIZE)
+                    resolver.query(uri, fields, null, null, null)?.use {
+                        if (it.moveToFirst()) "${it.getLong(0)}:${it.getLong(1)}" else null
+                    }
+                }.getOrNull() ?: name
+                pending.add(Triple(uri, name, version))
             }
             report("正在检查本地文件…")
             for (collection in collections) {
                 checkNotNull(resolver.query(collection, columns, null, null, null)).use { cursor ->
                     while (cursor.moveToNext()) {
                         if (!valid()) return Result.success()
-                        collect(ContentUris.withAppendedId(collection, cursor.getLong(0)), cursor.getString(1) ?: continue)
+                        pending.add(Triple(ContentUris.withAppendedId(collection, cursor.getLong(0)),
+                            cursor.getString(1) ?: continue, "${cursor.getLong(2)}:${cursor.getLong(3)}"))
                     }
                 }
             }
@@ -238,7 +320,12 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             }
             if (!valid()) return Result.success()
             if (media || mode == "off") p.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
-            for ((uri, name) in pending) upload(uri, name)
+            for ((uri, name, version) in pending) upload(uri, name, version)
+            if (!valid()) return Result.success()
+            for (target in targets) {
+                val id = target.getString("id")
+                CloudTargets.status(c, id, if (id in errors) "有文件未完成，将重试" else "上次扫描完成")
+            }
             val warning = if (!media && mode != "off") " · 缺少相册权限" else ""
             report("上次自动备份 · 上传 $saved · 跳过 $skipped · 失败 $failed$warning")
             return if (failed > 0 && runAttemptCount < 2) Result.retry() else Result.success()

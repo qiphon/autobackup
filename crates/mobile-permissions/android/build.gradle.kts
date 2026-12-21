@@ -25,6 +25,8 @@ kotlin {
 }
 
 dependencies {
+    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("androidx.work:work-runtime:2.10.1")
     implementation("com.google.android.gms:play-services-auth-blockstore:16.4.0")
     implementation("androidx.activity:activity:1.10.1")

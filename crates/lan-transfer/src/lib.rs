@@ -1,5 +1,8 @@
 #[cfg(not(target_os = "ios"))]
+pub mod beacon;
+#[cfg(not(target_os = "ios"))]
 pub mod discovery;
+pub mod network;
 pub mod sharing;
 
 use axum::{
@@ -127,6 +130,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
             "/{token}/peer",
             post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
         )
+        .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
         .route("/{token}/screen", get(sharing::screen))
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
@@ -134,8 +138,16 @@ fn receiver_routes(receiver: Receiver) -> Router {
 }
 
 pub fn lan_ip(ip: Ipv4Addr) -> bool {
+    // Only the isolated Linux socket fixture opts in to its loopback aliases.
+    #[cfg(all(test, target_os = "linux"))]
+    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 0, 2..=4]) {
+        return true;
+    }
     ip.is_private() || ip.is_link_local()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod socket_tests;
 
 pub fn invite_url(value: &str) -> Option<Url> {
     let url = Url::parse(value.trim()).ok()?;
@@ -163,11 +175,22 @@ fn authorized(receiver: &Receiver, token: &str) -> Result<(), HttpError> {
     Ok(())
 }
 
+// One-off browser uploads use the receiving session token. Paired devices
+// each get a separate, revocable grant instead of the shared root token.
+async fn authorize_data(receiver: &Receiver, token: &str) -> Result<(), HttpError> {
+    if let Some(sharing) = &receiver.sharing {
+        authorized(receiver, &receiver.token)?;
+        sharing.granted_link(token).await.map(|_| ())
+    } else {
+        authorized(receiver, token)
+    }
+}
+
 async fn upload_page(
     State(receiver): State<Receiver>,
     RoutePath(token): RoutePath<String>,
 ) -> Result<Response, HttpError> {
-    authorized(&receiver, &token)?;
+    authorize_data(&receiver, &token).await?;
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
@@ -180,7 +203,7 @@ async fn receive(
     RoutePath((token, name)): RoutePath<(String, String)>,
     request: Request,
 ) -> Result<StatusCode, HttpError> {
-    authorized(&receiver, &token)?;
+    authorize_data(&receiver, &token).await?;
     let _slot = receiver
         .slots
         .try_acquire()

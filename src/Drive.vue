@@ -1,27 +1,94 @@
 <script setup lang="ts">
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+const harmony = String(import.meta.env.HARMONY) === "true";
+import { Channel } from "@tauri-apps/api/core";
+import { invoke, record, convertFileSrc } from "./diagnostics";
+import ErikaVideo from "./ErikaVideo.vue";
+import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download } from "@lucide/vue";
+import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 
 type Entry = { id: string; name: string; folder: boolean; size: number };
+type Stream = { ticket: string; url: string; native_video?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
 const more = ref(false);
 const loading = ref(false);
 const message = ref("");
 const saving = ref("");
-const preview = ref<{ ticket: string; url: string; file: Entry }>();
+const removal = ref<Entry>();
+const confirmBox = ref<HTMLDialogElement>();
+const deleting = ref(false);
+
+async function askDelete(file: Entry) {
+  if (saving.value || loading.value || removal.value) return;
+  removal.value = file;
+  await nextTick();
+  confirmBox.value?.showModal();
+}
+
+function cancelDelete() {
+  if (deleting.value) return;
+  confirmBox.value?.close();
+  removal.value = undefined;
+}
+
+async function confirmDelete() {
+  const file = removal.value;
+  if (!file || deleting.value) return;
+  deleting.value = true;
+  try {
+    await invoke("drive_delete", { directory: directory.value, id: file.id, name: file.name, folder: !!file.folder });
+    if (disposed) return;
+    items.value = items.value.filter(item => item.id !== file.id);
+    offset = Math.max(0, offset - 1);
+    await load(directory.value);
+    message.value = "已删除 " + file.name + (message.value ? "。刷新失败，请重新加载目录。" : "");
+  } catch (error) {
+    message.value = String(error);
+  } finally {
+    deleting.value = false;
+    cancelDelete();
+  }
+}
+const cache = ref<{ ticket: string; done: number; total: number; start?: () => void }>();
+const preview = ref<Stream & { file: Entry }>();
+const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
 const dialog = ref<HTMLDivElement>();
 const speed = ref(1);
+const erika = ref(false);
+const software = ref(false);
+const playbackNotice = ref("");
+const hasCanvas = "OffscreenCanvas" in window;
+function erikaFailed(position: number, reason: string) {
+  if (!erika.value) return;
+  resumeAt = position;
+  if (preview.value?.native_video && !software.value) {
+    // OffscreenCanvas can only be transferred once. Remount with a fresh canvas.
+    software.value = true;
+    return;
+  }
+  playbackNotice.value = "liberika " + reason + "，已切换到应用内兼容播放。";
+  void useCompatibilityPlayer(position);
+}
+async function useCompatibilityPlayer(position: number) {
+  if (!erika.value) return;
+  const current = attempt;
+  resumeAt = position;
+  erika.value = false;
+  await nextTick();
+  if (current === attempt) await playMedia();
+}
 const failure = ref("");
 const buffering = ref(false);
 const manualPlay = ref(false);
 const pending = ref<Entry>();
 const currentFile = computed(() => preview.value?.file ?? pending.value);
 let timer: ReturnType<typeof setTimeout> | undefined;
+let bufferedUntil = 0;
 let attempt = 0;
 let resumeAt = 0;
+let refreshed = false;
 let offset = 0;
 let disposed = false;
 
@@ -29,7 +96,7 @@ function kind(file: Entry) {
   if (file.folder) return "folder";
   if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) return "photo";
   if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) return "audio";
-  return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name) ? "video" : "file";
+  return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name.trimEnd()) ? "video" : "file";
 }
 function playable(file: Entry) {
   return kind(file) === "audio" || kind(file) === "video";
@@ -69,27 +136,85 @@ function ready() {
   clearTimeout(timer);
   buffering.value = false;
 }
-async function playAudio() {
+async function playMedia() {
   const player = media.value;
-  if (!player || !preview.value || kind(preview.value.file) !== "audio") return;
+  if (!player || !preview.value || nativePlaying.value) return;
   manualPlay.value = false;
   buffer();
   try {
     await player.play();
   } catch (error) {
-    if (media.value !== player || !preview.value) return;
+    if (media.value !== player || !preview.value || nativePlaying.value) return;
     if (error instanceof DOMException && error.name === "NotSupportedError") {
-      fail("设备不支持此音频或链接已失效，请重试或下载原文件。");
+      mediaError(player);
       return;
     }
     ready();
     manualPlay.value = true;
   }
 }
+async function playNative() {
+  const current = preview.value;
+  if (!current?.native_video || nativePlaying.value) return;
+  const player = media.value;
+  if (player?.currentTime) resumeAt = player.currentTime;
+  const position = Math.min(2147483647, Math.round(resumeAt * 1000));
+  ready();
+  nativePlaying.value = true;
+  manualPlay.value = false;
+  // Stop the WebView's network request before handing the ticket to Android.
+  await nextTick();
+  if (preview.value !== current) return;
+  player?.removeAttribute("src");
+  player?.load();
+  try {
+    await invoke("drive_native_video", { ticket: current.ticket, position });
+    if (preview.value === current) close();
+  } catch (error) {
+    if (preview.value === current) fail(String(error));
+  }
+}
+function imageError(event: Event) {
+  record("drive_image", "error");
+  const image = preview.value;
+  if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
+  if (image.url.startsWith("http://127.0.0.1:")) {
+    image.url = convertFileSrc(image.ticket, "drive");
+    return;
+  }
+  fail("图片预览失败，请重试或下载原文件。");
+}
+
+function mediaError(player: HTMLMediaElement | null) {
+  const current = preview.value;
+  if (!current || !player || media.value !== player || disposed || nativePlaying.value) return;
+  const code = player.error?.code;
+  if (code === 1) return; // User abort or a superseded resource.
+  if (!refreshed && code !== 3) {
+    refreshed = true;
+    if (player.currentTime > 0) resumeAt = player.currentTime;
+    void open(current.file, true, true);
+    return;
+  }
+  if (current.native_video) {
+    ready();
+    playbackNotice.value = "兼容播放失败，请重试或手动选择系统播放器。";
+    return;
+  }
+  fail(code === 3 ? "设备无法解码此文件，请下载原文件后尝试其他播放器。"
+    : code === 2 ? "网盘数据传输中断，请检查网络后重试。"
+    : "已重新获取播放链接，仍无法加载。请重试或下载原文件。");
+}
 function close() {
+  software.value = false;
+  playbackNotice.value = "";
+  erika.value = false;
+  nativePlaying.value = false;
   manualPlay.value = false;
   attempt++;
   ready();
+  if (cache.value && !preview.value) release(cache.value.ticket);
+  cache.value = undefined;
   if (preview.value?.ticket) release(preview.value.ticket);
   preview.value = pending.value = undefined;
   loading.value = false;
@@ -104,18 +229,44 @@ function fail(reason: string) {
   failure.value = reason;
   void nextTick(() => dialog.value?.focus());
 }
+function watchBuffer() {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (preview.value?.native_video) {
+      ready();
+      manualPlay.value = true;
+      playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
+    }
+    else fail("缓冲超时，请检查网络后重试。");
+  }, preview.value && kind(preview.value.file) === "video" ? 300_000 : 30_000);
+}
+function bufferedEnd() {
+  const ranges = media.value?.buffered;
+  return ranges?.length ? ranges.end(ranges.length - 1) : 0;
+}
+function progress() {
+  if (!buffering.value) return;
+  const end = bufferedEnd();
+  if (end > bufferedUntil) {
+    bufferedUntil = end;
+    watchBuffer();
+  }
+}
 function buffer() {
-  if (!preview.value || buffering.value) return;
+  if (!preview.value || buffering.value || nativePlaying.value || manualPlay.value) return;
   buffering.value = true;
-  timer = setTimeout(() => fail("缓冲超时，请检查网络后重试。"), 30000);
+  bufferedUntil = bufferedEnd();
+  watchBuffer();
 }
 function metadata() {
+  if (buffering.value) watchBuffer();
   setSpeed();
   if (media.value && resumeAt > 0 && resumeAt < media.value.duration) {
     media.value.currentTime = resumeAt;
+    resumeAt = 0;
   }
 }
-async function open(file: Entry, retry = false) {
+async function open(file: Entry, retry = false, automatic = false) {
   if (file.folder) return load((directory.value === "/" ? "" : directory.value) + "/" + file.name);
   if (kind(file) === "file") return;
   close();
@@ -123,23 +274,43 @@ async function open(file: Entry, retry = false) {
   pending.value = file;
   void nextTick(() => dialog.value?.focus());
   loading.value = true;
+  if (!automatic) refreshed = false;
   if (!retry) { speed.value = 1; resumeAt = 0; }
   message.value = "";
-  timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 30000);
+  timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 310_000);
   try {
-    const result = await invoke<string | {ticket:string; url:string}>("drive_preview", { directory: directory.value, id: file.id });
+    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id });
     const ticket = typeof result === "string" ? result : result.ticket;
     if (disposed || current !== attempt) return release(ticket);
     clearTimeout(timer);
     try {
-      const url = typeof result === "string" ? convertFileSrc(ticket, "drive") : result.url;
-      preview.value = { ticket, url, file };
-      pending.value = undefined;
-      if (playable(file)) buffer();
-      if (kind(file) === "audio") {
-        void nextTick(() => { if (current === attempt) void playAudio(); });
+      const stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result;
+      const start = () => {
+        if (disposed || current !== attempt || preview.value) return;
+        preview.value = { ...stream, file };
+        pending.value = undefined;
+        erika.value = !harmony && kind(file) === "video" && !automatic && hasCanvas &&
+          ("VideoDecoder" in window || !!preview.value.native_video);
+        if (!harmony && kind(file) === "video" && !automatic && !erika.value) {
+          playbackNotice.value = "当前环境缺少 liberika 所需的视频接口，已使用应用内兼容播放。";
+        }
+        if (playable(file) && !erika.value) {
+          buffer();
+          void nextTick(() => { if (current === attempt) void playMedia(); });
+        }
+      };
+      if (!harmony && kind(file) === "video") {
+        cache.value = { ticket, done: 0, total: file.size };
+        const progress = new Channel<[number, number]>();
+        progress.onmessage = ([done, total]) => {
+          if (current === attempt && cache.value) cache.value = { ticket, done, total, start };
+        };
+        await invoke("drive_cache_video", { ticket, progress });
+        if (disposed || current !== attempt) return;
+        cache.value = undefined;
       }
-    } catch (error) { release(ticket); throw error; }
+      start();
+    } catch (error) { if (current === attempt && !cache.value) release(ticket); throw error; }
   } catch (error) {
     if (current === attempt) fail(String(error));
   } finally {
@@ -147,6 +318,7 @@ async function open(file: Entry, retry = false) {
   }
 }
 function back() {
+  if (removal.value) { cancelDelete(); return true; }
   if (currentFile.value) close();
   else if (directory.value !== "/") {
     if (!loading.value) void load(directory.value.slice(0, directory.value.lastIndexOf("/")) || "/");
@@ -167,37 +339,52 @@ onUnmounted(() => { disposed = true; close(); });
       <header>
         <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
           @click="back"><ArrowLeft :size="18"/></button>
-        <strong>{{ directory === "/" ? "全部文件" : directory }}</strong>
+        <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
         <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
       </header>
-      <p role="status">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+      <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
       <article v-for="file in items" :key="file.id">
         <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
           <component :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
-          <span>{{ file.name }}<small>{{ file.folder ? "文件夹" : size(file.size) }}
+          <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
             {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
         </button>
-        <button v-if="!file.folder" :disabled="!!saving" @click="download(file)"><Download :size="14"/>下载</button>
+        <button v-if="!file.folder" class="file-action" :disabled="!!saving"
+          :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
+        <button class="file-action remove" :disabled="loading || !!saving || deleting"
+          :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
       </article>
       <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
     </div>
     <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="close">
-      <header><strong>{{ currentFile.name }}</strong><button @click="close">关闭预览</button></header>
+      <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="close">关闭预览</button></header>
       <div v-if="failure && pending" class="preview-error">
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
-      <p v-else-if="!preview" role="status">正在获取网盘链接…</p>
-      <img v-else-if="kind(preview.file) === 'photo'" :alt="preview.file.name" :src="preview.url" @error="fail('图片预览失败，请重试或下载原文件。')"/>
+      <MediaLoading v-else-if="cache && !preview" class="preview-loading"
+        :title="'正在缓存视频 · ' + (cache.total ? Math.floor(cache.done * 100 / cache.total) : 0) + '%'"
+        :detail="size(cache.done) + ' / ' + size(cache.total) + '，缓存完成后自动播放。关闭预览将清除缓存。'" />
+      <MediaLoading v-else-if="!preview" class="preview-loading" title="正在获取网盘链接…" detail="正在准备预览，可随时关闭。" />
+      <img v-else-if="kind(preview.file) === 'photo'" :key="preview.url" :alt="preview.file.name" :src="preview.url" @error="imageError"/>
+      <MediaLoading v-else-if="nativePlaying" class="preview-loading" title="正在使用系统播放器…" />
+      <ErikaVideo v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
+        :start="resumeAt" @fallback="useCompatibilityPlayer" />
       <template v-else>
-        <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" ref="media"
-          controls :autoplay="kind(preview.file) === 'video'" playsinline preload="auto" :src="preview.url"
-          @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false"
-          @error="fail('媒体加载失败，可能是网络中断、链接失效或设备不支持此编码。')" />
-        <button v-if="manualPlay" class="primary" @click="playAudio">播放音频</button>
-        <p v-else-if="buffering" role="status">正在缓冲，收到足够数据后即可播放…</p>
+        <p v-if="playbackNotice" role="status">{{ playbackNotice }}</p>
+        <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" :key="preview.ticket" ref="media"
+          controls playsinline preload="auto" :src="preview.url" @progress="progress"
+          @play="manualPlay = false; buffer()" @pause="ready"
+          @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false; playbackNotice = ''"
+          @error="mediaError($event.target as HTMLMediaElement)" />
+        <button v-if="manualPlay" class="primary" @click="playMedia">{{ kind(preview.file) === "audio" ? "播放音频" : "播放视频" }}</button>
+        <MediaLoading v-else-if="buffering" :title="kind(preview.file) === 'audio' ? '正在缓冲音频…' : '正在缓冲视频…'" :detail="kind(preview.file) === 'audio' ? '收到足够数据后即可播放。' : '收到足够数据后即可播放，网络较慢时请耐心等待。'" />
+        <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, true)">重试播放</button>
+        <button v-if="preview.native_video" @click="playNative">使用系统播放器</button>
       </template>
-      <footer>
+      <button v-if="cache?.start && !preview" class="primary" @click="cache.start()">边缓存边播放</button>
+      <small v-if="cache && preview && !nativePlaying">后台缓存 {{ size(cache.done) }} / {{ size(cache.total) }}</small>
+      <footer v-if="!nativePlaying">
         <label v-if="preview && playable(preview.file)">倍速
           <select v-model.number="speed" aria-label="播放速度" @change="setSpeed">
             <option v-for="rate in [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]" :key="rate" :value="rate">{{ rate }}×</option>
@@ -206,20 +393,39 @@ onUnmounted(() => { disposed = true; close(); });
         <button :disabled="!!saving" @click="download(currentFile); close()">下载原文件</button>
       </footer>
     </div>
+    <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
+      <strong id="remove-title">删除百度网盘{{ removal.folder ? "文件夹" : "文件" }}？</strong>
+      <p>{{ directory === "/" ? "" : directory }}/{{ removal.name }}</p>
+      <p v-if="removal.folder">将同时删除此文件夹内的所有文件和子文件夹。本地文件会保留。</p>
+      <p v-else>仅删除网盘中的文件，本地文件会保留。</p>
+      <footer>
+        <button autofocus :disabled="deleting" @click="cancelDelete">取消</button>
+        <button class="remove" :disabled="deleting" @click="confirmDelete">{{ deleting ? "正在删除…" : removal.folder ? "确认删除文件夹" : "确认删除" }}</button>
+      </footer>
+    </dialog>
   </section>
 </template>
 
 <style scoped>
 .listing { display: flex; flex-direction: column; gap: 10px; }
+.remove { color: var(--destructive); background: var(--danger-muted); }
+dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+dialog::backdrop { background: #0008; }
+dialog footer button { margin-left: 0; }
+.entry-info { flex: 1 1 0%; width: 0; min-width: 0; overflow: hidden; }
+.entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }
 header, article, footer { display: flex; align-items: center; gap: 10px; }
 strong, .entry { flex: 1; min-width: 0; }
 header strong { font-size: 18px; }
-article { border-top: 1px solid var(--border); padding-top: 10px; }
-.entry { text-align: left; justify-content: start; background: transparent; box-shadow: none; border: 0; padding-left: 0; gap: 12px; font-size: 15px; }
+header button { flex: none; }
+article { border-top: 1px solid var(--border); padding-top: 8px; gap: 6px; }
+.entry { text-align: left; justify-content: start; background: transparent; box-shadow: none; border: 0; padding: 6px 2px 6px 0; gap: 8px; font-size: 15px; }
 .entry:disabled { opacity: 1; cursor: default; }
 .entry svg { color: var(--primary); }
 small { display: block; font-weight: 400; margin-top: 4px; }
 .preview-error { display: grid; gap: 12px; }
+.preview-loading { flex: 1; }
 [role=dialog] {
   position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column;
   padding: max(18px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom));

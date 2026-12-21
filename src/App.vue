@@ -1,12 +1,15 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
+import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
 import Drive from "./Drive.vue";
+import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
+import SystemLog from "./SystemLog.vue";
 import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
@@ -23,11 +26,33 @@ type AuthStatus = "idle" | "pending" | "connected";
 type AuthSnapshot = { recovery?: string; status: AuthStatus; error: string | null; user_code: string | null; saved_app_key: string | null };
 
 const status = ref<AuthStatus>("idle");
+const macFolders = ref(false);
 const buildNumber = import.meta.env.VITE_BUILD_NUMBER;
 const settingsOpen = ref(false);
 watch(settingsOpen, open => {
   if (open && document.scrollingElement) document.scrollingElement.scrollTop = 0;
 }, { flush: "post" });
+const homeDraft = ref(savedHomepage() ?? defaultHomepage);
+const homeNotice = ref("");
+const homeInvalid = ref(false);
+function refreshHome() {
+  homeDraft.value = savedHomepage() ?? defaultHomepage;
+  homeNotice.value = "";
+  homeInvalid.value = false;
+}
+watch(settingsOpen, open => { if (open) refreshHome(); });
+onMounted(() => window.addEventListener("homepage-changed", refreshHome));
+onUnmounted(() => window.removeEventListener("homepage-changed", refreshHome));
+function saveHome(value: string) {
+  try {
+    saveHomepage(value);
+    homeNotice.value = "首页已保存到本机。";
+    if (status.value === "connected") void backupConfiguration();
+  } catch {
+    homeInvalid.value = true;
+    homeNotice.value = "无法保存首页，请检查本机存储并输入不含账号密码的 HTTP 或 HTTPS 网址。";
+  }
+}
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function openBrowserTab() {
   settingsOpen.value = false;
@@ -90,7 +115,10 @@ async function backupConfiguration(withBookmarks = false) {
       try {
         const options = withBookmarks ? {bookmarks: await updateBookmarks()} : {};
         withBookmarks = false;
-        const path = await invoke<string>("backup_configuration", { folder: backupFolder.value, ...options });
+        const homepage = savedHomepage();
+        const path = await invoke<string>("backup_configuration", {
+          folder: backupFolder.value, ...options, ...(homepage ? { homepage } : {}),
+        });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
         if (status.value === "connected") {
@@ -221,6 +249,7 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
+  void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
   window.addEventListener("autobackup-back", back);
   window.addEventListener("autobackup-exit", requestExit);
   void run(async () => {
@@ -280,7 +309,7 @@ onUnmounted(() => {
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
-      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />相册备份</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />{{ macFolders ? "文件备份" : "相册备份" }}</button>
       <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
       <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'"><Network :size="19" aria-hidden="true" />局域网互传</button>
       <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab"><Globe :size="19" aria-hidden="true" />浏览器</button>
@@ -291,6 +320,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <Help v-if="settingsOpen" />
+    <SystemLog v-if="settingsOpen && !harmony" />
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen" class="page">
     <template v-if="page === 'drive' && !settingsOpen">
@@ -303,10 +333,11 @@ onUnmounted(() => {
       </section>
     </template>
     <LanTransfer v-if="page === 'lan'" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
-    <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
+    <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()"
+      :sync-status="backupRunning ? '正在备份配置…' : backupError || (backupPath ? '已备份到百度网盘。' : '')" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
-        <FileBackup v-if="status === 'connected'" :key="profileRevision" :folder="savedBackupFolder" @working="fileBusy = $event" />
+        <FileBackup v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
         <div v-else class="welcome">
           <div class="file-stack" aria-hidden="true">
             <span><Image :size="28" /></span>
@@ -314,7 +345,7 @@ onUnmounted(() => {
             <span><CloudUpload :size="36" /></span>
           </div>
           <h1>文件备份</h1>
-          <p class="section-description">连接百度网盘后，即可上传文件或开启每小时自动备份。</p>
+          <p class="section-description">{{ harmony ? "登录百度网盘后，可手动选择文件、照片和视频备份。" : macFolders ? "连接百度网盘后，即可选择 Mac 上的文件夹并开启自动备份。" : "连接百度网盘后，即可上传文件或开启每小时自动备份。" }}</p>
           <button data-variant="primary" @click="settingsOpen = true">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
         </div>
         <BackupPermissions />
@@ -380,15 +411,8 @@ onUnmounted(() => {
 
         <template v-else-if="status === 'pending'">
           <h1 id="auth-heading">完成百度授权</h1>
-          <template v-if="userCode">
-            <p v-if="harmony" class="section-description">在系统浏览器输入设备码，授权后返回 AutoBackup。</p>
-            <p v-else class="section-description">把下面的设备码填到百度授权页，完成后点击授权页可拖动的「关闭浏览器」按钮，返回 AutoBackup。</p>
-            <div class="guidance">
-              <strong aria-label="设备授权码">{{ userCode }}</strong>
-            </div>
-            <button class="primary" type="button" :disabled="busy"
-              @click="run(async () => { await invoke('baidu_open_device_page'); })">打开百度授权页</button>
-          </template>
+          <DeviceAuthorization v-if="userCode" :key="userCode" provider="baidu" :code="userCode" :disabled="busy" />
+          <p v-if="userCode" class="section-description">授权完成后，退出浏览器返回本页，应用会自动检查授权状态。</p>
           <button class="secondary disconnect" type="button" :disabled="busy" @click="reset()">取消授权</button>
         </template>
 
@@ -407,7 +431,7 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <small>配置包含已保存的局域网用户名。</small>
+            <small>配置包含已保存的局域网用户名和浏览器首页完整网址。</small>
             <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
               本次备份包含浏览器书签</label>
             <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>
@@ -429,6 +453,23 @@ onUnmounted(() => {
         <p v-else-if="recovery === 'clear_failed'" class="error" role="alert">本机凭据已清除，但系统恢复副本未确认删除。请恢复 Google Play 服务后重启应用重试。</p>
       </section>
     </main>
+    <section v-if="settingsOpen" class="card home-settings" aria-labelledby="home-title">
+      <h2 id="home-title">浏览器首页</h2>
+      <form class="auth-form" @submit.prevent="saveHome(homeDraft)">
+        <label for="homepage-url">首页网址</label>
+        <input id="homepage-url" v-model="homeDraft" required inputmode="url" autocapitalize="none"
+          spellcheck="false" autocomplete="off" :aria-invalid="homeInvalid" aria-describedby="home-hint"
+          @input="homeNotice = ''; homeInvalid = false" />
+        <small id="home-hint">{{ status === 'connected' ? '保存后自动备份完整网址到百度网盘。' : '连接百度网盘后可通过「备份配置」备份完整网址。' }}请勿填写含私密信息的链接。</small>
+        <div class="home-buttons">
+          <button class="primary" type="submit">保存首页</button>
+          <button type="button" @click="saveHome(defaultHomepage)">恢复默认首页</button>
+        </div>
+        <small v-if="homeNotice" :role="homeInvalid ? 'alert' : 'status'">{{ homeNotice }}
+          {{ !homeInvalid && status === 'connected' ? (backupRunning ? '正在备份…' : backupError || (backupPath ? '已备份到百度网盘。' : '')) : '' }}
+        </small>
+      </form>
+    </section>
     <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
       :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
       :blocked="busy || backupRunning || fileBusy"
@@ -437,6 +478,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.home-settings { margin-block: 16px; }
+.home-settings h2 { margin-bottom: 12px; }
+.home-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .exit-dialog { width: min(90vw, 360px); margin: auto; color: var(--foreground); }
 .exit-dialog::backdrop { background: rgb(0 0 0 / 50%); }
 .exit-dialog p { margin-block: 12px 20px; }

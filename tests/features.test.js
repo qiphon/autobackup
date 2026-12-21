@@ -11,7 +11,7 @@ import ScreenCast from "../src/ScreenCast.vue";
 import Sharing from "../src/LanSharing.vue";
 import Update from "../src/UpdatePrompt.vue";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (id, scheme) => scheme + "://localhost/" + id }));
+vi.mock("@tauri-apps/api/core", () => ({ Channel: class {}, invoke: vi.fn(), convertFileSrc: (id, scheme) => scheme + "://localhost/" + id }));
 enableAutoUnmount(afterEach);
 let responses;
 const idle = { status: "idle", saved_app_key: null, user_code: null };
@@ -103,10 +103,15 @@ it.each([true, false])("新旧凭据均通过设备码连接，旧回调设置 %
 it("设备码等待期间可打开授权页和取消", async () => {
   responses.baidu_auth_status = { ...idle, status: "pending", user_code: "ABC123" };
   const view = await render(App);
-  expect(view.text()).toContain("ABC123");
-  await view.get(".auth .primary").trigger("click");
-  expect(invoke).toHaveBeenCalledWith("baidu_open_device_page");
-  await flushPromises();
+  expect(view.get('[aria-label="设备授权码"]').element.value).toBe("ABC123");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    await click(view, "复制验证码并打开授权页");
+    expect(writeText).toHaveBeenCalledWith("ABC123");
+    expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://openapi.baidu.com/device"});
+    expect(writeText.mock.invocationCallOrder[0]).toBeLessThan(invoke.mock.invocationCallOrder[invoke.mock.calls.findIndex(([cmd])=>cmd==="open_browser")]);
+  } finally { delete navigator.clipboard; }
   responses.baidu_auth_status = idle;
   await click(view, "取消授权");
   expect(invoke).toHaveBeenCalledWith("baidu_reset_auth", { forget: false });
@@ -167,6 +172,45 @@ it.each(["prompt","limited","granted","restricted"])("相册权限 %s 与后台�
   }
   await background.trigger("click");
   expect(invoke).toHaveBeenCalledWith("backup_permissions", { action: "open_settings" });
+});
+
+it("Android 特殊权限分别申请，回到应用后按系统状态更新，未授权不自动重试", async () => {
+  const status = { media: "prompt", background: "system_managed", battery: false, overlay: false, allFiles: false };
+  responses.backup_permissions = () => ({ ...status });
+  const view = await render(Permissions);
+  expect(view.text()).toContain("所有文件");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  for (const [key, label, action] of [
+    ["battery", "后台运行", "request_background"],
+    ["overlay", "显示指针", "request_overlay"],
+    ["allFiles", "电脑端壁纸", "request_all_files"],
+  ]) {
+    const row = view.findAll(".permission-row").find(row => row.text().includes(label));
+    expect(row.text()).toContain("未授权");
+    await row.get("button").trigger("click");
+    await flushPromises();
+    expect(invoke.mock.calls.filter(([, args]) => args.action === action)).toHaveLength(1);
+    expect(row.text()).toContain("未授权");
+    status[key] = true;
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(row.text()).toContain("已授权");
+  }
+});
+
+it("不支持所有文件访问时隐藏壁纸入口，系统设置失败后可再次申请", async () => {
+  responses.backup_permissions = ({ action }) => {
+    if (action === "request_overlay") throw "无法打开悬浮窗设置";
+    return { media: "limited", background: "restricted", battery: true, overlay: false };
+  };
+  const view = await render(Permissions);
+  expect(view.text()).not.toContain("电脑端壁纸");
+  expect(view.text()).toContain("后台运行受限");
+  const button = view.findAll(".permission-row").find(row => row.text().includes("显示指针")).get("button");
+  await button.trigger("click");
+  await flushPromises();
+  expect(view.get('[role="alert"]').text()).toContain("无法打开悬浮窗设置");
+  expect(button.element.disabled).toBe(false);
 });
 
 it("接收链接、发送页、记录下载和停止接收", async () => {
@@ -231,8 +275,13 @@ it("局域网保存用户名、发现设备并配对", async () => {
   expect(invoke).toHaveBeenCalledWith("lan_sharing_start", { name: "手机" });
   await click(view, "连接");
   await view.get("#pair-code").setValue("123456");
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(view.text()).toContain("12 位配对码");
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_connect")).toBe(false);
+  await view.get("#pair-code").setValue("ABcd-1234 5678");
   await view.get("#pair-code").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
-  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", { device, pin: "123456" });
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", { device, pin: "abcd12345678" });
 });
 
 it("向指定设备分享图片、文件和剪贴板，关闭共享", async () => {
@@ -293,6 +342,64 @@ it("取消文件选择不会自动上传", async () => {
   await click(view, "选择文件");
   expect(view.find(".primary").exists()).toBe(false);
   expect(invoke.mock.calls.some(([cmd]) => cmd === "upload_backup_file")).toBe(false);
+});
+
+function macBackup(enabled = false) {
+  responses.supports_file_backup = false;
+  responses.supports_mac_folder_backup = true;
+  responses.baidu_auth_status = connected;
+  let plan = { root:enabled ? "/Users/test/资料" : "", destination:"/apps/AutoBackup", enabled, lastCheck:0, lastUpload:0 };
+  const requests = [];
+  responses.mac_folder_backup = ({ folder, action }) => {
+    requests.push([action, folder]);
+    if (action === "pick") plan = { ...plan, root:"/Users/test/资料", enabled:false };
+    if (action === "enable" || action === "pause") plan = { ...plan, enabled:action === "enable" };
+    if (action === "run") plan = { ...plan, message:"已上传 1 个", lastCheck:Date.now() };
+    return plan;
+  };
+  return requests;
+}
+
+it("Mac 选择目录后确认开启，切换页面仍每小时检查，暂停后停止", async () => {
+  vi.useFakeTimers({ toFake:["setInterval", "clearInterval"] });
+  const requests = macBackup();
+  const view = await render(App);
+  await click(view, "文件备份");
+  await click(view, "选择文件夹");
+  expect(view.text()).toContain("/Users/test/资料");
+  expect(requests).toEqual([["status","AutoBackup"],["pick","AutoBackup"]]);
+  await click(view, "开启自动备份");
+  expect(requests.slice(-2)).toEqual([["enable","AutoBackup"],["run","AutoBackup"]]);
+  await click(view,"网盘");
+  await vi.advanceTimersByTimeAsync(3600000);
+  await click(view,"文件备份");
+  expect(requests.filter(([op]) => op === "run")).toHaveLength(2);
+  await click(view,"暂停自动备份");
+  await vi.advanceTimersByTimeAsync(3600000);
+  expect(requests.at(-1)[0]).toBe("pause");
+});
+
+it("Mac 重启补查，上传时允许暂停且不重复启动", async () => {
+  vi.useFakeTimers({ toFake:["setInterval", "clearInterval"] });
+  const requests = macBackup(true);
+  const original = responses.mac_folder_backup;
+  let finish;
+  responses.mac_folder_backup = args => {
+    const state = original(args);
+    return args.action === "run" ? new Promise(resolve => { finish = () => resolve({...state,enabled:false}); }) : state;
+  };
+  const view = mount(Files, { props:{ folder:"AutoBackup", macFolders:true } });
+  await flushPromises();
+  await vi.advanceTimersByTimeAsync(3600000);
+  expect(requests.map(x => x[0])).toEqual(["status","run"]);
+  await click(view,"暂停自动备份");
+  expect(view.text()).toContain("当前文件处理完成后暂停");
+  finish();
+  await flushPromises();
+  expect(view.text()).toContain("开启自动备份");
+  view.unmount();
+  await vi.advanceTimersByTimeAsync(3600000);
+  expect(requests).toHaveLength(3);
 });
 
 it("非 Android 保留网盘列表入口", async () => {
@@ -767,6 +874,48 @@ it("增量更新显示复用量和实际目标下载量", async()=>{
   expect(view.text()).toMatch(/本次需下载 2(\.0+)? MB/);
 });
 
+it("网盘删除文件和文件夹，取消不请求，失败保留，成功刷新", async ({ onTestFinished }) => {
+  // jsdom has no native modal dialog methods.
+  const proto = HTMLDialogElement.prototype;
+  if (!proto.showModal) {
+    proto.showModal = function () { this.open = true; };
+    proto.close = function () { this.open = false; };
+    onTestFinished(() => { delete proto.showModal; delete proto.close; });
+  }
+  responses.baidu_auth_status = connected;
+  const id = "9007199254740993";
+  const name = "照片 & 1.jpg";
+  responses.drive_list = {items:[{name:"目录",id:"1",folder:true},{name,id,size:8}],more:false};
+  const view = await render(App);
+  await click(view,"网盘");
+  const remove = () => view.get('[aria-label="删除 照片 & 1.jpg"]').trigger("click");
+  const folder = () => view.get('[aria-label="删除 目录"]').trigger("click");
+  expect(view.findAll("article .remove")).toHaveLength(2);
+  await folder();
+  expect(view.get("dialog").text()).toContain("所有文件和子文件夹");
+  expect(view.get("dialog").text()).toContain("/目录");
+  await view.get("dialog button").trigger("click");
+  await remove();
+  expect(view.get("dialog").text()).toContain("/" + name);
+  await view.get("dialog button").trigger("click");
+  expect(invoke).not.toHaveBeenCalledWith("drive_delete", expect.anything());
+  responses.drive_delete = () => { throw new Error("删除失败"); };
+  await remove();
+  await click(view,"确认删除");
+  expect(view.text()).toContain("删除失败");
+  responses.drive_delete = () => { responses.drive_list = {items:[{name,id,size:8}],more:false}; };
+  await folder();
+  await click(view,"确认删除文件夹");
+  expect(invoke).toHaveBeenCalledWith("drive_delete", {directory:"/",id:"1",name:"目录",folder:true});
+  expect(view.findAll("article .remove")).toHaveLength(1);
+  responses.drive_delete = () => { responses.drive_list = {items:[],more:false}; };
+  await remove();
+  await click(view,"确认删除");
+  expect(invoke).toHaveBeenCalledWith("drive_delete", {directory:"/",id,name,folder:false});
+  expect(view.find("article .remove").exists()).toBe(false);
+  expect(view.text()).toContain("已删除");
+});
+
 it("网盘按目录翻页，原样下载大编号文件，视频可倍速，退出释放预览", async () => {
   responses.baidu_auth_status = connected;
   const id = "9007199254740993";
@@ -780,7 +929,7 @@ it("网盘按目录翻页，原样下载大编号文件，视频可倍速，退�
   await flushPromises();
   await click(view,"加载更多");
   expect(invoke).toHaveBeenCalledWith("drive_list",{directory:"/旅行",offset:100});
-  await click(view,"下载");
+  await view.get('[aria-label="下载 海.MP4"]').trigger("click");
   expect(invoke).toHaveBeenCalledWith("drive_download",{directory:"/旅行",id});
   await view.get("[data-entry]").trigger("click");
   await flushPromises();
@@ -809,7 +958,7 @@ it("网盘授权被拒后允许刷新，非媒体文件只能下载", async () =
   await view.get("[aria-label='刷新目录']").trigger("click");
   await flushPromises();
   expect(view.get("[data-entry]").attributes("disabled")).toBeDefined();
-  await click(view, "下载");
+  await view.get('[aria-label="下载 报告.pdf"]').trigger("click");
   expect(invoke).toHaveBeenCalledWith("drive_download", {id:"4",directory:"/"});
   expect(invoke).not.toHaveBeenCalledWith("drive_preview", expect.anything());
 });
@@ -898,7 +1047,7 @@ it("浏览器直接读取百度网盘配置，确认后仅合并书签", async (
   responses.baidu_auth_status = connected;
   localStorage.setItem("autobackup.baidu-app-folder", "Photos");
   responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:99}],has_more:false};
-  responses.read_cloud_config = {lan_display_name:"旧设备",bookmarks:[{title:"云端资料",url:"https://example.org/"}]};
+  responses.read_cloud_config = {homepage:"https://example.org/other",lan_display_name:"旧设备",bookmarks:[{title:"云端资料",url:"https://example.org/"}]};
   const view = await render(App);
   await click(view,"浏览器");
   expect(view.find('.shelf input[type=file]').exists()).toBe(false);
@@ -910,6 +1059,7 @@ it("浏览器直接读取百度网盘配置，确认后仅合并书签", async (
   expect(view.find(".bookmark").exists()).toBe(false);
   await click(view,"确认导入书签");
   expect(view.get(".bookmark").text()).toContain("云端资料");
+  expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
   expect(invoke).not.toHaveBeenCalledWith("restore_cloud_name",expect.anything());
 });
 
@@ -919,6 +1069,37 @@ it("网盘未连接时导入书签提示先授权", async () => {
   await click(view,"从网盘配置导入书签");
   expect(view.get(".shelf").text()).toContain("请先在设置中连接百度网盘");
   expect(invoke).not.toHaveBeenCalledWith("list_file_backups",expect.anything());
+});
+
+it("视频优先使用 liberika，解码失败释放内核并复用原播放链接", async () => {
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}),
+    play: vi.fn(async () => {}), destroy: vi.fn(async () => {}), currentTime: 12,
+  });
+  for (const api of ["VideoDecoder", "AudioDecoder", "OffscreenCanvas"]) vi.stubGlobal(api, class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({Player:{create:async () => player}}));
+  try {
+    responses.baidu_auth_status = connected;
+    responses.drive_list = {items:[{name:"电影.mkv", id:"101", size:3000}],more:false};
+    responses.drive_preview = {ticket:"abc",url:"http://127.0.0.1:49152/abc"};
+    const view = await render(App);
+    await click(view,"网盘");
+    await view.get("[data-entry]").trigger("click");
+    await vi.waitFor(() => expect(player.play).toHaveBeenCalled());
+    expect(player.open).toHaveBeenCalledWith(responses.drive_preview.url);
+    expect(view.find("video").exists()).toBe(false);
+    player.dispatchEvent(new Event("timeupdate"));
+    player.dispatchEvent(new Event("error"));
+    await flushPromises();
+    expect(player.destroy).toHaveBeenCalledTimes(1);
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    Object.defineProperty(view.get("video").element, "duration", {value:90});
+    await view.get("video").trigger("loadedmetadata");
+    expect(view.get("video").element.currentTime).toBe(12);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
 });
 
 it("视频直连本机流，缓冲超时后可重新取票并继续播放", async () => {
@@ -936,7 +1117,10 @@ it("视频直连本机流，缓冲超时后可重新取票并继续播放", asyn
   await vi.advanceTimersByTimeAsync(35000);
   expect(view.find("video").exists()).toBe(true);
   await view.get("video").trigger("waiting");
-  await vi.advanceTimersByTimeAsync(31000);
+  await vi.advanceTimersByTimeAsync(299_000);
+  expect(view.find("video").exists()).toBe(true);
+  expect(view.text()).toContain("正在缓冲");
+  await vi.advanceTimersByTimeAsync(1_000);
   expect(view.text()).toContain("缓冲超时");
   expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"first"});
   responses.drive_preview = {ticket:"second",url:"http://127.0.0.1:49153/second"};
@@ -945,6 +1129,96 @@ it("视频直连本机流，缓冲超时后可重新取票并继续播放", asyn
   await click(view,"关闭预览");
   expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"second"});
   expect(invoke).not.toHaveBeenCalledWith("drive_download",expect.anything());
+});
+
+async function androidVideo() {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = { items:[{ name:"相机.mp4", id:"76", size:1e9 }], more:false };
+  responses.drive_preview = { ticket:"movie", url:"http://127.0.0.1:49152/movie", native_video:true };
+  const view = await render(App);
+  await click(view, "网盘");
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  return view;
+}
+
+it("Android 视频缓冲有进展时保持播放，停滞后手动切换系统播放器并保留进度", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    let dismiss;
+    responses.drive_native_video = () => new Promise(resolve => { dismiss = resolve; });
+    const view = await androidVideo();
+    const video = view.get("video");
+    let end = 0;
+    Object.defineProperty(video.element, "buffered", { value:{ length:1, end:() => end } });
+    video.element.currentTime = 4.25;
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(10000);
+      end += 2;
+      await video.trigger("progress");
+    }
+    expect(view.find("video").exists()).toBe(true);
+    await vi.advanceTimersByTimeAsync(299_000);
+    await video.trigger("progress");
+    expect(view.text()).toContain("正在缓冲");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(view.text()).toContain("视频缓冲较慢");
+    expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
+    await click(view, "使用系统播放器");
+    expect(invoke).toHaveBeenCalledWith("drive_native_video", { ticket:"movie", position:4250 });
+    expect(view.find("video").exists()).toBe(false);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalledWith("drive_close", expect.anything());
+    dismiss();
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
+    expect(view.find("[role=dialog]").exists()).toBe(false);
+  } finally { play.mockRestore(); load.mockRestore(); }
+});
+
+it("Android 视频首帧没有进展时只允许手动切换，关闭后迟到的错误不影响新预览", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockReturnValue(new Promise(() => {}));
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    let reject;
+    responses.drive_native_video = () => new Promise((_, fail) => { reject = fail; });
+    const view = await androidVideo();
+    await vi.advanceTimersByTimeAsync(31000);
+    expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
+    await click(view, "使用系统播放器");
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "drive_native_video")).toHaveLength(1);
+    await click(view, "关闭预览");
+    responses.drive_preview = { ticket:"next", url:"http://127.0.0.1:49153/next", native_video:true };
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+    reject("系统播放器读取视频失败");
+    await flushPromises();
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    expect(view.text()).not.toContain("重试播放");
+  } finally { play.mockRestore(); load.mockRestore(); }
+});
+
+it("Android 视频自动播放被拦截时等待点击，不误报超时，系统播放失败可重试", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout", "clearTimeout"] });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play")
+    .mockRejectedValueOnce(new DOMException("gesture", "NotAllowedError")).mockResolvedValue(undefined);
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    responses.drive_native_video = () => Promise.reject("系统播放器无法解码此视频");
+    const view = await androidVideo();
+    await vi.advanceTimersByTimeAsync(35000);
+    await click(view, "播放视频");
+    expect(play).toHaveBeenCalledTimes(2);
+    await view.get("video").trigger("playing");
+    await click(view, "使用系统播放器");
+    expect(invoke).toHaveBeenCalledWith("drive_native_video", { ticket:"movie", position:0 });
+    expect(view.text()).toContain("系统播放器无法解码此视频");
+    expect(view.text()).toContain("重试播放");
+    expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
+  } finally { play.mockRestore(); load.mockRestore(); }
 });
 
 it("视频链接迟到时释放过期会话，避免卡住目录", async () => {
@@ -956,7 +1230,9 @@ it("视频链接迟到时释放过期会话，避免卡住目录", async () => {
   const view = await render(App);
   await click(view,"网盘");
   await view.get("[data-entry]").trigger("click");
-  await vi.advanceTimersByTimeAsync(31000);
+  await vi.advanceTimersByTimeAsync(309_000);
+  expect(view.text()).toContain("正在获取网盘链接");
+  await vi.advanceTimersByTimeAsync(1_000);
   expect(view.text()).toContain("超时");
   finish({ticket:"late",url:"http://127.0.0.1:50000/late"});
   await flushPromises();
@@ -990,6 +1266,25 @@ it("系统返回依次关闭音频预览、回到父目录、最后才交给退�
   expect(view.get("[data-entry]").text()).toContain("音乐");
   expect(back()).toBe(true);
   expect(invoke).not.toHaveBeenCalledWith("drive_download",expect.anything());
+});
+
+it("网盘 JPG 优先使用本机流，失败仅回退一次并在重试时换票", async () => {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[{id:"5",name:"照片.jpg",size:20}],more:false};
+  responses.drive_preview = {ticket:"one",url:"http://127.0.0.1:45001/one"};
+  const view = await render(App);
+  await click(view,"网盘");
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  const image = () => view.get("img[alt='照片.jpg']");
+  expect(image().attributes("src")).toBe(responses.drive_preview.url);
+  await image().trigger("error");
+  expect(image().attributes("src")).toBe("drive://localhost/one");
+  await image().trigger("error");
+  expect(invoke).toHaveBeenCalledWith("drive_close",{ticket:"one"});
+  responses.drive_preview = {ticket:"two",url:"http://127.0.0.1:45002/two"};
+  await click(view,"重试预览");
+  expect(image().attributes("src")).toBe(responses.drive_preview.url);
 });
 
 it("系统返回可取消正在获取的预览", async () => {
@@ -1110,4 +1405,446 @@ it("拒绝投屏授权不影响观看，断开后清除画面", async () => {
   expect(view.get("figure").text()).toContain("等待对方投屏");
   await view.setProps({ peers: [] });
   expect(view.find("figure").exists()).toBe(false);
+});
+
+it.each([["mp4","video"],["mp3","audio"]])("网盘 %s 加载失败自动换链接一次并保留进度，避免重试循环", async (ext, tag) => {
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  try {
+    responses.baidu_auth_status = connected;
+    responses.drive_list = { items: [{ id:"22", name:"文件." + ext, size:102400 }], more:false };
+    let count = 0;
+    responses.drive_preview = () => ({ ticket:String(++count), url:"http://127.0.0.1:4000/" + count });
+    const view = await render(App);
+    await click(view,"网盘");
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+    const first = view.get(tag);
+    first.element.currentTime = 18;
+    await first.trigger("error");
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"1" });
+    const next = view.get(tag);
+    expect(next.attributes("src")).toBe("http://127.0.0.1:4000/2");
+    Object.defineProperty(next.element,"duration",{value:60});
+    await next.trigger("loadedmetadata");
+    expect(next.element.currentTime).toBe(18);
+    await next.trigger("error");
+    await flushPromises();
+    expect(count).toBe(2);
+    expect(view.text()).toContain("重试播放");
+    await click(view,"重试播放");
+    expect(count).toBe(3);
+  } finally { play.mockRestore(); }
+});
+
+it("手机和 Mac 使用相同 VPN 地址但端口不同，扫码时直接提示且不发送配对码", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled:true, scanner:true, address:"172.19.0.1:44673" });
+  const view = await render(Sharing);
+  responses.lan_scan_pair = "autobackup://pair/v1/172.19.0.1:51541/abcdef012345";
+  await click(view, "扫码连接");
+  expect(view.get('[role="alert"]').text()).toContain("两端 IP 相同");
+  expect(view.find(".pairing").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_connect")).toBe(false);
+});
+
+it("多网卡可指定共享使用的无线地址", async () => {
+  responses.lan_sharing_status.interfaces = [{name:"en1",ip:"10.0.0.2"},{name:"en0",ip:"192.168.1.50"}];
+  const view = await render(Sharing);
+  await view.get("#lan-interface").setValue("192.168.1.50");
+  await view.get("#lan-name").setValue("Mac");
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_start", {name:"Mac",localIp:"192.168.1.50"});
+});
+
+it("扫码只预填局域网目标，确认后才发送配对请求", async () => {
+  Object.assign(responses.lan_sharing_status, {
+    enabled:true, scanner:true, address:"192.168.0.2:49152", pin:"112233445566"
+  });
+  const view = await render(Sharing);
+  await click(view, "出示二维码");
+  expect(view.find(".qr svg").exists()).toBe(true);
+  responses.lan_scan_pair = "autobackup://pair/v1/192.168.0.3:43210/abcdef012345";
+  await click(view, "扫码连接");
+  expect(view.find(".qr").exists()).toBe(false);
+  expect(view.get("#pair-code").element.value).toBe("abcdef012345");
+  expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_connect")).toBe(false);
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", {
+    device:{name:"192.168.0.3",ip:"192.168.0.3",port:43210},pin:"abcdef012345"
+  });
+  expect(view.find(".pairing").exists()).toBe(false);
+});
+
+it("取消扫码、普通网址和外网二维码都不发起配对", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled:true, scanner:true });
+  const view = await render(Sharing);
+  for (const value of ["", "https://example.org", "autobackup://pair/v1/8.8.8.8:443/1234567890ab"]) {
+    responses.lan_scan_pair = value;
+    await click(view, "扫码连接");
+    expect(view.find(".pairing").exists()).toBe(false);
+    expect(view.find('[role="alert"]').exists()).toBe(!!value);
+  }
+  expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_connect")).toBe(false);
+});
+
+it("发现失败仍能按地址配对，排除本机、非法端口和外网地址", async () => {
+  Object.assign(responses.lan_sharing_status, { enabled:true, address:"10.0.0.1:5555", error:"附近设备发现不可用" });
+  const view = await render(Sharing);
+  await click(view, "手动连接");
+  await view.get("#pair-code").setValue("ab1234567890");
+  for (const addr of ["10.0.0.1:5555","10.0.0.7:0","10.0.0.3:65536","192.168.0.300:80","172.32.0.1:8080","localhost:3000"]) {
+    await view.get("#device-address").setValue(addr);
+    await view.get(".pairing").trigger("submit");
+    await flushPromises();
+    expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_connect")).toBe(false);
+  }
+  await view.get("#device-address").setValue("172.16.1.2:32123");
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", {
+    device:{name:"172.16.1.2",ip:"172.16.1.2",port:32123},pin:"ab1234567890"
+  });
+});
+
+it("短暂掉线显示重连，单独断开不关闭其他设备", async () => {
+  const other = { name:"平板", link:"http://192.168.1.8:8712/tablet" };
+  Object.assign(responses.lan_sharing_status, {enabled:true, connections:[peer,other], reconnecting:[peer.link]});
+  responses.lan_sharing_disconnect = () => { responses.lan_sharing_status.connections = [other]; };
+  const view = await render(Sharing);
+  expect(view.text()).toContain("正在重连");
+  await click(view,"选择");
+  await click(view,"断开");
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_disconnect",{link:peer.link});
+  expect(view.text()).toContain("平板");
+  expect(view.find("#share-text").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([name])=>name==="lan_sharing_stop")).toBe(false);
+});
+
+it("Android 在 Worker 探测解码能力，硬解失败后重建 liberika 并恢复位置", async () => {
+  const players = [0, 1].map(() => Object.assign(new EventTarget(), {
+    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}),
+    play: vi.fn(async () => {}), destroy: vi.fn(async () => {}), currentTime: 12,
+    seek: vi.fn(async () => {}),
+  }));
+  const create = vi.fn().mockResolvedValueOnce(players[0]).mockResolvedValueOnce(players[1]);
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(players[0].play).toHaveBeenCalled());
+    players[0].dispatchEvent(new Event("timeupdate"));
+    players[0].dispatchEvent(new Event("error"));
+    players[0].dispatchEvent(new Event("error"));
+    await vi.waitFor(() => expect(players[1].play).toHaveBeenCalled());
+    expect(players[0].destroy).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[1][0].canvas).not.toBe(create.mock.calls[0][0].canvas);
+    expect(create.mock.calls[1][0].renderer).toBe("webgl2");
+    expect(players[1].open).toHaveBeenCalledWith(responses.drive_preview.url, {hardwareDecode:false});
+    expect(players[1].seek).toHaveBeenCalledWith(12);
+    expect(view.find("video").exists()).toBe(false);
+    players[1].dispatchEvent(new Event("error"));
+    await flushPromises();
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    expect(invoke).not.toHaveBeenCalledWith("drive_native_video", expect.anything());
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("设置按需打开本机日志，支持翻页、刷新和关闭", async () => {
+  const view = await render(App);
+  await click(view, "设置");
+  expect(invoke).not.toHaveBeenCalledWith("read_system_log", expect.anything());
+  responses.read_system_log = ({offset}) => offset ? ["1 较早记录\n", null] : ["2 开始\n3 最新记录\n", 20];
+  await click(view, "打开系统日志");
+  expect(view.get("pre").text().indexOf("最新记录")).toBeLessThan(view.get("pre").text().indexOf("开始"));
+  await click(view, "查看更早日志");
+  expect(view.text()).toContain("较早记录");
+  responses.read_system_log = () => Promise.reject("private error");
+  await click(view, "刷新日志");
+  expect(view.text()).toContain("无法读取日志");
+  expect(view.text()).not.toContain("private error");
+  await click(view, "关闭系统日志");
+  expect(view.find("#system-log").exists()).toBe(false);
+});
+
+it("诊断日志只记录操作和状态，跳过轮询，不传递配对码或错误详情", async () => {
+  const { invoke: traced } = await import("../src/diagnostics");
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  try {
+    responses.lan_sharing_connect = () => Promise.reject("secret URL");
+    await expect(traced("lan_sharing_connect", {pin:"private"})).rejects.toBe("secret URL");
+    await traced("lan_sharing_status");
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "write_system_log")).toEqual([
+      ["write_system_log", {event:"lan_sharing_connect", state:"start"}],
+      ["write_system_log", {event:"lan_sharing_connect", state:"error"}],
+    ]);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("liberika 慢速初始化和视频读取不会因等待时间切换解码器，首帧显示后才结束加载", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout","clearTimeout","setInterval","clearInterval","Date"] });
+  let initialize, load;
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(() => new Promise(resolve => { load = resolve; })),
+    setRate: vi.fn(async () => {}), play: vi.fn(async () => {}),
+    destroy: vi.fn(async () => {}), currentTime: 0, stats: {},
+  });
+  const create = vi.fn(() => new Promise(resolve => { initialize = resolve; }));
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(view.text()).toContain("正在初始化 liberika");
+    await vi.advanceTimersByTimeAsync(12 * 60_000);
+    expect(view.text()).toContain("已等待 12:");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(view.text()).not.toContain("软件解码");
+    initialize(player);
+    await flushPromises();
+    expect(view.text()).toContain("正在读取视频信息");
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(create).toHaveBeenCalledTimes(1);
+    load({ duration: 90 });
+    await flushPromises();
+    expect(player.setRate).not.toHaveBeenCalled();
+    expect(player.play).toHaveBeenCalledTimes(1);
+    expect(view.text()).toContain("正在缓冲首帧");
+    player.stats.hasVideo = true;
+    player.dispatchEvent(new Event("stats"));
+    await flushPromises();
+    expect(view.find(".media-loading").exists()).toBe(false);
+    expect(view.find("canvas").exists()).toBe(true);
+    await click(view, "关闭预览");
+    expect(player.destroy).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("关闭长时间加载的 liberika 释放流，迟到的初始化结果不会播放或切换解码器", async () => {
+  vi.useFakeTimers({ toFake:["setTimeout","clearTimeout","setInterval","clearInterval","Date"] });
+  let finish;
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(), play: vi.fn(), destroy: vi.fn(async () => {}),
+  });
+  const create = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(600_000);
+    await click(view, "关闭预览");
+    expect(invoke).toHaveBeenCalledWith("drive_close", {ticket:"movie"});
+    finish(player);
+    await flushPromises();
+    expect(player.destroy).toHaveBeenCalledTimes(1);
+    expect(player.open).not.toHaveBeenCalled();
+    expect(player.play).not.toHaveBeenCalled();
+    expect(view.find(".media-loading").exists()).toBe(false);
+    expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("视频缓存完成前不启动播放器，关闭时取消并忽略迟到的结果", async () => {
+  let finish;
+  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
+    progress.onmessage([512, 1024]);
+    finish = resolve;
+  });
+  const view = await androidVideo();
+  expect(view.text()).toContain("正在缓存视频 · 50%");
+  expect(view.find("video,canvas").exists()).toBe(false);
+  await click(view, "关闭预览");
+  expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
+  finish();
+  await flushPromises();
+  expect(view.find("video,canvas").exists()).toBe(false);
+});
+
+it("视频缓存失败可重试，成功后才播放", async () => {
+  responses.drive_cache_video = () => Promise.reject("视频缓存失败");
+  const view = await androidVideo();
+  expect(view.text()).toContain("视频缓存失败");
+  expect(view.find("video,canvas").exists()).toBe(false);
+  responses.drive_cache_video = () => Promise.resolve();
+  await click(view, "重试播放");
+  expect(view.find("video,canvas").exists()).toBe(true);
+});
+
+it("浏览器 UA 在手机、电脑、手动输入与系统默认间切换并保留选择", async () => {
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("example.com");
+  for (const [mode, expected] of [["mobile", /Android.*Mobile/], ["desktop", /Windows NT/]]) {
+    await view.get("#ua-mode").setValue(mode);
+    await view.get("form").trigger("submit");
+    expect(invoke).toHaveBeenCalledWith("open_browser", {
+      address:"example.com", userAgent:expect.stringMatching(expected),
+      ...(mode === "desktop" ? {desktopMode:true} : {}),
+    });
+  }
+  await view.get("#ua-mode").setValue("custom");
+  await view.get("textarea").setValue("Example/1.2 (custom)");
+  const next = await render(Browser);
+  expect(next.get("#ua-mode").element.value).toBe("custom");
+  expect(next.get("textarea").element.value).toBe("Example/1.2 (custom)");
+  await next.vm.openWindow();
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://www.baidu.com/",userAgent:"Example/1.2 (custom)"});
+  await next.get("#ua-mode").setValue("system");
+  await next.vm.openWindow();
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://www.baidu.com/"});
+});
+
+it("自定义 UA 拒绝空值、换行、非 ASCII 和超长输入", async () => {
+  const view = await render(Browser);
+  await view.get("#ua-mode").setValue("custom");
+  for (const invalid of ["  ", "agent\nX-Test: value", "中文", "a".repeat(513)]) {
+    await view.get("textarea").setValue(invalid);
+    await view.vm.openWindow();
+    expect(view.get("textarea").attributes("aria-invalid")).toBe("true");
+    expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
+  }
+});
+
+it("视频可提前播放，后台缓存完成后保持同一播放器和进度", async () => {
+  let finish;
+  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
+    progress.onmessage([256000, 1000000]);
+    finish = resolve;
+  });
+  const view = await androidVideo();
+  await click(view, "边缓存边播放");
+  const video = view.get("video").element;
+  video.currentTime = 12;
+  expect(view.text()).toContain("后台缓存");
+  finish();
+  await flushPromises();
+  expect(view.text()).not.toContain("后台缓存");
+  expect(view.get("video").element).toBe(video);
+  expect(video.currentTime).toBe(12);
+  await click(view, "关闭预览");
+  expect(invoke.mock.calls.filter(([op]) => op === "drive_close")).toHaveLength(1);
+});
+
+it("设置首页后独立备份，重新进入浏览器使用保存的网址，可恢复默认", async () => {
+  responses.baidu_auth_status = connected;
+  const view = await render(App);
+  await click(view, "浏览器");
+  await view.get("#browser-address").setValue("example.org/start?q=1");
+  await click(view, "设为首页");
+  const homepage = "https://example.org/start?q=1";
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage });
+  await click(view, "局域网互传");
+  await click(view, "浏览器");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address: homepage });
+  await view.get("#browser-address").setValue("other.example");
+  await click(view, "打开首页");
+  expect(view.get("#browser-address").element.value).toBe(homepage);
+  await click(view, "恢复默认");
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage: "https://www.baidu.com/" });
+});
+
+it("不将含账号密码的网址、脚本和应用内部地址设为首页", async () => {
+  const view = await render(Browser);
+  await view.get("#browser-address").setValue("https://example.org");
+  await click(view,"设为首页");
+  for (const bad of ["https://user:pw@example.org", "javascript:alert(1)", "https://ipc.localhost./", "file:///tmp/example"]) {
+    await view.get("#browser-address").setValue(bad);
+    await click(view,"设为首页");
+    expect(view.text()).toContain("无法保存首页");
+  }
+  await click(view,"打开首页");
+  expect(invoke).toHaveBeenCalledWith("open_browser",{address:"https://example.org/"});
+});
+
+it("仅含首页的配置确认后生效，旧配置保持本机首页", async () => {
+  responses.baidu_auth_status = connected;
+  responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:90}],has_more:false};
+  const homepage = "https://example.org/cloud";
+  responses.read_cloud_config = {homepage};
+  const view = await render(App);
+  await click(view,"浏览器");
+  await click(view,"设置");
+  await click(view,"从百度网盘恢复");
+  await click(view,"预览");
+  expect(view.text()).toContain(homepage);
+  expect(view.get("#browser-address").element.value).not.toBe(homepage);
+  await click(view,"确认恢复");
+  expect(view.get("#browser-address").element.value).toBe(homepage);
+  responses.read_cloud_config = {lan_display_name:"老手机"};
+  await click(view,"预览");
+  await click(view,"确认恢复");
+  expect(view.get("#browser-address").element.value).toBe(homepage);
+  expect(invoke).not.toHaveBeenCalledWith("open_browser",{address:homepage});
+});
+
+it("网盘长文件名保留完整标题，紧凑操作按钮有明确的无障碍名称", async () => {
+  responses.baidu_auth_status = connected;
+  const name = "超长视频文件名" + "abcdefghijklmnop".repeat(8) + ".mp4";
+  responses.drive_list = {items:[{name,id:"77",size:1048576},{name:"超长文件夹".repeat(10),id:"78",folder:true}],more:false};
+  const view = await render(App);
+  await click(view, "网盘");
+  const rows = view.findAll(".listing article");
+  expect(rows).toHaveLength(2);
+  expect(rows[0].get(".file-name").text()).toBe(name);
+  expect(rows[0].get(".file-name").attributes("title")).toBe(name);
+  expect(rows[0].get(".entry-info small").text()).toContain("播放");
+  const download = rows[0].get('.file-action[aria-label="下载 ' + name + '"]');
+  const remove = rows[0].get('.file-action[aria-label="删除 ' + name + '"]');
+  expect(download.get("svg").attributes("width")).toBe("14");
+  expect(remove.get("svg").attributes("width")).toBe("14");
+  expect(rows[1].find('.file-action[title="下载"]').exists()).toBe(false);
+  await download.trigger("click");
+  expect(invoke).toHaveBeenCalledWith("drive_download", {id:"77",directory:"/"});
+});
+
+it("待备份和网盘备份列表共用单行文件名，保留完整名称和独立的文件大小", async () => {
+  const name = "旅行照片 2026_".repeat(30) + ".jpg";
+  responses.select_backup_sources = { items: [{index:5,name}] };
+  responses.list_file_backups = {files:[{id:"7",name,size:1024}],has_more:false};
+  const view = await render(Files);
+  await click(view, "选择文件");
+  await click(view, "查看网盘备份");
+  await view.get('[aria-label="打开图片文件夹"]').trigger("click");
+  for (const selector of [".file-choice", ".cloud-file"]) {
+    const label = view.get(selector + " .file-name");
+    expect(label.text()).toBe(name);
+    expect(label.attributes("title")).toBe(name);
+  }
+  expect(view.get(".cloud-file small").text()).toBe("1.0 KB");
+  expect(view.get(".cloud-file button").attributes("aria-label")).toBe("下载 " + name);
+});
+
+it.each([idle,connected])("设置可直接编辑首页并按连接状态备份 $status", async state => {
+  responses.baidu_auth_status = state;
+  const view = await render(App);
+  await click(view,"设置");
+  const field = view.get("#homepage-url");
+  await field.setValue("javascript:alert(1)");
+  await view.get(".home-settings form").trigger("submit");
+  await flushPromises();
+  expect(field.attributes("aria-invalid")).toBe("true");
+  expect(invoke).not.toHaveBeenCalledWith("backup_configuration",expect.anything());
+  await field.setValue("example.org/home?q=1");
+  await view.get(".home-settings form").trigger("submit");
+  await flushPromises();
+  const homepage = "https://example.org/home?q=1";
+  expect(field.element.value).toBe(homepage);
+  expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
+  expect(invoke.mock.calls.filter(([cmd])=>cmd==="backup_configuration"))
+    .toEqual(state===connected ? [["backup_configuration",{folder:"AutoBackup",homepage}]] : []);
+  await click(view,"浏览器");
+  expect(invoke).toHaveBeenCalledWith("open_browser",{address:homepage});
+  await click(view,"设置");
+  await click(view,"恢复默认首页");
+  expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
 });

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import LanSharing from "./LanSharing.vue";
 import { Clipboard, Download, Radio, Send } from "@lucide/vue";
 import { onMounted, onUnmounted, ref } from "vue";

@@ -39,6 +39,12 @@ import app.tauri.plugin.Plugin
 private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
 @InvokeArg
+class DriveVideoArgs {
+    lateinit var url: String
+    var position: Int = 0
+}
+
+@InvokeArg
 class AuthorizationPageArgs {
     lateinit var url: String
 }
@@ -67,6 +73,8 @@ class BaiduAuthArgs {
 
 @InvokeArg
 class BrowserArgs {
+    var desktopViewport: String? = null
+    var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
 }
@@ -79,6 +87,31 @@ class BrowserArgs {
 ])
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
+    private var driveVideo: DriveVideoDialog? = null
+
+    @Command
+    fun playDriveVideo(invoke: Invoke) {
+        val args = invoke.parseArgs(DriveVideoArgs::class.java)
+        host.runOnUiThread {
+            try {
+                check(!host.isFinishing && !host.isDestroyed && driveVideo == null)
+                val dialog = DriveVideoDialog(host, args.url, args.position)
+                dialog.setOnDismissListener {
+                    driveVideo = null
+                    invoke.resolve(JSObject().apply { put("error", dialog.failure) })
+                }
+                dialog.show()
+                driveVideo = dialog
+            } catch (_: Exception) {
+                invoke.reject("无法启动系统播放器")
+            }
+        }
+    }
+
+    override fun onStop() {
+        driveVideo?.dismiss()
+        super.onStop()
+    }
 
     private var pendingScreen = false
 
@@ -358,6 +391,29 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun scanPair(invoke: Invoke) {
+        host.runOnUiThread {
+            try {
+                val options = com.journeyapps.barcodescanner.ScanOptions()
+                    .setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                    .setBeepEnabled(false).setOrientationLocked(false)
+                    .setPrompt("扫描对方设备上的 AutoBackup 配对二维码")
+                    .addExtra(com.google.zxing.client.android.Intents.Scan.MISSING_CAMERA_PERMISSION_DIALOG_MESSAGE,
+                        "扫码需要相机权限，请在系统设置中允许访问相机。")
+                startActivityForResult(invoke, options.createScanIntent(host), "pairScanned")
+            } catch (_: RuntimeException) {
+                invoke.reject("无法启动相机")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun pairScanned(invoke: Invoke, result: ActivityResult) {
+        val value = com.journeyapps.barcodescanner.ScanContract().parseResult(result.resultCode, result.data)
+        invoke.resolve(JSObject().apply { put("code", value.contents.orEmpty()) })
+    }
+
+    @Command
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
         host.runOnUiThread {
@@ -365,9 +421,15 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             val web = WebView(host)
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
+            args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
+            val fallback = args.desktopViewport?.let { web.configureDesktopViewport(it) }
             web.webViewClient = object : WebViewClient() {
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    fallback?.let { view.evaluateJavascript(it, null) }
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     return request.url.scheme !in setOf("http", "https")
                 }
@@ -375,7 +437,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             web.setDownloadListener { url, agent, disposition, mime, _ ->
                 args.downloads.send(JSObject().apply {
                     put("url", url)
-                    put("user_agent", agent)
+                    put("user_agent", args.userAgent ?: agent)
                     put("cookie", CookieManager.getInstance().getCookie(url))
                     put("name", URLUtil.guessFileName(url, disposition, mime))
                 })
@@ -573,6 +635,16 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun cloudTargets(invoke: Invoke) {
+        val value = invoke.parseArgs(BaiduAuthArgs::class.java).value
+        authWorker.execute {
+            try {
+                invoke.resolve(CloudTargets.manage(host.applicationContext, org.json.JSONObject(requireNotNull(value))))
+            } catch (_: Exception) { invoke.reject("无法访问云盘凭据") }
+        }
+    }
+
+    @Command
     fun readBaiduAuth(invoke: Invoke) {
         authWorker.execute {
             try {
@@ -591,6 +663,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             try {
                 if (value == null || org.json.JSONObject(value).isNull("tokens")) {
                     AlbumWorker.disable(host.applicationContext)
+                    CloudTargets.pauseAll(host.applicationContext)
                 }
                 baiduAuthStore.write(value)
                 invoke.resolve(JSObject())
@@ -840,10 +913,27 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         val manager = host.getSystemService(ActivityManager::class.java)
         val restricted = Build.VERSION.SDK_INT >= 28 && manager.isBackgroundRestricted
         invoke.resolve(JSObject().apply {
+            SpecialAccess(host).status(this)
             put("media", mediaStatus())
             put("background", if (restricted) "restricted" else "system_managed")
         })
     }
+
+    private fun requestAccess(invoke: Invoke, action: String) {
+        host.runOnUiThread {
+            if (SpecialAccess(host).open(action)) status(invoke)
+            else invoke.reject("此设备无法打开对应的特殊权限设置")
+        }
+    }
+
+    @Command
+    fun requestBackground(invoke: Invoke) = requestAccess(invoke, "battery")
+
+    @Command
+    fun requestOverlay(invoke: Invoke) = requestAccess(invoke, "overlay")
+
+    @Command
+    fun requestAllFiles(invoke: Invoke) = requestAccess(invoke, "allFiles")
 
     @Command
     fun requestMedia(invoke: Invoke) {

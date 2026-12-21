@@ -32,6 +32,28 @@ pub async fn drive_list(
 }
 
 #[tauri::command]
+pub async fn drive_delete(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    directory: String,
+    id: String,
+    name: String,
+    folder: bool,
+) -> Result<(), String> {
+    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        BaiduClient::new()?.delete_drive_item(&tokens.access_token, &directory, id, &name, folder)
+    })
+    .await
+    .map_err(|_| "删除任务中断，请刷新目录确认结果。")?
+    .map_err(|e| match e {
+        Error::InvalidInput(_) => "文件或文件夹已变化，或路径无效，请刷新目录后再试。".to_owned(),
+        _ => format!("未能确认删除结果，请刷新目录并检查网盘文件管理权限（{e}）。"),
+    })
+}
+
+#[tauri::command]
 pub async fn drive_download(
     app: AppHandle,
     auth: State<'_, AuthSession>,
@@ -102,7 +124,11 @@ struct Media {
 #[serde(untagged)]
 pub enum PreviewLocation {
     Image(String),
-    Stream { ticket: String, url: String },
+    Stream {
+        ticket: String,
+        url: String,
+        native_video: bool,
+    },
 }
 
 #[derive(Default)]
@@ -150,7 +176,7 @@ pub async fn drive_preview(
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let ticket = Uuid::new_v4().to_string();
     *preview.latest.lock().unwrap() = ticket.clone();
-    let source = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+    let source = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         let (tokens, _) = auth.config_backup_credentials(&app).await?;
         tauri::async_runtime::spawn_blocking(move || {
             BaiduClient::new()?.drive_source(&tokens.access_token, &directory, id)
@@ -165,19 +191,16 @@ pub async fn drive_preview(
     if source.size() == 0 || (mime.starts_with("image/") && source.size() > 32 * 1024 * 1024) {
         return Err("空文件或图片超过 32 MiB，请下载后查看。".into());
     }
-    let playback = if mime.starts_with("video/") || mime.starts_with("audio/") {
-        Some(
-            Playback::start(&source, mime, &ticket)
-                .await
-                .map_err(|_| "无法启动本机媒体流。")?,
-        )
-    } else {
-        None
+    let playback = match Playback::start(&source, mime, &ticket).await {
+        Ok(stream) => Some(stream),
+        Err(_) if mime.starts_with("image/") => None,
+        Err(_) => return Err("无法启动本机媒体流。".into()),
     };
     let location = match &playback {
         Some(stream) => PreviewLocation::Stream {
             ticket: ticket.clone(),
             url: stream.url().to_owned(),
+            native_video: cfg!(target_os = "android") && mime.starts_with("video/"),
         },
         None => PreviewLocation::Image(ticket.clone()),
     };
@@ -193,6 +216,66 @@ pub async fn drive_preview(
         mime,
     }));
     Ok(location)
+}
+
+#[tauri::command]
+pub async fn drive_cache_video(
+    app: AppHandle,
+    preview: State<'_, Preview>,
+    ticket: String,
+    progress: tauri::ipc::Channel<(u64, u64)>,
+) -> Result<(), String> {
+    let dir = app.path().app_cache_dir().map_err(|_| "无法打开缓存目录")?;
+    std::fs::create_dir_all(&dir).map_err(|_| "无法创建缓存目录")?;
+    let file = tempfile::tempfile_in(dir).map_err(|_| "无法创建视频缓存，请检查可用空间。")?;
+    let download = {
+        let active = preview.active.lock().unwrap();
+        let stream = active
+            .as_ref()
+            .filter(|item| item.ticket == ticket && item.mime.starts_with("video/"))
+            .and_then(|item| item.playback.as_ref())
+            .ok_or("视频预览已关闭")?;
+        stream.cache_video(file, move |done, total| {
+            let _ = progress.send((done, total));
+        })
+    };
+    download
+        .await
+        .map_err(|_| "视频缓存失败，请检查网络及本地可用空间后重试。".to_owned())
+}
+
+// Only the active preview can be opened. Never forward a caller-supplied URI
+// or the authenticated Baidu link to Android's media framework.
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn drive_native_video(
+    app: AppHandle,
+    preview: State<'_, Preview>,
+    ticket: String,
+    position: i32,
+) -> Result<(), String> {
+    let url = preview
+        .active
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|item| item.ticket == ticket && item.mime.starts_with("video/"))
+        .and_then(|item| item.playback.as_ref())
+        .map(|stream| stream.url().to_owned())
+        .ok_or("预览已关闭，请重新打开。")?;
+    let result = tauri_plugin_autobackup_permissions::handle(&app)
+        .run_mobile_plugin_async::<serde_json::Value>(
+            "playDriveVideo",
+            serde_json::json!({"url":url, "position":position.max(0)}),
+        )
+        .await
+        .map_err(|_| "无法打开 Android 播放器，请重试。")?;
+    match result["error"].as_str() {
+        Some("decode") => Err("系统播放器无法解码此视频，请下载后使用其他播放器。".into()),
+        Some("timeout") => Err("系统播放器读取视频超时，请重试或下载原文件。".into()),
+        Some(_) => Err("系统播放器读取视频失败，请重试或下载原文件。".into()),
+        None => Ok(()),
+    }
 }
 
 #[tauri::command]
@@ -279,7 +362,7 @@ pub fn protocol(
         .unwrap()
         .clone();
     if let Some(item) = active.filter(|item| {
-        item.playback.is_none()
+        item.mime.starts_with("image/")
             && ctx.webview_label() == "main"
             && request.uri().path().strip_prefix('/') == Some(item.ticket.as_str())
     }) {

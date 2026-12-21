@@ -18,11 +18,16 @@ internal class UpdateRoutes(private val origin: String, ranked: List<String>) {
     }
 
     companion object {
-        fun select(origin: String, mirror: String, probe: (String) -> Unit): UpdateRoutes {
+        fun candidates(origin: String, mirror: String): List<String> {
             require(Regex("""https://github\.com/qiphon/autobackup/releases/download/v[\w.-]+/autobackup-android-arm64-(debug|preview)\.apk""").matches(origin))
             val candidates = mutableListOf(origin)
             if (mirror.startsWith("https://")) candidates.add(mirror)
             candidates.addAll(dlghtNodes.map { "$it/$origin" })
+            return candidates.distinct()
+        }
+
+        fun select(origin: String, mirror: String, probe: (String) -> Unit): UpdateRoutes {
+            val candidates = candidates(origin, mirror)
             val pool = Executors.newFixedThreadPool(candidates.size)
             val results = ExecutorCompletionService<String?>(pool)
             val ranked = mutableListOf<String>()

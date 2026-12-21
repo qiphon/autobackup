@@ -2,12 +2,14 @@ import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
-const host = process.env.TAURI_DEV_HOST;
 const harmony = process.env.HARMONY_BUILD === "1";
+const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [vue()],
+  worker: { format: "es" },
+  optimizeDeps: { exclude: ["@aimessoft/liberika-web"] },
   resolve: { alias: harmony ? { "@tauri-apps/api/core": process.cwd() + "/harmony/core.mjs" } : {} },
   define: { "import.meta.env.HARMONY": JSON.stringify(harmony), "import.meta.env.VITE_BUILD_NUMBER": JSON.stringify(process.env.GITHUB_RUN_NUMBER || "") },
 

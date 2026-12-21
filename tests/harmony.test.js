@@ -64,8 +64,8 @@ it('maps backup names, pagination and cloud config without executing imported li
   expect(page.has_more).toBe(true)
   expect(page.names[1]).toBe('a.jpg')
   const data={list:[{dlink:'https://d.pcs.baidu.com/f'}]}
-  replies.push(data,{schema_version:1,lan_display_name:'Phone'},data,{schema_version:2,bookmarks:['javascript:alert(1)']},data)
-  expect((await invoke('read_cloud_config',{folder,id:'1'})).lan_display_name).toBe('Phone')
+  replies.push(data,{schema_version:1,lan_display_name:'Phone',homepage:'https://example.org/'},data,{schema_version:2,bookmarks:['javascript:alert(1)']},data)
+  expect(await invoke('read_cloud_config',{folder,id:'1'})).toMatchObject({lan_display_name:'Phone',homepage:'https://example.org/'})
   await expect(invoke('read_cloud_config',{folder,id:'1'})).rejects.toBeTruthy()
   expect(await invoke('download_backup_file',{folder,id:'2'})).toBe(true)
 })
@@ -87,9 +87,9 @@ it('backs up name and bookmarks without account secrets',async()=>{
   await invoke('restore_cloud_name',{name:'Phone'})
   expect((await invoke('lan_sharing_status')).name).toBe('Phone')
   replies.push({return_type:2})
-  await invoke('backup_configuration',{folder:'Backup',bookmarks:[]})
+  await invoke('backup_configuration',{folder:'Backup',bookmarks:[],homepage:'https://example.org/'})
   const data=native.mock.calls.find(([action])=>action==='hash')[1].text
-  expect(JSON.parse(data)).toMatchObject({schema_version:2,lan_display_name:'Phone',bookmarks:[]})
+  expect(JSON.parse(data)).toMatchObject({schema_version:2,lan_display_name:'Phone',bookmarks:[],homepage:'https://example.org/'})
   expect(data).not.toMatch(/TOKEN|SECRET/)
 })
 it.each(['..','a/b','a\\b',''])('rejects unsafe app folder %s',async folder=>{
@@ -108,7 +108,7 @@ it('encrypts local history, rejects wrong password and restores with confirmatio
   expect(await invoke('local_profile',{...args,action:'history',historyId})).toMatchObject({done:true,hasLogin:true})
   expect((await invoke('baidu_auth_status')).status).toBe('connected')
 })
-it('checks invitations and sends URLs only to the external browser',async()=>{
+it('checks invitations and sends URLs only to the isolated browser',async()=>{
   const {invoke,native}=setup()
   const token='a'.repeat(32)
   await invoke('lan_send',{link:'http://192.168.0.5:3333/'+token})
@@ -134,4 +134,25 @@ it('reloads credentials from native storage and overwrites them on disconnect',a
   expect((await restarted('baidu_auth_status')).status).toBe('connected')
   await restarted('baidu_reset_auth',{forget:true})
   expect(store.get('asset')).toBe('{}')
+})
+
+it('passes an explicit UA only to the browser and rejects header injection', async()=>{
+  const {invoke,native}=setup()
+  const address='https://example.org/'
+  await invoke('open_browser',{address,userAgent:'Desktop/1'})
+  expect(native).toHaveBeenCalledWith('open',{url:address,userAgent:'Desktop/1'})
+  await expect(invoke('open_browser',{address,userAgent:'x\r\nInjected: y'})).rejects.toBeTruthy()
+  expect(await invoke('supports_mac_folder_backup')).toBe(false)
+})
+
+it('only deletes the exact listed file and invalidates the selection',async()=>{
+  const {login,invoke,replies,requests}=setup()
+  await login()
+  replies.push({list:[{fs_id:42,server_filename:'a.txt',size:1}]},{errno:0,info:[{errno:0}]})
+  await invoke('drive_list',{directory:'/'})
+  const item={id:'42',directory:'/',name:'a.txt',folder:false}
+  await expect(invoke('drive_delete',{...item,name:'b.txt'})).rejects.toBeTruthy()
+  await invoke('drive_delete',item)
+  expect(new URLSearchParams(requests.at(-1).body).get('filelist')).toBe('["/a.txt"]')
+  await expect(invoke('drive_delete',item)).rejects.toBeTruthy()
 })

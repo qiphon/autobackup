@@ -1,7 +1,9 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
-import { invoke } from "@tauri-apps/api/core";
+import CloudTargets from "./CloudTargets.vue";
+import { invoke } from "./diagnostics";
 import { Folder, FileText } from "@lucide/vue";
+import MacFolderBackup from "./MacFolderBackup.vue";
 import { computed, onUnmounted, ref, watch } from "vue";
 
 import { readScopes, saveScopes, type Scope } from "./profileSettings";
@@ -11,7 +13,8 @@ type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
 type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
-const props = defineProps<{ folder: string }>();
+const props = defineProps<{ folder: string; macFolders?: boolean }>();
+const macBusy = ref(false);
 const android = ref(false);
 type Schedule = { mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
@@ -81,7 +84,7 @@ const listingLoaded = ref(false);
 let offset = 0;
 let mounted = true;
 
-watch([active, changing], () => emit("working", !!active.value || changing.value));
+watch([active, changing, macBusy], () => emit("working", !!active.value || changing.value || macBusy.value));
 onUnmounted(() => { emit("working", false); mounted = false; clearInterval(timer); });
 
 const category = ref("");
@@ -294,7 +297,7 @@ function download(file: Backup) {
             <li v-for="file in selected.slice(0, limit)" :key="file.index">
               <label class="file-choice"><input type="checkbox" :disabled="!!active" :checked="!excluded.has(file.index)"
                 @change="excluded.has(file.index) ? excluded.delete(file.index) : excluded.add(file.index)" />
-                <span>{{ file.name }}</span></label>
+                <span class="file-name" :title="file.name">{{ file.name }}</span></label>
             </li>
           </ul>
           <button v-if="limit < selected.length" class="secondary" @click="limit += 50">显示更多文件</button>
@@ -328,14 +331,16 @@ function download(file: Backup) {
           <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
         </div>
         <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
+        <CloudTargets :folder="folder" />
       </div>
     </template>
+    <MacFolderBackup v-else-if="macFolders" :folder="folder" @working="macBusy = $event" />
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>
     <div v-if="active || progress" class="transfer-status" role="status">
       <strong>{{ progress || active }}</strong>
       <template v-if="batch">
         <progress :value="batch.done" :max="batch.total" aria-label="已处理文件数" />
-        <span>{{ batch.name }}</span>
+        <span class="file-name" :title="batch.name">{{ batch.name }}</span>
       </template>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -350,7 +355,7 @@ function download(file: Backup) {
       <ul>
         <li v-for="{ source, message } in problems" :key="source.index" class="failed-file">
           <div>
-            <strong>{{ source.name }}</strong>
+            <strong class="file-name" :title="source.name">{{ source.name }}</strong>
             <p>{{ message }}</p>
           </div>
           <button type="button" :aria-label="'重新上传 ' + source.name"
@@ -377,7 +382,10 @@ function download(file: Backup) {
       <ul class="backup-files" v-show="category">
         <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
           <FileText :size="21" aria-hidden="true" />
-          <span>{{ file.name }} <small>{{ size(file.size) }}</small></span>
+          <div class="cloud-info">
+            <span class="file-name" :title="file.name">{{ file.name }}</span>
+            <small>{{ size(file.size) }}</small>
+          </div>
           <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
             :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
         </li>
@@ -405,7 +413,8 @@ function download(file: Backup) {
 .backup-files li, .failure-header, .failed-file { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding-block: 10px; }
 .backup-files li + li, .failed-file { border-top: 1px solid var(--border); }
 .pick-list li { padding: 0; }
-.file-choice, .cloud-file span, .failed-file div { flex: 1; min-width: 0; }
+.file-choice, .cloud-info, .failed-file div { flex: 1; min-width: 0; }
+.cloud-file button { flex: none; }
 .backup-files small { display: block; }
 .failure-header, .failed-file { flex-wrap: wrap; }
 .failed-file div { flex-basis: 150px; }

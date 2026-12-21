@@ -1,9 +1,13 @@
+import { record } from "./diagnostics";
 import "./theme.css";
 import { createApp } from "vue";
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.vue";
 
+record("startup");
+window.addEventListener("error", () => record("frontend", "error"));
+window.addEventListener("unhandledrejection", () => record("frontend", "error"));
 createApp(App).mount("#app");
 
 if ("__TAURI_INTERNALS__" in window) {

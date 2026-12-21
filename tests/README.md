@@ -4,6 +4,13 @@
 
 运行 `cargo test --locked --manifest-path crates/baidu-netdisk/Cargo.toml` 与 `cargo test --locked --manifest-path crates/lan-transfer/Cargo.toml` 验证网盘协议和本地网络。安装 Tauri 构建依赖后执行 `npm run build` 和 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` 验证应用层。
 
+使用 Kotlin 和 JDK 验证 Android 扫码网址校验规则。
+
+```sh
+src=crates/mobile-permissions/android/src/main/java/com/qiphon/autobackup/permissions
+kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.jar && java -jar /tmp/qr.jar
+```
+
 ## 真机验收
 
 每次记录系统、设备、提交、实际结果和失败步骤。使用独立测试账号与临时文件。
@@ -21,8 +28,12 @@
 | 分片 | 上传 4 MiB 边界上下各一字节及大视频，中途断网再恢复 | 失败有提示，当前会话重试后下载内容 SHA-256 一致 |
 | 恢复 | 翻页下载文件及 JSON，取消一次，再选本机位置保存 | 取消无成功提示，保存的内容和名称匹配 |
 | 互传 | 两台设备同网发现，修改昵称，错误配对码再正确配对，交换图片、文件和文字 | 错码拒绝，正确设备收取，关闭共享后停止发现 |
+| 设备连接 | 电脑出示二维码，手机取消扫码后再扫码确认，另一台设备在屏蔽组播的网络手动输入地址和配对码 | 取消时不发起连接，旧码使用后失效，两台设备均可传输 |
+| 断开与恢复 | 同一地址短暂断网再恢复，单独断开一台设备，访问其原发送页 | 网络恢复后可继续共享，被撤销的链接失效，另一设备仍可用 |
 | 接收记录 | 链接接收同名文件，重启后逐条下载，停用旧链接 | 独立记录可恢复，旧地址不能继续接收 |
 | 浏览器 | 打开网页并后退、刷新、关闭，下载同名文件和不支持分段的文件 | 系统下载目录可找到完整文件，历史记录匹配，无覆盖 |
+| 浏览器扫码 | Android 和 iOS 轻触「••• → 扫一扫」，依次拒绝相机、取消、扫描文本、扫描带查询参数的 HTTPS 地址 | 前三次不跳转，最后只打开一次，返回可回到原页面，退出扫码后相机关闭 |
+| Android 特殊权限 | 分别点后台运行、显示指针、电脑端壁纸，拒绝、授权、撤销并返回 | 状态随授权变化，Android 11 以下没有壁纸入口，拒绝不影响其他权限 |
 | 更新 | 对旧版本依次选择稍后、确认、拒绝安装权限、授权安装 | 稍后不下载，授权后打开安装器，升级后不重复提示 |
 | 安装校验 | 测试下载中断、摘要错误、Android 不同签名包 | 提示失败，原应用及用户数据可用 |
 | 发布 | 检查五平台安装包、当前提交和预览标签 | 可从 Release 下载对应产物，Android 同签名升级保留设置 |

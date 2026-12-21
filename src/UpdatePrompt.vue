@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, record } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
@@ -56,6 +56,7 @@ async function poll() {
     const status = await invoke<Progress>("update_progress");
     if (current !== session || !update.value) return;
     if (!status?.phase || status.phase === "failed") {
+      record("update_progress", "error");
       message.value = status?.message || "下载任务已结束，请重新检查升级。";
       stop();
       return;
@@ -66,6 +67,7 @@ async function poll() {
     message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
       : status.phase === "pending" ? "等待系统开始下载…" : "";
     if (status.phase === "ready" && !document.hidden) {
+      if (status.reused != null) record("update_progress", status.reused > 0 ? "reuse" : "full");
       received.value = update.value.size;
       message.value = "正在校验安装包…";
       finishing.value = true;

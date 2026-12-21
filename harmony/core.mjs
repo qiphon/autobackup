@@ -16,3 +16,6 @@ function native(action, args = {}) {
 }
 export const invoke = createCommands(native)
 export const convertFileSrc = path => path
+
+// Tauri progress channels are unavailable on ArkWeb. Drive streams directly.
+export class Channel { constructor() { throw new Error('当前平台不支持 Tauri 通道') } }
