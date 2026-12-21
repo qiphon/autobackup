@@ -170,7 +170,33 @@ fn metadata(http: &Client, url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn feed_tag(feed: &str) -> Option<&str> {
-    let entry = feed.split_once("<entry>")?.1.split_once("</entry>")?.0;
+    let mut tags = feed.split("<entry>").skip(1).filter_map(|entry| {
+        let (entry, _) = entry.split_once("</entry>")?;
+        entry_tag(entry)
+    });
+    // Keep the feed's channel and base version, but compare preview numbers numerically.
+    let first = tags.next()?;
+    let Some((base, number)) = first.rsplit_once("-preview.") else {
+        return Some(first);
+    };
+    let Ok(mut highest) = number.parse::<u64>() else {
+        return Some(first);
+    };
+    let mut newest = first;
+    for tag in tags {
+        if let Some((version, suffix)) = tag.rsplit_once("-preview.")
+            && version == base
+            && let Ok(n) = suffix.parse::<u64>()
+            && n > highest
+        {
+            highest = n;
+            newest = tag;
+        }
+    }
+    Some(newest)
+}
+
+fn entry_tag(entry: &str) -> Option<&str> {
     let prefix = format!("href=\"{REPOSITORY}/releases/tag/");
     let tag = entry.split_once(prefix.as_str())?.1.split_once('"')?.0;
     (tag.starts_with('v')
@@ -441,6 +467,21 @@ mod tests {
         assert_eq!(feed_tag(&feed.replace("qiphon", "other")), None);
         assert_eq!(feed_tag(&feed.replace("v0.1", "v../x")), None);
         assert_eq!(feed_tag("<html>login</html>"), None);
+    }
+
+    #[test]
+    fn preview_feed_uses_numeric_order_within_a_release_series() {
+        fn entry(tag: &str) -> String {
+            format!(r#"<entry><link href="{REPOSITORY}/releases/tag/{tag}"/></entry>"#)
+        }
+        let old = entry("v1.0.0-preview.99");
+        let new = entry("v1.0.0-preview.104");
+        let other = entry("v0.9.0-preview.999");
+        for feed in [format!("{old}{other}{new}"), format!("{new}{old}")] {
+            assert_eq!(feed_tag(&feed), Some("v1.0.0-preview.104"));
+        }
+        let stable = entry("v1.0.0");
+        assert_eq!(feed_tag(&format!("{stable}{new}")), Some("v1.0.0"));
     }
 
     fn release(build: u64) -> Release {

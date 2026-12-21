@@ -25,6 +25,7 @@ beforeEach(() => {
     baidu_auth_status: idle,
     backup_permissions: null, supports_file_backup: true,
     check_update: null, browser_downloads: [], lan_status: null, lan_history: [],
+    lan_messages: [],
     lan_sharing_status: { enabled: false, devices: [], connections: [], clipboard: null },
     list_file_backups: { files: [], has_more: false },
     backup_configuration: "/apps/AutoBackup/config.json",
@@ -287,7 +288,7 @@ it("局域网保存用户名、发现设备并配对", async () => {
 it("向指定设备分享图片、文件和剪贴板，关闭共享", async () => {
   Object.assign(responses.lan_sharing_status, { enabled: true, connections: [peer] });
   const view = await render(Sharing);
-  await click(view, "选择");
+  await click(view, "聊天与共享");
   for (const images of [true, false]) {
     await click(view, images ? "共享图片" : "共享文件");
     expect(invoke).toHaveBeenCalledWith("lan_sharing_files", { link: peer.link, images });
@@ -1514,7 +1515,7 @@ it("短暂掉线显示重连，单独断开不关闭其他设备", async () => {
   responses.lan_sharing_disconnect = () => { responses.lan_sharing_status.connections = [other]; };
   const view = await render(Sharing);
   expect(view.text()).toContain("正在重连");
-  await click(view,"选择");
+  await click(view, "聊天与共享");
   await click(view,"断开");
   expect(invoke).toHaveBeenCalledWith("lan_sharing_disconnect",{link:peer.link});
   expect(view.text()).toContain("平板");
