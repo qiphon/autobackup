@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
-import { Monitor, ScreenShare, X } from "@lucide/vue";
-import { onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { ExternalLink, Monitor, ScreenShare, X } from "@lucide/vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
 type Peer = { name: string; link: string };
 type View = { name: string; image: string; state: string; timer?: ReturnType<typeof setTimeout> };
-const props = defineProps<{ peers: Peer[] }>();
+const props = defineProps<{ peers: Peer[]; standalone?: boolean }>();
+const connected = ref<Peer[]>([]);
+const devices = computed(() => props.standalone ? connected.value : props.peers);
+const opening = ref(false);
+let disposed = false;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 const platform = ref("");
 const views = reactive(new Map<string, View>());
 const sending = ref<Peer>();
@@ -14,6 +19,33 @@ const problem = ref("");
 let stream: MediaStream | undefined;
 let generation = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
+
+async function openViewer() {
+  if (opening.value) return;
+  opening.value = true;
+  problem.value = "";
+  try {
+    await invoke("open_cast_window", { links: [...views.keys()] });
+  } catch {
+    problem.value = "无法打开独立窗口，请重试。";
+  } finally {
+    opening.value = false;
+  }
+}
+
+async function refreshViewer() {
+  try {
+    const [peers, requested] = await invoke<[Peer[], string[]]>("cast_window_peers");
+    if (disposed) return;
+    connected.value = peers;
+    problem.value = "";
+    for (const peer of peers) if (requested.includes(peer.link)) watchPeer(peer);
+  } catch {
+    connected.value = [];
+    problem.value = "连接状态读取失败，正在重试…";
+  }
+  if (!disposed) refreshTimer = setTimeout(refreshViewer, 1000);
+}
 
 function closeView(link: string) {
   clearTimeout(views.get(link)?.timer);
@@ -103,33 +135,41 @@ async function start(peer: Peer) {
   }
 }
 
-watch(() => props.peers, peers => {
+watch(devices, peers => {
   const links = new Set(peers.map(p => p.link));
   for (const link of views.keys()) if (!links.has(link)) closeView(link);
   if (sending.value && !links.has(sending.value.link)) void stop();
 });
 onMounted(async () => {
+  if (props.standalone) return refreshViewer();
   try { platform.value = await invoke<string>("screen_platform"); }
   catch { problem.value = "当前版本不支持发起投屏。"; }
 });
 onUnmounted(() => {
+  disposed = true;
+  clearTimeout(refreshTimer);
   for (const link of views.keys()) closeView(link);
   void stop();
 });
 </script>
 
 <template>
-  <section class="casting" aria-label="局域网投屏">
-    <h3><ScreenShare :size="18" /> 屏幕投送</h3>
-    <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
+  <section class="casting" :class="{ standalone }" aria-label="局域网投屏">
+    <h3><ScreenShare :size="18" /> 屏幕投送
+      <button v-if="!standalone && ['windows', 'macos', 'linux'].includes(platform)" :disabled="opening" @click="openViewer">
+        <ExternalLink :size="16" />独立窗口打开
+      </button>
+    </h3>
+    <p v-if="standalone && !devices.length && !problem" role="status">请在主窗口的局域网互传中连接设备。</p>
+    <small v-if="!standalone">只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
     <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
     <div v-if="sending" class="live" role="status">
       <span>{{ pending ? "等待授权" : "正在投屏" }} · {{ sending.name }}</span>
       <button @click="stop">停止投屏</button>
     </div>
-    <div v-for="peer in peers" :key="peer.link" class="controls">
+    <div v-for="peer in devices" :key="peer.link" class="controls">
       <strong>{{ peer.name }}</strong>
-      <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
+      <button v-if="!standalone" :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
       <button :aria-pressed="views.has(peer.link)" @click="views.has(peer.link) ? closeView(peer.link) : watchPeer(peer)">
         <Monitor :size="16" />{{ views.has(peer.link) ? "停止观看" : "观看投屏" }}
       </button>
@@ -157,4 +197,7 @@ figure { min-width: 0; margin: 0; background: var(--muted); border-radius: var(-
 figcaption { justify-content: space-between; padding: 6px 10px; overflow-wrap: anywhere; }
 figure p { padding: 20px; text-align: center; }
 img { display: block; width: 100%; max-height: 55vh; object-fit: contain; background: black; }
+h3 button { margin-left: auto; }
+.standalone { padding: var(--space); border: 0; }
+.standalone img { max-height: calc(100dvh - 200px); min-height: 100px; }
 </style>

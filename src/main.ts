@@ -4,13 +4,19 @@ import { createApp } from "vue";
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.vue";
+import ScreenCast from "./ScreenCast.vue";
 
 record("startup");
 window.addEventListener("error", () => record("frontend", "error"));
 window.addEventListener("unhandledrejection", () => record("frontend", "error"));
-createApp(App).mount("#app");
+const viewer = "__TAURI_INTERNALS__" in window && getCurrentWindow().label === "cast-viewer";
+if (viewer) {
+  createApp(ScreenCast, { standalone: true, peers: [] }).mount("#app");
+} else {
+  createApp(App).mount("#app");
+}
 
-if ("__TAURI_INTERNALS__" in window) {
+if (!viewer && "__TAURI_INTERNALS__" in window) {
   const requestExit = () => window.dispatchEvent(new Event("autobackup-exit"));
   void onBackButtonPress(() => {
     if (window.dispatchEvent(new Event("autobackup-back", { cancelable: true }))) requestExit();

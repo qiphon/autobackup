@@ -32,6 +32,8 @@ fn supports_mac_folder_backup() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.manage(cast::Viewer::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_autobackup_permissions::init());
     builder
@@ -112,6 +114,10 @@ pub fn run() {
             lan_sharing::lan_sharing_disconnect,
             lan_sharing::lan_scan_pair,
             lan_sharing::lan_sharing_clipboard,
+            #[cfg(desktop)]
+            cast::open_cast_window,
+            #[cfg(desktop)]
+            cast::cast_window_peers,
             cast::screen_platform,
             cast::screen_start,
             cast::screen_stop,

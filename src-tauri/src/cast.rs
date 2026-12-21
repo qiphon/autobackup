@@ -147,3 +147,57 @@ mod tests {
 
 #[tauri::command]
 pub fn screen_platform() -> &'static str { std::env::consts::OS }
+
+// Only the desktop viewer consumes these one-shot watch requests.
+#[cfg(desktop)]
+#[derive(Default)]
+pub struct Viewer(Mutex<Vec<String>>);
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn open_cast_window(
+    window: tauri::WebviewWindow,
+    viewer: tauri::State<'_, Viewer>,
+    links: Vec<String>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请从主窗口打开投屏。".into());
+    }
+    let mut pending = viewer.0.lock().await;
+    let app = window.app_handle();
+    if let Some(existing) = app.get_webview_window("cast-viewer") {
+        existing.unminimize().map_err(|e| e.to_string())?;
+        existing.set_focus().map_err(|e| e.to_string())?;
+    } else {
+        tauri::WebviewWindowBuilder::new(app, "cast-viewer", tauri::WebviewUrl::App("index.html".into()))
+            .title("投屏 · AutoBackup")
+            .inner_size(960.0, 640.0)
+            .min_inner_size(360.0, 300.0)
+            .build()
+            .map_err(|e| e.to_string())?;
+        pending.clear();
+    }
+    for link in links {
+        if !pending.contains(&link) {
+            pending.push(link);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn cast_window_peers(
+    window: tauri::WebviewWindow,
+    viewer: tauri::State<'_, Viewer>,
+) -> Result<(Vec<autobackup_lan::sharing::Connection>, Vec<String>), String> {
+    if window.label() != "cast-viewer" {
+        return Err("仅投屏窗口可读取。".into());
+    }
+    let peers = match shared(window.app_handle()).await {
+        Ok(sharing) => sharing.connections().await,
+        Err(_) => Vec::new(),
+    };
+    let requested = std::mem::take(&mut *viewer.0.lock().await);
+    Ok((peers, requested))
+}
