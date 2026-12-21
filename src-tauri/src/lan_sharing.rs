@@ -25,6 +25,8 @@ pub struct Nearby(Mutex<Option<Active>>);
 
 #[derive(Default, Serialize)]
 pub struct Snapshot {
+    browser_code: Option<String>,
+    browser_entries: Vec<autobackup_lan::room::Entry>,
     interfaces: Vec<network::Interface>,
     network_changed: bool,
     enabled: bool,
@@ -230,6 +232,8 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         enabled: true,
         name,
         pin: Some(sharing.pin().await),
+        browser_code: Some(sharing.room.code.clone()),
+        browser_entries: sharing.room.list().await,
         address: Some(active.address.clone()),
         known,
         scanner: cfg!(mobile),
@@ -372,4 +376,14 @@ pub async fn lan_messages(app: AppHandle, link: String) -> Result<Vec<autobackup
 #[tauri::command]
 pub async fn lan_send_message(app: AppHandle, link: String, text: String) -> Result<(),String> {
     shared(&app).await?.send_message(&link,text).await
+}
+
+#[tauri::command]
+pub async fn browser_room(app: AppHandle, text: Option<String>) -> Result<(), String> {
+    let sharing = shared(&app).await?;
+    if let Some(text) = text {
+        return sharing.room.add("本机".into(), text, None).await.map_err(|(_, msg)| msg.to_owned());
+    }
+    app.opener().open_url(format!("http://{}/", sharing.browser_address()), None::<&str>)
+        .map_err(|_| "请在浏览器中打开上方地址。".to_owned())
 }

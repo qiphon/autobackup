@@ -3,6 +3,7 @@ pub mod beacon;
 pub mod discovery;
 pub mod network;
 pub mod sharing;
+pub mod room;
 
 use axum::{
     Router,
@@ -125,6 +126,10 @@ impl Drop for Session {
 
 fn receiver_routes(receiver: Receiver) -> Router {
     Router::new()
+        .route("/", get(room::page))
+        .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
+        .route("/room/upload/{name}", put(room::upload))
+        .route("/room/download/{id}", post(room::download_file).layer(DefaultBodyLimit::max(256)))
         .route(
             "/pair",
             post(sharing::pair).layer(DefaultBodyLimit::max(2048)),
@@ -216,6 +221,10 @@ async fn receive(
     request: Request,
 ) -> Result<StatusCode, HttpError> {
     authorize_data(&receiver, &token).await?;
+    save_upload(&receiver, name, request).await.map(|_| StatusCode::CREATED)
+}
+
+async fn save_upload(receiver: &Receiver, name: String, request: Request) -> Result<Record, HttpError> {
     let _slot = receiver
         .slots
         .try_acquire()
@@ -246,11 +255,11 @@ async fn receive(
         .await
         .map_err(write_failed)?;
     fs::create_dir(&pending).await.map_err(write_failed)?;
-    let result = store(&receiver, &pending, &record, request.into_body()).await;
+    let result = store(receiver, &pending, &record, request.into_body()).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&pending).await;
     }
-    result.map(|()| StatusCode::CREATED)
+    result.map(|()| record)
 }
 
 fn safe_name(name: &str) -> Option<String> {

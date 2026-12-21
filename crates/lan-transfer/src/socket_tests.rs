@@ -198,3 +198,41 @@ async fn sharing_falls_back_when_the_routed_port_is_busy() {
         .unwrap();
     assert_eq!(invite_url(&next.url).unwrap().port(), Some(45873));
 }
+
+#[tokio::test]
+async fn browser_room_requires_code_and_scopes_files_to_this_session() {
+    let fixture = Fixture::new();
+    let (session, _) = fixture.device(4).await;
+    let sharing = session.sharing.as_ref().unwrap();
+    let base = format!("http://{}", sharing.browser_address());
+    let code = sharing.room.code.clone();
+    let http = reqwest::Client::builder().no_proxy()
+        .local_address(std::net::IpAddr::V4(Ipv4Addr::new(127, 77, 4, 2)))
+        .timeout(Duration::from_secs(5)).build().unwrap();
+    let page = http.get(&base).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("局域网互传") && !page.contains(&code));
+    let events = format!("{base}/room/events");
+    let upload = format!("{base}/room/upload/test.txt");
+    let key = "x-room-code";
+    assert_eq!(http.get(&events).send().await.unwrap().status(), 401);
+    assert_eq!(http.put(&upload).header(key, "wrong").body("bad").send().await.unwrap().status(), 401);
+    assert_eq!(http.post(&events).header(key, code.as_str()).header("origin", "http://other.invalid")
+        .body("bad").send().await.unwrap().status(), 403);
+    assert_eq!(http.post(&events).header(key, code.as_str()).body("hello").send().await.unwrap().status(), 201);
+    sharing.room.add("本机".into(), "reply".into(), None).await.unwrap();
+    assert_eq!(http.put(&upload).header(key, code.as_str()).body("contents").send().await.unwrap().status(), 201);
+    let rows: serde_json::Value = http.get(&events).header(key, code.as_str()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rows[0]["text"], "hello");
+    assert_eq!(rows[1]["text"], "reply");
+    let id = rows[2]["file"]["id"].as_str().unwrap();
+    let download = |base: &str, code: &str| http.post(format!("{base}/room/download/{id}"))
+        .header("content-type", "application/x-www-form-urlencoded").body(format!("code={code}"));
+    assert_eq!(download(&base, "wrong").send().await.unwrap().status(), 401);
+    assert_eq!(download(&base, &code).send().await.unwrap().text().await.unwrap(), "contents");
+    drop(session);
+    let (next, _) = fixture.device(4).await;
+    let active = next.sharing.as_ref().unwrap();
+    let next_base = format!("http://{}", active.browser_address());
+    assert_eq!(download(&next_base, &code).send().await.unwrap().status(), 401);
+    assert_eq!(download(&next_base, &active.room.code).send().await.unwrap().status(), 404);
+}

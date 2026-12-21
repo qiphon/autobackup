@@ -100,6 +100,7 @@ struct Peer {
 type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
 
 pub struct Sharing {
+    pub room: crate::room::Room,
     on_pair: std::sync::OnceLock<OnPair>,
     http: std::sync::OnceLock<reqwest::Client>,
     pairing: Mutex<Pairing>,
@@ -116,12 +117,17 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Sharing {
+    pub fn browser_address(&self) -> &str {
+        self.own.link.trim_start_matches("http://").split('/').next().unwrap_or_default()
+    }
+
     pub fn on_pair(&self, handler: impl Fn(&Connection) + Send + Sync + 'static) {
         let _ = self.on_pair.set(Box::new(handler));
     }
 
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
+            room: Default::default(),
             on_pair: Default::default(),
             http: std::sync::OnceLock::new(),
             pairing: Mutex::new(Pairing::new()),

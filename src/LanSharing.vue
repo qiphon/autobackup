@@ -12,6 +12,8 @@ type Known = { name: string; ip: string };
 type Device = { name: string; ip: string; port: number };
 type Connection = { name: string; link: string };
 type Snapshot = {
+  browser_code?: string;
+  browser_entries?: {sender:string; text:string; file?: {name:string; bytes:number} | null}[];
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
@@ -163,6 +165,16 @@ function toggle() {
   });
 }
 
+const browserText = ref("");
+function browserRoom(send: boolean) {
+  const value = browserText.value.trim();
+  if (send && !value) return;
+  void run(async () => {
+    await invoke("browser_room", { text: send ? value : null });
+    if (send) browserText.value = "";
+  });
+}
+
 function connect() {
   void run(async () => {
     const target = manual.value ? manualEndpoint(address.value) : device.value;
@@ -255,6 +267,22 @@ onUnmounted(() => clearInterval(timer));
       <div class="local-endpoint">
         <strong>本机地址</strong><code>{{ snapshot.address }}</code>
       </div>
+      <details v-if="snapshot.browser_code" class="browser-room">
+        <summary>浏览器互传 · {{ snapshot.browser_entries?.length || 0 }} 条记录</summary>
+        <p>其他设备用浏览器打开 <code>http://{{ snapshot.address }}/</code></p>
+        <p>浏览器访问码 <code>{{ snapshot.browser_code }}</code></p>
+        <small>仅限可信内网，HTTP 未加密。持码者可查看最近 100 条消息和文件。关闭共享后访问码失效，已接收文件保留。</small>
+        <button type="button" :disabled="busy" @click="browserRoom(false)">打开网页收发文件</button>
+        <div class="room-feed">
+          <p v-for="(entry, i) in snapshot.browser_entries?.slice().reverse()" :key="i">
+            <small>{{ entry.sender }}</small> {{ entry.file ? "文件 · " : "" }}{{ entry.text }}
+          </p>
+        </div>
+        <form class="controls" @submit.prevent="browserRoom(true)">
+          <input v-model="browserText" aria-label="浏览器房间消息" placeholder="发送给房间内所有人" maxlength="4096" :disabled="busy" />
+          <button :disabled="busy || !browserText.trim()">发送消息</button>
+        </form>
+      </details>
       <small>只需一端发起连接，输入另一端显示的配对码。成功后自动换码，请勿公开。</small>
       <output class="pair-code" aria-label="本机配对码">{{ snapshot.pin }}</output>
       <div class="controls connect-actions">
@@ -338,6 +366,12 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
+.browser-room { border-block: 1px solid var(--border); padding-block: 10px; overflow-wrap: anywhere; }
+.browser-room summary { cursor: pointer; font-weight: 600; }
+.browser-room > * + * { display: block; margin-top: 10px; }
+.browser-room > form.controls { display: flex; }
+.room-feed { max-height: 30vh; overflow: auto; white-space: pre-wrap; }
+.room-feed p { padding: 6px 0; }
 .sharing-head, .controls, li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .sharing-head, li { justify-content: space-between; }
 .sharing-head span { font-size: 13px; color: var(--muted-foreground); }

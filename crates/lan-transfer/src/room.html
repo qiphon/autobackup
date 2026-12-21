@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoBackup · 局域网互传</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:24px 16px;max-width:680px;background:#101113;color:#fafafa;font:16px/1.5 system-ui}h1{font-size:22px}small,p{color:#b5bec5}form{display:flex;gap:8px;margin:12px 0}input,button{font:inherit;border-radius:12px;padding:10px;border:1px solid #42464b;background:#1b1e21;color:inherit}input{min-width:0;flex:1}button{cursor:pointer;background:#84dfc1;color:#09251c;font-weight:600}article{padding:10px 0;border-bottom:1px solid #34383c;overflow-wrap:anywhere;white-space:pre-wrap}#feed{max-height:50vh;overflow:auto}article button{background:transparent;color:#84dfc1;text-align:left;max-width:100%;overflow-wrap:anywhere}button:disabled{opacity:.5}
+</style>
+<h1>局域网互传</h1>
+<small>仅在可信内网使用。房间成员均可查看最近 100 条消息和文件，传输未经加密。</small>
+<form id="login"><input aria-label="浏览器访问码" placeholder="输入设备上的浏览器访问码" required maxlength="12" autocomplete="off" type="password"><button>连接</button></form>
+<main hidden>
+<div id="feed" aria-live="polite"></div>
+<form id="chat"><input placeholder="输入消息" aria-label="消息" required maxlength="4096"><button>发送</button></form>
+<form id="upload"><input aria-label="选择文件" type="file" multiple required><button>发送文件</button></form>
+<button id="leave">退出房间</button>
+</main>
+<p role="status"></p>
+<script>
+const $=s=>document.querySelector(s), login=$('#login'), main=$('main'), feed=$('#feed'), statusLine=$('p'), chat=$('#chat'), upload=$('#upload');
+let code='', last='', timer, busy=false;
+async function request(path,options={}){
+ const res=await fetch('/room/'+path,{...options,cache:'no-store',headers:{'X-Room-Code':code},redirect:'error'});
+ if(!res.ok){if(res.status===401) leave();throw Error(await res.text())}
+ return res;
+}
+function leave(){
+ clearTimeout(timer); code=last=''; feed.replaceChildren(); main.hidden=true; login.hidden=false; login.reset(); chat.reset();upload.reset();statusLine.textContent='';
+}
+function download(file){
+ const form=document.createElement('form'),input=document.createElement('input');
+ form.method='post';form.action='/room/download/'+encodeURIComponent(file.id);
+ input.type='hidden';input.name='code';input.value=code;form.append(input);document.body.append(form);form.submit();form.remove();
+}
+function render(rows){
+ const data=JSON.stringify(rows);if(data===last)return;last=data;
+ const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<40;
+ feed.replaceChildren();
+ for(const item of rows){
+  const row=document.createElement('article'),who=document.createElement('small');
+  who.textContent=item.sender;row.append(who,document.createElement('br'));
+  if(item.file){
+   const btn=document.createElement('button');btn.textContent='下载 '+item.file.name+' · '+item.file.bytes+' B';
+   btn.onclick=()=>download(item.file);row.append(btn);
+  }else row.append(document.createTextNode(item.text));
+  feed.append(row);
+ }
+ if(bottom)feed.scrollTop=feed.scrollHeight;
+}
+async function poll(){
+ const session=code;
+ try{
+  const rows=await (await request('events',{signal:AbortSignal.timeout(8000)})).json();
+  if(session!==code)return;
+  login.hidden=true;main.hidden=false;render(rows);
+  if(statusLine.textContent==='连接中断，正在重试…')statusLine.textContent='';
+ }catch(e){statusLine.textContent=main.hidden?e.message:'连接中断，正在重试…'}
+ if(code && !main.hidden && session===code)timer=setTimeout(poll,1500);
+}
+login.onsubmit=async e=>{e.preventDefault();statusLine.textContent='';code=login.elements[0].value.trim().toLowerCase();login.elements[1].disabled=true;try{await poll()}finally{login.elements[1].disabled=false}};
+$('#leave').onclick=leave;
+for(const form of [chat,upload])form.onsubmit=async e=>{
+ e.preventDefault();if(busy)return;busy=true;
+ const field=form.elements[0];field.disabled=true;form.elements[1].disabled=true;$('#leave').disabled=true;
+ try{
+  if(form===chat)await request('events',{method:'POST',body:field.value});
+  else for(const file of Array.from(field.files)){
+   statusLine.textContent='发送中 · '+file.name;
+   await request('upload/'+encodeURIComponent(file.name),{method:'PUT',body:file});
+  }
+  form.reset();statusLine.textContent='已发送';
+ }catch(err){statusLine.textContent='发送失败 · '+err.message}
+ finally{busy=false;field.disabled=false;form.elements[1].disabled=false;$('#leave').disabled=false}
+};
+</script></html>

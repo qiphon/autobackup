@@ -113,6 +113,7 @@ pub fn run() {
             known_devices::lan_resume,
             known_devices::restore_lan_devices,
             known_devices::forget_lan_device,
+            lan_sharing::browser_room,
             lan_sharing::lan_sharing_start,
             lan_sharing::lan_sharing_stop,
             lan_sharing::lan_sharing_status,
