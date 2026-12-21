@@ -1,0 +1,595 @@
+use crate::browser_download::{allowed_url, download};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager, State};
+use url::Url;
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct DownloadRequest {
+    url: Url,
+    name: Option<String>,
+    cookie: Option<String>,
+    user_agent: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Download {
+    id: String,
+    name: String,
+    status: &'static str,
+    detail: String,
+    received: u64,
+    total: Option<u64>,
+    #[serde(skip)]
+    request: Option<Arc<DownloadRequest>>,
+    #[serde(skip)]
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+pub struct BrowserDownloads {
+    records: Arc<Mutex<Vec<Download>>>,
+    #[cfg(mobile)]
+    channel: std::sync::OnceLock<tauri::ipc::Channel<serde_json::Value>>,
+}
+
+#[tauri::command]
+pub fn browser_downloads(downloads: State<'_, BrowserDownloads>) -> Vec<Download> {
+    downloads
+        .records
+        .lock()
+        .map(|items| items.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn cancel_browser_download(downloads: State<'_, BrowserDownloads>, id: String) -> Result<(), String> {
+    let mut items = downloads.records.lock().map_err(|_| "无法读取下载记录。")?;
+    if let Some(task) = items.iter_mut().find(|item| item.id == id && item.status == "downloading") {
+        task.cancel.send_replace(true);
+        task.status = "cancelled";
+    }
+    Ok(())
+}
+
+#[cfg(mobile)]
+fn show_progress(app: AppHandle, id: String) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let items = browser_downloads(app.state::<BrowserDownloads>());
+            let Some(task) = items.iter().find(|item| item.id == id) else {
+                break;
+            };
+            let active = matches!(task.status, "downloading" | "saving");
+            let mut lines = Vec::new();
+            let mut badge = String::new();
+            for item in items.iter().filter(|item| matches!(item.status, "downloading" | "saving")) {
+                let size = format!("{:.1} MB", item.received as f64 / 1048576.0);
+                let label = match item.total {
+                    _ if item.status == "saving" => "保存中".into(),
+                    Some(n) if item.received >= n => "保存中".into(),
+                    Some(n) => format!("{}%", item.received.saturating_mul(100) / n),
+                    None => "下载中".into(),
+                };
+                if badge.is_empty() {
+                    badge = label.clone();
+                }
+                lines.push(format!("{} · {} · {}", item.name, label, size));
+            }
+            let notice = if active {
+                String::new()
+            } else if task.status == "cancelled" {
+                format!("已中断 · {}", task.name)
+            } else if task.status == "saved" {
+                format!("已保存 · {}", task.name)
+            } else {
+                format!("下载失败 · {}", task.detail)
+            };
+            let _: Result<serde_json::Value, _> = tauri_plugin_autobackup_permissions::handle(&app)
+                .run_mobile_plugin_async(
+                    "browserProgress",
+                    serde_json::json!({
+                        "badge":badge, "summary":lines.join("\n"), "notice":notice
+                    }),
+                )
+                .await;
+            if !active {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    });
+}
+
+fn queue_download(
+    app: AppHandle,
+    url: Url,
+    name: Option<String>,
+    cookie: Option<String>,
+    user_agent: Option<String>,
+) {
+    let records = Arc::clone(&app.state::<BrowserDownloads>().records);
+    let request = Arc::new(DownloadRequest { url: url.clone(), name: name.clone(), cookie, user_agent });
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    let id = Uuid::new_v4().to_string();
+    {
+        let Ok(mut items) = records.lock() else {
+            return;
+        };
+        items.insert(
+            0,
+            Download {
+                id: id.clone(),
+                name: name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        url.path_segments()?
+                            .next_back()
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "网页文件".into()),
+                status: "downloading",
+                detail: String::new(),
+                received: 0,
+                total: None,
+                cancel,
+                request: Some(request.clone()),
+            },
+        );
+        let at_capacity = items
+            .iter()
+            .filter(|item| matches!(item.status, "downloading" | "saving"))
+            .count()
+            > 2;
+        if at_capacity {
+            items[0].status = "failed";
+            items[0].detail = "同时最多下载两个文件，请等当前下载完成后重试。".into();
+        }
+        if items.len() > 30
+            && let Some(index) = items.iter().rposition(|item| !matches!(item.status, "downloading" | "saving"))
+        {
+            items.remove(index);
+        }
+        #[cfg(mobile)]
+        show_progress(app.clone(), id.clone());
+        if at_capacity {
+            return;
+        }
+    }
+    start_transfer(app, id, request, signal);
+}
+
+#[tauri::command]
+pub fn retry_browser_download(app: AppHandle, id: String) -> Result<(), String> {
+    let downloads = app.state::<BrowserDownloads>();
+    let mut items = downloads.records.lock().map_err(|_| "无法读取下载记录。")?;
+    let (id, request, signal) = prepare_retry(&mut items, &id)?;
+    drop(items);
+    #[cfg(mobile)]
+    show_progress(app.clone(), id.clone());
+    start_transfer(app, id, request, signal);
+    Ok(())
+}
+
+fn prepare_retry(items: &mut [Download], id: &str)
+    -> Result<(String, Arc<DownloadRequest>, tokio::sync::watch::Receiver<bool>), String>
+{
+    if items.iter().filter(|item| matches!(item.status, "downloading" | "saving")).count() >= 2 {
+        return Err("同时最多下载两个文件，请稍后重试。".into());
+    }
+    let task = items.iter_mut().find(|item| item.id == id)
+        .ok_or("下载记录已失效，请重新打开网页下载。")?;
+    if !matches!(task.status, "failed" | "cancelled") {
+        return Err("该任务无法重试。".into());
+    }
+    let request = task.request.clone().ok_or("请重新打开网页下载。")?;
+    // A fresh ID prevents late progress or completion from the old attempt.
+    task.id = Uuid::new_v4().to_string();
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    task.cancel = cancel;
+    task.status = "downloading";
+    task.detail.clear();
+    task.received = 0;
+    task.total = None;
+    Ok((task.id.clone(), request, signal))
+}
+
+fn start_transfer(
+    app: AppHandle,
+    id: String,
+    request: Arc<DownloadRequest>,
+    signal: tokio::sync::watch::Receiver<bool>,
+) {
+    let records = Arc::clone(&app.state::<BrowserDownloads>().records);
+    tauri::async_runtime::spawn(async move {
+        let tracking = records.clone();
+        let key = id.clone();
+        let report = move |bytes: u64, total: Option<u64>| {
+            if let Ok(mut items) = tracking.lock()
+                && let Some(item) = items.iter_mut().find(|item| item.id == key && item.status == "downloading")
+            {
+                item.total = total;
+                item.received = if bytes == 0 { 0 } else { item.received + bytes };
+            }
+        };
+        let saving = records.clone();
+        let save_id = id.clone();
+        let begin_save = move || {
+            let mut items = saving.lock().map_err(|_| "无法读取下载记录。")?;
+            let task = items.iter_mut().find(|item| item.id == save_id && item.status == "downloading")
+                .ok_or("下载已中断。")?;
+            task.status = "saving";
+            Ok::<(), &'static str>(())
+        };
+        let result = save_download(&app, request, report, signal, begin_save).await;
+        if let Ok(mut items) = records.lock() {
+            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                if item.status == "cancelled" { return; }
+                match result {
+                    Ok((name, location)) => {
+                        item.name = name;
+                        item.status = "saved";
+                        item.request = None;
+                        item.detail = location;
+                    }
+                    Err(error) => {
+                        item.status = "failed";
+                        item.detail = error;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn save_download(
+    app: &AppHandle,
+    request: Arc<DownloadRequest>,
+    report: impl Fn(u64, Option<u64>) + Sync + Send + 'static,
+    signal: tokio::sync::watch::Receiver<bool>,
+    begin_save: impl FnOnce() -> Result<(), &'static str> + Send + 'static,
+) -> Result<(String, String), String> {
+    #[cfg(mobile)]
+    let directory = app.path().app_cache_dir();
+    #[cfg(not(mobile))]
+    let directory = app.path().download_dir();
+    let directory = directory.map_err(|_| "无法定位下载目录。")?;
+    let staged = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        std::fs::create_dir_all(&directory).map_err(|_| "无法创建下载目录。")?;
+        let DownloadRequest { url, name, cookie, user_agent } = (*request).clone();
+        let (file, name) = download(url, name, cookie, user_agent, &directory, &report, signal)?;
+        begin_save()?;
+        #[cfg(mobile)]
+        return Ok((file, name));
+        #[cfg(not(mobile))]
+        {
+            let mut file = file;
+            for index in 0..1000 {
+                let candidate = if index == 0 {
+                    name.clone()
+                } else {
+                    format!("{index}-{name}")
+                };
+                let path = directory.join(&candidate);
+                match file.persist_noclobber(&path) {
+                    Ok(_) => return Ok((candidate, path.display().to_string())),
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        file = error.file
+                    }
+                    Err(_) => return Err("无法保存到下载目录。".into()),
+                }
+            }
+            Err("下载目录中有太多同名文件。".into())
+        }
+    })
+    .await
+    .map_err(|_| "下载任务意外中止。")??;
+    #[cfg(mobile)]
+    {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            location: String,
+            name: Option<String>,
+        }
+        let (file, name) = staged;
+        let saved: Saved = tauri_plugin_autobackup_permissions::handle(app)
+            .run_mobile_plugin_async(
+                "saveBrowserDownload",
+                serde_json::json!({ "path": file.path(), "name": name }),
+            )
+            .await
+            .map_err(|_| "无法保存到系统下载目录。")?;
+        Ok((saved.name.unwrap_or(name), saved.location))
+    }
+    #[cfg(not(mobile))]
+    Ok(staged)
+}
+
+#[tauri::command]
+pub async fn open_browser(
+    app: AppHandle,
+    address: String,
+    user_agent: Option<String>,
+) -> Result<(), String> {
+    if let Some(agent) = &user_agent
+        && (agent.trim().is_empty() || agent.len() > 512
+            || !agent.bytes().all(|b| (32..=126).contains(&b)))
+    {
+        return Err("无效的浏览器 UA。".into());
+    }
+    let address = address.trim();
+    let value = if address.contains("://") {
+        address.to_owned()
+    } else {
+        format!("https://{address}")
+    };
+    let url = Url::parse(&value)
+        .ok()
+        .filter(allowed_url)
+        .ok_or("请输入有效的 HTTP 或 HTTPS 网址。")?;
+    #[cfg(mobile)]
+    {
+        #[derive(serde::Deserialize)]
+        struct Request {
+            url: String,
+            name: Option<String>,
+            cookie: Option<String>,
+            user_agent: Option<String>,
+        }
+        let downloads = app.state::<BrowserDownloads>();
+        let channel = downloads.channel.get_or_init(|| {
+            let handle = app.clone();
+            tauri::ipc::Channel::new(move |message| {
+                if let Ok(request) = message.deserialize::<Request>()
+                    && let Ok(url) = Url::parse(&request.url)
+                {
+                    queue_download(
+                        handle.clone(),
+                        url,
+                        request.name,
+                        request.cookie,
+                        request.user_agent,
+                    );
+                }
+                Ok(())
+            })
+        });
+        let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async(
+                "openBrowser",
+                serde_json::json!({ "url": url.as_str(), "downloads": channel, "userAgent": user_agent }),
+            )
+            .await
+            .map_err(|_| "无法打开应用内浏览器。")?;
+    }
+    #[cfg(not(mobile))]
+    {
+        use tauri::{
+            WebviewUrl, WebviewWindowBuilder,
+            webview::{DownloadEvent, NewWindowResponse},
+        };
+        // User-Agent is fixed at WebView creation. Reuse only matching windows.
+        use sha2::{Digest, Sha256};
+        let label = match &user_agent {
+            Some(agent) => format!("browser-{:x}", Sha256::digest(agent.as_bytes())),
+            None => "browser".to_owned(),
+        };
+        if let Some(browser) = app.get_webview_window(&label) {
+            browser.navigate(url).map_err(|_| "无法打开网页。")?;
+            browser.set_focus().map_err(|_| "无法切换到浏览器。")?;
+            return Ok(());
+        }
+        let owner = app.clone();
+        let mut builder = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::External(url));
+        if let Some(agent) = &user_agent {
+            builder = builder.user_agent(agent);
+        }
+        builder
+            .title("AutoBackup 浏览器")
+            .inner_size(1024.0, 720.0)
+            .incognito(true)
+            .initialization_script(include_str!("browser_exit.js"))
+            .on_navigation(move |url| {
+                if url.as_str() == "https://exit.autobackup.invalid/" {
+                    if let Some(browser) = owner.get_webview_window(&label) {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = browser.close();
+                        });
+                    }
+                    return false;
+                }
+                allowed_url(url)
+            })
+            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_download(move |webview, event| {
+                let user_agent = user_agent.clone();
+                if let DownloadEvent::Requested { url, destination } = event {
+                    let app = webview.app_handle().clone();
+                    let name = destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned);
+                    // The download handler runs on the WebView thread. Query cookies afterwards.
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let cookie = webview
+                            .cookies_for_url(url.clone())
+                            .ok()
+                            .map(|cookies| {
+                                cookies
+                                    .iter()
+                                    .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                            .filter(|cookie| !cookie.is_empty());
+                        queue_download(app, url, name, cookie, user_agent);
+                    });
+                    return false;
+                }
+                true
+            })
+            .build()
+            .map_err(|_| "无法创建浏览器窗口。")?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_download_folder(app: AppHandle) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async::<serde_json::Value>("openDownloadFolder", ())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(mobile))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let dir = app
+            .path()
+            .download_dir()
+            .map_err(|_| "无法定位下载目录。")?;
+        std::fs::create_dir_all(&dir).map_err(|_| "无法访问下载目录。")?;
+        app.opener()
+            .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| "无法打开下载目录。")?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct Bookmark {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    pub url: String,
+    pub title: String,
+}
+
+pub fn validate_bookmarks(items: &[Bookmark]) -> Result<(), String> {
+    if items.iter().any(|b| b.title.chars().count() > 120 || b.category.chars().count() > 32 ||
+        !Url::parse(&b.url).ok().is_some_and(|url| allowed_url(&url))) {
+        return Err("书签包含无效网址或标题。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn browser_bookmarks(
+    app: AppHandle, action: String, address: String, title: String, imported: Vec<Bookmark>, category: Option<String>,
+) -> Result<Option<Vec<Bookmark>>, String> {
+    #[cfg(mobile)]
+    {
+        if !matches!(action.as_str(), "list" | "add" | "rename" | "remove" | "merge")
+            || (matches!(action.as_str(), "add" | "rename")
+                && !Url::parse(&address).ok().is_some_and(|url| allowed_url(&url))) {
+            return Err("无效的书签网址。".into());
+        }
+        let category = category.unwrap_or_default();
+        if category.chars().count() > 32 { return Err("分类名称过长。".into()); }
+        validate_bookmarks(&imported)?;
+        #[derive(serde::Deserialize)]
+        struct Bookmarks { items: Vec<Bookmark> }
+        let data: Bookmarks = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async("browserBookmarks", serde_json::json!({
+                "action":action,"category":category,"address":address,"title":title,
+                "imported":serde_json::json!(imported).to_string()
+            }))
+            .await.map_err(|_| "无法读写书签。".to_owned())?;
+        Ok(Some(data.items))
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = (app, action, address, title, imported, category);
+        Ok(None)
+    }
+}
+
+fn document_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")? + 6;
+    if !lower[start..].starts_with('>') && !lower[start..].starts_with(char::is_whitespace) {
+        return None;
+    }
+    let body = &html[start + html[start..].find('>')? + 1..];
+    let text = &body[..body.to_ascii_lowercase().find("</title>")?];
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&#39;", "'").replace("&amp;", "&").chars().take(120).collect())
+}
+
+// Only for explicitly entered addresses. Never send browser cookies or fetch imported URLs.
+#[tauri::command]
+pub async fn bookmark_title(address: String) -> Option<String> {
+    use std::io::Read;
+    let url = Url::parse(&address).ok().filter(allowed_url)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none()).build().ok()?;
+        let response = client.get(url).send().ok()?;
+        if !response.status().is_success() { return None; }
+        let mut head = Vec::new();
+        response.take(128 * 1024).read_to_end(&mut head).ok()?;
+        document_title(&String::from_utf8_lossy(&head))
+    }).await.ok().flatten()
+}
+
+#[test]
+fn extracts_title_and_ignores_incomplete_documents() {
+    assert_eq!(document_title("<TITLE lang='zh'> 文档 &amp; 资料 </TITLE>").as_deref(), Some("文档 & 资料"));
+    assert_eq!(document_title("<title>missing"), None);
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn failed() -> Download {
+        Download {
+            id: "old".into(),
+            name: "a.zip".into(),
+            status: "failed",
+            detail: "network error".into(),
+            received: 42,
+            total: Some(100),
+            request: Some(Arc::new(DownloadRequest {
+                url: Url::parse("https://example.org/a.zip?token=private").unwrap(),
+                name: Some("a.zip".into()),
+                cookie: Some("session=private".into()),
+                user_agent: Some("browser".into()),
+            })),
+            cancel: tokio::sync::watch::channel(true).0,
+        }
+    }
+
+    #[test]
+    fn retry_is_private_and_isolated_from_previous_attempt() {
+        let mut tasks = [failed()];
+        assert!(!serde_json::to_string(&tasks).unwrap().contains("private"));
+        let (id, request, signal) = prepare_retry(&mut tasks, "old").unwrap();
+        assert_ne!(id, "old");
+        assert_eq!(request.cookie.as_deref(), Some("session=private"));
+        assert!(!*signal.borrow());
+        assert_eq!(tasks[0].received, 0);
+        assert_eq!(tasks[0].total, None);
+        assert!(tasks[0].detail.is_empty());
+        assert!(prepare_retry(&mut tasks, "old").is_err());
+        assert!(prepare_retry(&mut tasks, &id).is_err());
+    }
+
+    #[test]
+    fn retry_respects_capacity_and_preserves_failed_record() {
+        let mut tasks = [failed(), failed(), failed()];
+        tasks[1].status = "downloading";
+        tasks[2].status = "saving";
+        assert!(prepare_retry(&mut tasks, "old").is_err());
+        assert_eq!(tasks[0].status, "failed");
+        tasks[2].status = "saved";
+        assert!(prepare_retry(&mut tasks, "old").is_ok());
+    }
+}

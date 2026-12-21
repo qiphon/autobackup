@@ -1,0 +1,317 @@
+<script setup lang="ts">
+import { QrcodeSvg } from "qrcode.vue";
+import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
+import { parseEndpoint, parsePairCode } from "./lanPairing";
+import ScreenCast from "./ScreenCast.vue";
+import { invoke } from "./diagnostics";
+import { nextTick, onMounted, onUnmounted, ref } from "vue";
+
+type Device = { name: string; ip: string; port: number };
+type Connection = { name: string; link: string };
+type Snapshot = {
+  interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
+  enabled: boolean; name: string | null; pin: string | null; devices: Device[];
+  address?: string; scanner?: boolean; reconnecting?: string[];
+  connections: Connection[]; clipboard: string | null; error: string | null;
+};
+
+defineProps<{ syncStatus?: string }>();
+const emit = defineEmits<{ configurationChanged: [] }>();
+const snapshot = ref<Snapshot | null>(null);
+const name = ref("");
+const localIp = ref("");
+const device = ref<Device | null>(null);
+const pin = ref("");
+const manual = ref(false);
+const address = ref("");
+const qrVisible = ref(false);
+let revision = 0;
+const pairingForm = ref<HTMLFormElement | null>(null);
+const peer = ref<Connection | null>(null);
+const text = ref("");
+const busy = ref(false);
+const problem = ref("");
+const notice = ref("");
+let timer: ReturnType<typeof setInterval> | undefined;
+
+function cancelPairing() {
+  device.value = null;
+  manual.value = false;
+  address.value = "";
+  pin.value = "";
+}
+
+function beginPairing(target: Device | null, code = "") {
+  cancelPairing();
+  manual.value = !target;
+  device.value = target;
+  pin.value = code;
+  qrVisible.value = false;
+  problem.value = notice.value = "";
+  void nextTick(() => {
+    if (!code) pairingForm.value?.querySelector("input")?.focus();
+  });
+}
+
+function checkTarget(target: Device) {
+  const local = snapshot.value;
+  if (target.ip + ":" + target.port === local?.address) throw "请选择另一台设备。";
+  if (target.ip === local?.address?.split(":")[0] || local?.interfaces?.some(i => i.ip === target.ip))
+    throw "两端 IP 相同。请在两端关闭共享，选择同一局域网内不同的 Wi-Fi 或有线地址，重新开启共享后再扫码。使用 VPN 时请允许局域网直连。";
+}
+
+function scan() {
+  void run(async () => {
+    const code = await invoke<string>("lan_scan_pair");
+    if (!code) return;
+    cancelPairing();
+    qrVisible.value = false;
+    const scanned = parsePairCode(code);
+    checkTarget(scanned.device);
+    beginPairing(scanned.device, scanned.pin);
+  });
+}
+
+function disconnect(connection: Connection) {
+  void run(async () => {
+    await invoke("lan_sharing_disconnect", { link: connection.link });
+    notice.value = "已断开与 " + connection.name + " 的连接。";
+  });
+}
+
+async function refresh(mutation = false) {
+  const request = ++revision;
+  const fresh = await invoke<Snapshot>("lan_sharing_status");
+  if (request !== revision || (busy.value && !mutation)) return;
+  if (fresh.pin !== snapshot.value?.pin) qrVisible.value = false;
+  if (!fresh.interfaces?.some(i => i.ip === localIp.value)) localIp.value = "";
+  if (fresh.network_changed || (snapshot.value?.enabled && fresh.address !== snapshot.value.address)) {
+    qrVisible.value = false;
+    cancelPairing();
+  }
+  if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
+  snapshot.value = fresh;
+  if (peer.value) {
+    peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
+    if (!peer.value) text.value = "";
+  }
+}
+
+async function run(action: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  notice.value = "";
+  problem.value = "";
+  try {
+    await action();
+    await refresh(true);
+  } catch (error) {
+    problem.value = typeof error === "string" ? error : "操作未完成，请重试。";
+    await refresh(true).catch(() => {});
+  } finally {
+    busy.value = false;
+    if (pin.value && device.value && !problem.value)
+      void nextTick(() => pairingForm.value?.querySelector<HTMLButtonElement>("button.primary")?.focus());
+  }
+}
+
+function saveName() {
+  void run(async () => {
+    const value = name.value.trim();
+    if (!value || new TextEncoder().encode(value).length > 96) {
+      problem.value = "请输入有效的用户名，最多 96 字节。";
+      return;
+    }
+    await invoke("restore_cloud_name", { name: value });
+    name.value = value;
+    notice.value = "用户名已保存到本机。";
+    emit("configurationChanged");
+  });
+}
+
+function toggle() {
+  void run(async () => {
+    if (snapshot.value?.enabled) {
+      await invoke("lan_sharing_stop");
+      cancelPairing();
+      peer.value = null;
+      text.value = "";
+    } else {
+      name.value = name.value.trim();
+      await invoke("lan_sharing_start", { name: name.value, ...(localIp.value ? { localIp: localIp.value } : {}) });
+      if (snapshot.value?.name !== name.value.trim()) emit("configurationChanged");
+    }
+  });
+}
+
+function connect() {
+  void run(async () => {
+    const target = manual.value ? parseEndpoint(address.value) : device.value;
+    if (!target) return;
+    checkTarget(target);
+    const code = pin.value.replace(/[\s-]/g, "").toLowerCase();
+    if (!/^[0-9a-f]{12}$/.test(code)) throw "请输入对方当前的 12 位配对码，仅含数字和字母 A–F。";
+    await invoke("lan_sharing_connect", { device: target, pin: code });
+    cancelPairing();
+    notice.value = "已连接，可在下方选择共享内容。";
+  });
+}
+
+function files(images: boolean) {
+  void run(async () => { await invoke("lan_sharing_files", { link: peer.value?.link, images }); });
+}
+
+function send() {
+  void run(async () => {
+    await invoke("lan_sharing_clipboard", { link: peer.value?.link, text: text.value });
+    notice.value = "文字已送达。";
+    text.value = "";
+  });
+}
+
+async function copyReceived() {
+  try {
+    await navigator.clipboard.writeText(snapshot.value?.clipboard ?? "");
+    notice.value = "已复制到本机剪贴板。";
+  } catch {
+    notice.value = "可选中文字后使用系统菜单复制。";
+  }
+}
+
+onMounted(() => {
+  void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
+  timer = setInterval(() => {
+    if (!busy.value && !document.hidden) void refresh().catch(() => {
+      if (!busy.value && !problem.value) problem.value = "暂时无法获取设备状态，请检查局域网权限或重新开启共享。";
+    });
+  }, 1800);
+});
+onUnmounted(() => clearInterval(timer));
+</script>
+
+<template>
+  <section class="sharing" aria-labelledby="nearby-heading">
+    <header class="sharing-head">
+      <h2 id="nearby-heading">附近设备与共享</h2>
+      <span role="status">{{ snapshot?.enabled ? "共享开启" : "共享关闭" }}</span>
+    </header>
+    <form class="settings" @submit.prevent="toggle">
+      <template v-if="!snapshot?.enabled && snapshot?.interfaces?.length">
+        <label for="lan-interface">本机网络</label>
+        <select id="lan-interface" v-model="localIp" :disabled="busy">
+          <option value="">自动选择 · {{ snapshot.interfaces[0].ip }}</option>
+          <option v-for="item in snapshot.interfaces" :key="item.ip" :value="item.ip">{{ item.name }} · {{ item.ip }}</option>
+        </select>
+        <small>两端都要开启共享。使用热点或多张网卡时，选择能访问对方的本机地址。</small>
+      </template>
+      <label for="lan-name">局域网用户名</label>
+      <div class="controls">
+        <input id="lan-name" v-model="name" :disabled="busy || snapshot?.enabled" maxlength="48"
+          required placeholder="例如 Qiphon 的手机" autocomplete="off" />
+        <button v-if="!snapshot?.enabled" type="button" :disabled="busy || !name.trim()" @click="saveName">保存用户名</button>
+        <button :disabled="busy" :class="{ primary: !snapshot?.enabled }">
+          {{ snapshot?.enabled ? "关闭共享" : "开启发现与共享" }}
+        </button>
+      </div>
+      <small role="status">{{ syncStatus || "用户名会随配置备份到百度网盘。" }}</small>
+    </form>
+
+    <p v-if="snapshot?.network_changed" role="alert" class="error">原网络已断开。请关闭共享，选择新网络后重新开启，使用新地址和配对码连接。</p>
+    <template v-else-if="snapshot?.enabled">
+      <div class="local-endpoint">
+        <strong>本机地址</strong><code>{{ snapshot.address }}</code>
+      </div>
+      <small>只需一端发起连接，输入另一端显示的配对码。成功后自动换码，请勿公开。</small>
+      <output class="pair-code" aria-label="本机配对码">{{ snapshot.pin }}</output>
+      <div class="controls connect-actions">
+        <button v-if="snapshot.address" type="button" :aria-expanded="qrVisible" @click="qrVisible = !qrVisible">
+          <QrCode :size="17" aria-hidden="true"/>{{ qrVisible ? "收起二维码" : "出示二维码" }}
+        </button>
+        <button v-if="snapshot.scanner" type="button" :disabled="busy" @click="scan">
+          <ScanLine :size="17" aria-hidden="true"/>扫码连接
+        </button>
+        <button type="button" :disabled="busy" :aria-expanded="manual" @click="manual ? cancelPairing() : beginPairing(null)">
+          <Cable :size="17" aria-hidden="true"/>手动连接
+        </button>
+      </div>
+      <div v-if="qrVisible && snapshot.pin && snapshot.address" class="qr">
+        <QrcodeSvg :value="`autobackup://pair/v1/${snapshot.address}/${snapshot.pin}`" :size="212" :margin="4"
+          role="img" aria-label="本机一次性配对二维码" />
+        <small>请在另一台手机的「局域网互传」中扫码连接。</small>
+      </div>
+      <h3>同一网络的设备</h3>
+      <p v-if="!snapshot.devices.length">请在另一台设备开启共享。找不到设备时可扫码或手动输入对方的本机地址和端口。</p>
+      <ul v-else>
+        <li v-for="entry in snapshot.devices" :key="`${entry.ip}:${entry.port}`">
+          <span>{{ entry.name }} <small>{{ entry.ip }}:{{ entry.port }}</small></span>
+          <button :disabled="busy" type="button" @click="beginPairing(entry)">连接</button>
+        </li>
+      </ul>
+      <form v-if="manual || device" ref="pairingForm" class="settings pairing" @submit.prevent="connect">
+        <template v-if="manual">
+          <label for="device-address">对方地址和端口</label>
+          <input id="device-address" v-model="address" required maxlength="21" autocomplete="off" placeholder="192.168.1.20:52180" />
+        </template>
+        <label for="pair-code">{{ device?.name || "对方" }} 的配对码</label>
+        <small v-if="device">{{ device.ip }}:{{ device.port }}</small>
+        <div class="controls">
+          <input id="pair-code" v-model="pin" required maxlength="32" placeholder="12 位配对码" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <button class="primary" :disabled="busy">确认连接</button>
+          <button type="button" :disabled="busy" @click="cancelPairing">取消</button>
+        </div>
+      </form>
+      <p v-if="problem && (manual || device)" class="error" role="alert">{{ problem }}</p>
+      <h3>已连接</h3>
+      <p v-if="!snapshot.connections.length">完成配对后可以双向共享。</p>
+      <ul v-else>
+        <li v-for="connection in snapshot.connections" :key="connection.link">
+          <span>{{ connection.name }}
+            <small v-if="snapshot.reconnecting?.includes(connection.link)" role="status">正在重连…</small>
+          </span>
+          <div class="controls">
+            <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">选择</button>
+            <button type="button" :disabled="busy" :aria-label="'断开与' + connection.name + '的连接'" @click="disconnect(connection)">
+              <Unplug :size="15" aria-hidden="true"/>断开
+            </button>
+          </div>
+        </li>
+      </ul>
+      <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
+      <div v-if="peer" class="paired">
+        <h3>发送给 {{ peer.name }}</h3>
+        <div class="controls">
+          <button type="button" :disabled="busy" @click="files(true)">共享图片</button>
+          <button type="button" :disabled="busy" @click="files(false)">共享文件</button>
+        </div>
+        <form class="settings" @submit.prevent="send">
+          <label for="share-text">共享剪贴板文字</label>
+          <textarea id="share-text" v-model="text" rows="3" required placeholder="粘贴要共享的文字"></textarea>
+          <button class="primary" :disabled="busy">发送文字</button>
+        </form>
+      </div>
+      <div v-if="snapshot.clipboard !== null" class="paired">
+        <h3>收到的剪贴板文字</h3>
+        <textarea :value="snapshot.clipboard" readonly rows="3" aria-label="收到的剪贴板文字"></textarea>
+        <button type="button" @click="copyReceived">复制到剪贴板</button>
+      </div>
+    </template>
+    <p v-if="(problem && !manual && !device) || (!problem && snapshot?.error)" class="error" role="alert">{{ problem || snapshot?.error }}</p>
+    <p v-if="notice" role="status">{{ notice }}</p>
+  </section>
+</template>
+
+<style scoped>
+.sharing-head, .controls, li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.sharing-head, li { justify-content: space-between; }
+.sharing-head span { font-size: 13px; color: var(--muted-foreground); }
+.settings, .paired { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+.controls input { flex: 1 1 120px; }
+li { padding-block: 10px; border-bottom: 1px solid var(--border); }
+.local-endpoint { display: flex; gap: 8px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+.local-endpoint code { user-select: all; font-size: 14px; }
+.connect-actions button { flex: 1 1 auto; }
+.qr { display: grid; justify-items: center; gap: 8px; text-align: center; }
+.qr svg { max-width: 100%; height: auto; border-radius: var(--radius); }
+.pairing { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.pair-code { padding: 14px 4px; background: var(--accent); color: var(--accent-foreground); text-align: center; font: 600 clamp(18px, 5vw, 22px) monospace; letter-spacing: .14em; border-radius: var(--radius); }
+</style>

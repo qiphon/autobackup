@@ -1,0 +1,248 @@
+import Tauri
+import UIKit
+import WebKit
+
+final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+    private let address: URL
+    private let downloads: Channel
+    private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+
+    init(address: URL, downloads: Channel, userAgent: String?) {
+        self.address = address
+        self.downloads = downloads
+        super.init(nibName: nil, bundle: nil)
+        web.customUserAgent = userAgent
+        modalPresentationStyle = .fullScreen
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        web.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(web)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        let safe: UIView = view
+        NSLayoutConstraint.activate([
+            web.topAnchor.constraint(equalTo: safe.topAnchor),
+            web.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            web.bottomAnchor.constraint(equalTo: safe.bottomAnchor)
+        ])
+        exit.setTitle("•••", for: .normal)
+        exit.titleLabel?.font = .boldSystemFont(ofSize: 14)
+        exit.accessibilityLabel = "浏览器操作"
+        exit.backgroundColor = UIColor(red: 0.06, green: 0.33, blue: 0.26, alpha: 1)
+        exit.layer.cornerRadius = 29
+        exit.addTarget(self, action: #selector(menu), for: .touchUpInside)
+        exit.addGestureRecognizer(UIPanGestureRecognizer(target: exit,
+            action: #selector(BrowserExitButton.drag(_:))))
+        exit.center = CGPoint(x: view.bounds.maxX - 48, y: view.bounds.maxY - 90)
+        exit.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin]
+        view.addSubview(exit)
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.load(URLRequest(url: address))
+    }
+
+    override var prefersStatusBarHidden: Bool { true }
+
+    static func bookmarks(_ action: String = "list", _ address: String = "", _ title: String = "",
+                          _ imported: [[String:String]] = [], _ category: String = "") -> [[String:String]] {
+        let key = "browser.bookmarks"
+        let prefs = UserDefaults.standard
+        var items = prefs.array(forKey: key) as? [[String:String]] ??
+            (prefs.stringArray(forKey: key) ?? []).map { ["url": $0, "title": ""] }
+        if action == "list" { return items }
+        if let index = items.firstIndex(where: { $0["url"] == address }) {
+            if action == "remove" { items.remove(at: index) }
+            else if action == "rename" || (action == "add" && items[index]["title"] == "") {
+                items[index]["title"] = title
+                if action == "rename" { items[index]["category"] = category }
+            }
+        } else if action == "add" {
+            items.insert(["url":address, "title":title, "category":category], at: 0)
+        }
+        if action == "merge" {
+            var seen = Set(items.compactMap { $0["url"] })
+            for item in imported {
+                if let url = item["url"], seen.insert(url).inserted { items.append(item) }
+            }
+        }
+        prefs.set(items, forKey: key)
+        return items
+    }
+
+    private func confirmRemoval(_ url: String, _ label: String) {
+        let alert = UIAlertController(title: "删除书签？", message: label, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "删除", style: .destructive) { _ in
+            _ = Self.bookmarks("remove", url)
+        })
+        present(alert, animated: true)
+    }
+
+    private func editBookmark(_ url: URL, _ existing: String?) {
+        let editor = UIAlertController(title: existing == nil ? "添加书签" : "编辑书签", message: url.host, preferredStyle: .alert)
+        editor.addTextField { field in
+            field.text = existing?.isEmpty == false ? existing : (existing == nil ? self.web.title ?? url.host : url.host)
+            field.clearButtonMode = .always
+        }
+        editor.addTextField { field in
+            field.placeholder = "自定义分类（留空为未分类）"
+            field.text = Self.bookmarks().first { $0["url"] == url.absoluteString }?["category"]
+        }
+        editor.addAction(UIAlertAction(title: "保存", style: .default) { [weak editor] _ in
+            let text = editor?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let group = editor?.textFields?.last?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            _ = Self.bookmarks(existing == nil ? "add" : "rename", url.absoluteString,
+                               String((text.isEmpty ? (url.host ?? "") : text).prefix(120)), [], String(group.unicodeScalars.prefix(32)))
+        })
+        if existing != nil {
+            editor.addAction(UIAlertAction(title: "删除书签", style: .destructive) { _ in
+                self.confirmRemoval(url.absoluteString, existing ?? url.absoluteString)
+            })
+        }
+        editor.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(editor, animated: true)
+    }
+
+    private let exit = BrowserExitButton(frame: CGRect(x: 0, y: 0, width: 58, height: 58))
+    private weak var activeMenu: UIAlertController?
+    private var progress = ""
+
+    func update(badge: String, summary: String, notice: String) {
+        exit.setTitle(badge.isEmpty ? "•••" : badge, for: .normal)
+        progress = [summary, notice].filter { !$0.isEmpty }.joined(separator: "\n")
+        activeMenu?.message = progress
+    }
+
+    private func navigate(_ value: String, scanned: Bool) {
+        let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = scanned || raw.contains("://") ? raw : "https://" + raw
+        guard !address.contains("\\"), address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URL(string: address), let host = url.host?.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty,
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, (url.port ?? 0) <= 65535,
+              !["tauri.localhost", "asset.localhost", "ipc.localhost"].contains(host),
+              !(["localhost", "127.0.0.1", "[::1]", "::1"].contains(host) && url.port == 1420)
+        else {
+            progress = scanned ? "二维码中没有有效的 HTTP 或 HTTPS 网址" : "请输入有效的 HTTP 或 HTTPS 网址"
+            menu()
+            return
+        }
+        web.load(URLRequest(url: url))
+    }
+
+    @objc private func menu() {
+        let panel = UIAlertController(title: "浏览器操作", message: progress, preferredStyle: .alert)
+        activeMenu = panel
+        panel.addTextField { field in
+            field.text = self.web.url?.absoluteString
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.clearButtonMode = .always
+        }
+        panel.addAction(UIAlertAction(title: "前往", style: .default) { [weak self, weak panel] _ in
+            let raw = panel?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self?.navigate(raw, scanned: false)
+        })
+        panel.addAction(UIAlertAction(title: "扫一扫", style: .default) { [weak self] _ in
+            let scanner = BrowserQrScanner()
+            scanner.modalPresentationStyle = .fullScreen
+            scanner.onScan = { [weak self] value in self?.navigate(value, scanned: true) }
+            self?.present(scanner, animated: true)
+        })
+        if let url = web.url, let scheme = url.scheme, ["http","https"].contains(scheme), url.user == nil, url.password == nil {
+            let saved = Self.bookmarks().first { $0["url"] == url.absoluteString }?["title"]
+            panel.addAction(UIAlertAction(title: saved == nil ? "收藏当前页" : "编辑书签", style: .default) { _ in
+                self.editBookmark(url, saved)
+            })
+        }
+        panel.addAction(UIAlertAction(title: "我的书签", style: .default) { _ in
+            let list = UIAlertController(title: "我的书签", message: nil, preferredStyle: .alert)
+            for item in Self.bookmarks() {
+                guard let value = item["url"], let url = URL(string:value) else { continue }
+                let name = item["title"] ?? ""
+                let group = item["category"] ?? ""
+                let label = (group.isEmpty ? "" : "[\(group)] ") + (name.isEmpty ? value : name)
+                list.addAction(UIAlertAction(title: label, style: .default) { _ in
+                    let menu = UIAlertController(title: label, message: value, preferredStyle: .alert)
+                    menu.addAction(UIAlertAction(title: "打开", style: .default) { _ in self.web.load(URLRequest(url: url)) })
+                    menu.addAction(UIAlertAction(title: "编辑书签", style: .default) { _ in self.editBookmark(url, name) })
+                    menu.addAction(UIAlertAction(title: "删除书签", style: .destructive) { _ in self.confirmRemoval(value, label) })
+                    menu.addAction(UIAlertAction(title: "取消", style: .cancel))
+                    self.present(menu, animated: true)
+                })
+            }
+            list.addAction(UIAlertAction(title: "关闭", style: .cancel))
+            self.present(list, animated: true)
+        })
+        if web.canGoBack { panel.addAction(UIAlertAction(title: "后退", style: .default) { _ in self.web.goBack() }) }
+        if web.canGoForward { panel.addAction(UIAlertAction(title: "前进", style: .default) { _ in self.web.goForward() }) }
+        panel.addAction(UIAlertAction(title: "刷新", style: .default) { _ in self.web.reload() })
+        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in self.dismiss(animated: true) })
+        panel.addAction(UIAlertAction(title: "收起", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let scheme = action.request.url?.scheme
+        guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel)
+            return
+        }
+        if #available(iOS 14.5, *), action.shouldPerformDownload,
+           action.request.httpMethod == "GET", let url = action.request.url {
+            enqueue(url, name: nil)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigation: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard let response = navigation.response as? HTTPURLResponse,
+              let url = response.url, navigation.isForMainFrame else {
+            decisionHandler(.allow)
+            return
+        }
+        let disposition = response.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        if !navigation.canShowMIMEType || disposition.lowercased().hasPrefix("attachment") {
+            enqueue(url, name: response.suggestedFilename)
+            decisionHandler(.cancel)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if action.targetFrame == nil { webView.load(action.request) }
+        return nil
+    }
+
+    private func enqueue(_ url: URL, name: String?) {
+        guard let host = url.host?.lowercased() else { return }
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads, agent = web.customUserAgent] cookies in
+            let path = url.path.isEmpty ? "/" : url.path
+            let matching = cookies.filter { cookie in
+                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                let domainMatches = host == domain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain))
+                let pathMatches = path == cookie.path || path.hasPrefix(cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/")
+                return domainMatches && pathMatches && (!cookie.isSecure || url.scheme == "https")
+                    && (cookie.expiresDate.map { $0 > Date() } ?? true)
+            }
+            let headers = HTTPCookie.requestHeaderFields(with: matching)
+            var payload: [String: String] = ["url": url.absoluteString]
+            payload["user_agent"] = agent
+            payload["name"] = name
+            payload["cookie"] = headers["Cookie"]
+            try? downloads.send(payload)
+        }
+    }
+}

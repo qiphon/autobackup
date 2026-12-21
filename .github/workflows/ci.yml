@@ -1,0 +1,287 @@
+name: AutoBackup CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Only the newest run for each branch, pull request or tag should publish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/baidu-netdisk
+    steps:
+      - uses: actions/checkout@v6
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --manifest-path ../lan-transfer/Cargo.toml
+
+  android:
+    env:
+      # Both signed APK variants use Cargo dev. Keep debug signing and app IDs,
+      # but do not ship volatile DWARF, local symbols or incremental codegen.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "s"
+      CARGO_INCREMENTAL: "0"
+      AUTOBACKUP_UPDATE_MIRROR: ${{ vars.AUTOBACKUP_UPDATE_MIRROR }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            src-tauri/gen/android/**/*.gradle*
+            crates/mobile-permissions/android/build.gradle.kts
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0 build-tools;37.0.0 ndk;27.2.12479018'
+      - name: Prepare Android NDK and Rust
+        run: |
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+      - run: node workers/updates/test.mjs
+      - run: npm ci
+      - run: npm test
+      - run: bash tests/android-signing.sh
+      - name: Restore stable Android preview signing key
+        if: github.event_name != 'pull_request'
+        env:
+          SHA_256: ${{ secrets.SHA_256 }}
+          KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.KEY_PASSWORD || '' }}
+          PREVIEW_KEY: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/restore-android-signing.sh
+      - name: Build Android packages with limited dependency retries
+        env:
+          KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npm run tauri android build -- --debug --apk --aab --target aarch64 2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eq 'Received status code (429|502|503|504)|Read timed out' "$RUNNER_TEMP/android-build.log"; then
+              exit 1
+            fi
+            sleep "$((attempt * 30))"
+          done
+      - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-android-arm64-debug
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-android-arm64-debug-aab
+          path: src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
+          if-no-files-found: error
+
+      - name: Build parallel Android preview with separate app data
+        env:
+          KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.KEY_PASSWORD || '' }}
+          AUTOBACKUP_PREVIEW: "1"
+        run: |
+          set -euo pipefail
+          sed -i "s/AutoBackup/AutoBackup Preview/g" src-tauri/gen/android/app/src/main/res/values/strings.xml
+          npm run tauri android build -- --debug --apk --target aarch64
+          bash .github/scripts/verify-android.sh com.qiphon.autobackup.preview
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-android-arm64-preview
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Prepare Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim
+          rustup default stable
+      - run: npm ci
+      - run: npm run tauri ios init -- --ci
+      - run: npm run tauri ios build -- --ci --no-sign --target aarch64 aarch64-sim
+      - name: Archive the simulator app
+        run: |
+          app="$(find src-tauri/gen/apple -type d -path '*/arm64-sim/*.app' -prune -print -quit)"
+          test -n "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/autobackup-ios-arm64-simulator.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-ios-arm64-simulator
+          path: ${{ runner.temp }}/autobackup-ios-arm64-simulator.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-ios-arm64-unsigned-ipa
+          path: src-tauri/gen/apple/**/*.ipa
+          if-no-files-found: error
+
+  desktop:
+    name: Desktop (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            rust-targets: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+            paths: |
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm
+              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            rust-targets: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+            paths: |
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          - platform: macos-universal
+            runner: macos-15
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: dmg
+            paths: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+      - name: Prepare Rust targets
+        env:
+          RUST_TARGETS: ${{ matrix.rust-targets }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGETS"
+          rustup default stable
+        shell: bash
+      - run: npm ci
+      - name: Test application, UI and release packaging
+        if: runner.os == 'Linux'
+        run: |
+          npm test
+          python3 -m unittest discover -s tests
+          npm run build
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --release --target x86_64-unknown-linux-gnu
+      - name: Build desktop packages
+        env:
+          TAURI_BUILD_TARGET: ${{ matrix.target }}
+          TAURI_BUILD_BUNDLES: ${{ matrix.bundles }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES"
+        shell: bash
+      - uses: actions/upload-artifact@v6
+        with:
+          name: autobackup-${{ matrix.platform }}
+          path: ${{ matrix.paths }}
+          if-no-files-found: error
+
+  release:
+    name: Publish Release assets
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [protocol, android, ios, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: autobackup-*
+          path: release-downloads
+      - name: Verify and stage all platform packages
+        run: python3 .github/scripts/stage-release.py release-downloads release-assets
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA_256: ${{ secrets.SHA_256 }}
+        run: |
+          set -euo pipefail
+          CERTIFICATE=$(bash .github/scripts/android-fingerprint.sh)
+          export CERTIFICATE
+          android_note="Android-SHA256=$CERTIFICATE"
+          version="$(jq -er .version src-tauri/tauri.conf.json)"
+          flags=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            [[ "$tag" == "v$version" || "$tag" == "v$version-"* ]] || {
+              echo "::error::Release tag must match app version $version"
+              exit 1
+            }
+            flags+=(--verify-tag)
+          else
+            tag="v${version}-preview.${GITHUB_RUN_NUMBER}"
+            flags+=(--target "$GITHUB_SHA")
+          fi
+          if [[ "$tag" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          if ! gh release view "$tag" --json id >/dev/null 2>&1; then
+            gh release create "$tag" "${flags[@]}" --draft --title "AutoBackup $tag" \
+              --notes "$android_note Android debug APK/AAB; unsigned iOS IPA and iOS simulator ZIP; macOS, Windows and Linux installers. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          python3 .github/scripts/stage-release.py --manifest release-assets "$tag" "$GITHUB_RUN_ID"
+          for file in release-assets/*; do
+            name="${file##*/}"
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx -- "$name" >/dev/null; then
+              gh release upload "$tag" "$file"
+            fi
+          done
+          published="$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)"
+          expected="$(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort)"
+          comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$published") > missing-assets.txt
+          test ! -s missing-assets.txt
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$tag" --draft=false
+          fi
+          gh release view "$tag" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

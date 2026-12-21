@@ -1,0 +1,191 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_only_serializes_supported_preferences() {
+        let content = configuration("device_code", Some("手机".into()), None).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&content).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "schema_version": 1,
+                "authorization_mode": "device_code",
+                "lan_display_name": "手机"
+            })
+        );
+    }
+
+    #[test]
+    fn manual_backup_keeps_bookmark_title_and_address() {
+        let item = crate::browser::Bookmark {
+            category: "工作".into(),
+            title: "我的文档".to_owned(),
+            url: "https://example.org/docs".to_owned(),
+        };
+        let body = configuration("device_code", None, Some(vec![item])).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["bookmarks"][0]["category"], "工作");
+        assert_eq!(value["bookmarks"][0]["title"], "我的文档");
+        assert_eq!(value["bookmarks"][0]["url"], "https://example.org/docs");
+    }
+
+    #[test]
+    fn backup_path_stays_inside_the_named_application_directory() {
+        let id = Uuid::nil();
+        assert_eq!(
+            backup_path(" 相册备份 ", id).unwrap(),
+            "/apps/相册备份/autobackup-config-00000000-0000-0000-0000-000000000000.json"
+        );
+        for invalid in ["", "..", "../other", "one/two", "one\\two", "a\nb"] {
+            assert!(backup_path(invalid, id).is_err());
+        }
+    }
+}
+
+use crate::{baidu_auth::AuthSession, lan_sharing};
+use baidu_netdisk::BaiduClient;
+use serde::Serialize;
+use std::io::Cursor;
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub struct ConfigUpload(tokio::sync::Mutex<()>);
+
+#[derive(Serialize)]
+struct Preferences {
+    schema_version: u32,
+    authorization_mode: &'static str,
+    lan_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
+}
+
+fn configuration(
+    mode: &'static str,
+    name: Option<String>,
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
+) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&Preferences {
+        schema_version: if bookmarks.is_some() { 2 } else { 1 },
+        bookmarks,
+        authorization_mode: mode,
+        lan_display_name: name,
+    })
+}
+
+pub(crate) fn app_directory(folder: &str) -> Result<String, String> {
+    let folder = folder.trim();
+    if folder.is_empty()
+        || matches!(folder, "." | "..")
+        || folder.contains(['/', '\\'])
+        || folder.chars().any(char::is_control)
+    {
+        return Err("请输入百度网盘应用目录名，不含 /apps/ 或其他路径。".into());
+    }
+    Ok(format!("/apps/{folder}"))
+}
+
+fn backup_path(folder: &str, id: Uuid) -> Result<String, String> {
+    Ok(format!(
+        "{}/autobackup-config-{id}.json",
+        app_directory(folder)?
+    ))
+}
+
+#[tauri::command]
+pub async fn backup_configuration(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    upload: State<'_, ConfigUpload>,
+    folder: String,
+    bookmarks: Option<Vec<crate::browser::Bookmark>>,
+) -> Result<String, String> {
+    let path = backup_path(&folder, Uuid::new_v4())?;
+    let _guard = upload.0.try_lock().map_err(|_| "配置备份正在上传。")?;
+    let (tokens, mode) = auth.config_backup_credentials(&app).await?;
+    let name = lan_sharing::saved_name(&app)?;
+    crate::browser::validate_bookmarks(bookmarks.as_deref().unwrap_or_default())?;
+    let content = configuration(mode, name, bookmarks).map_err(|_| "无法生成配置备份。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = BaiduClient::new().map_err(|error| error.to_string())?;
+        client
+            .upload(
+                &tokens.access_token,
+                &path,
+                &mut Cursor::new(content),
+                4 * 1024 * 1024,
+            )
+            .map(|file| file.path)
+            .map_err(|error| format!("配置上传失败。请检查应用目录名和网盘授权（{error}）。"))
+    })
+    .await
+    .map_err(|_| "配置备份任务中断，请重试。")?
+}
+
+pub(crate) fn is_config(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .and_then(|s| s.strip_prefix("autobackup-config-"))
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|s| Uuid::parse_str(s).is_ok())
+}
+
+#[derive(Default)]
+struct ConfigBytes(Vec<u8>);
+impl std::io::Write for ConfigBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + bytes.len() > 4 * 1024 * 1024 {
+            return Err(std::io::Error::other("配置超过 4 MiB"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn read_cloud_config(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    folder: String,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let directory = app_directory(&folder)?;
+    let id = id.parse::<u64>().map_err(|_| "无效的配置编号")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bytes = ConfigBytes::default();
+        let path = BaiduClient::new()
+            .and_then(|client| {
+                client.download_file_backup(&tokens.access_token, &directory, id, &mut bytes)
+            })
+            .map_err(|_| "下载配置失败，请检查网盘授权、文件大小或网络。")?;
+        if !is_config(&path) {
+            return Err("请选择应用配置备份。".to_owned());
+        }
+        let data: serde_json::Value =
+            serde_json::from_slice(&bytes.0).map_err(|_| "无法解析配置文件。")?;
+        if !matches!(data["schema_version"].as_u64(), Some(1 | 2)) {
+            return Err("不支持的配置版本。".to_owned());
+        }
+        let name = data["lan_display_name"].as_str();
+        if name.is_some_and(|s| !autobackup_lan::sharing::valid_name(s)) {
+            return Err("无效的局域网名称。".to_owned());
+        }
+        let items: Option<Vec<crate::browser::Bookmark>> =
+            serde_json::from_value(data["bookmarks"].clone()).map_err(|_| "书签格式异常。")?;
+        crate::browser::validate_bookmarks(items.as_deref().unwrap_or_default())?;
+        Ok(serde_json::json!({"lan_display_name":name,"bookmarks":items}))
+    })
+    .await
+    .map_err(|_| "读取云端配置中断。".to_owned())?
+}
+
+#[tauri::command]
+pub fn restore_cloud_name(app: AppHandle, name: String) -> Result<(), String> {
+    lan_sharing::restore_name(&app, Some(&name))
+}
