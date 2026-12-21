@@ -70,4 +70,16 @@ for(const form of [chat,upload])form.onsubmit=async e=>{
  }catch(err){statusLine.textContent='发送失败 · '+err.message}
  finally{busy=false;field.disabled=false;form.elements[1].disabled=false;$('#leave').disabled=false}
 };
+function connectFromLink(){
+ const codes=new URLSearchParams(location.search).getAll('code');
+ if(!codes.length)return;
+ history.replaceState(null,'',location.pathname);
+ if(codes.length!==1 || !/^[a-f0-9]{12}$/i.test(codes[0])){
+  statusLine.textContent='链接无效，请重新扫码或输入访问码';
+  return;
+ }
+ login.elements[0].value=codes[0];
+ login.requestSubmit();
+}
+connectFromLink();
 </script></html>

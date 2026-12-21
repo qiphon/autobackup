@@ -6,7 +6,7 @@ import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
 import LanChat from "./LanChat.vue";
 import { invoke } from "./diagnostics";
-import { nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
 type Known = { name: string; ip: string };
 type Device = { name: string; ip: string; port: number };
@@ -165,6 +165,12 @@ function toggle() {
   });
 }
 
+const browserUrl = computed(() => {
+  const state = snapshot.value;
+  return state?.address && state.browser_code
+    ? `http://${state.address}/?code=${state.browser_code}`
+    : "";
+});
 const browserText = ref("");
 function browserRoom(send: boolean) {
   const value = browserText.value.trim();
@@ -267,9 +273,14 @@ onUnmounted(() => clearInterval(timer));
       <div class="local-endpoint">
         <strong>本机地址</strong><code>{{ snapshot.address }}</code>
       </div>
-      <details v-if="snapshot.browser_code" class="browser-room">
+      <details v-if="browserUrl" class="browser-room">
         <summary>浏览器互传 · {{ snapshot.browser_entries?.length || 0 }} 条记录</summary>
-        <p>其他设备用浏览器打开 <code>http://{{ snapshot.address }}/</code></p>
+        <div class="qr">
+          <QrcodeSvg :value="browserUrl" :size="212" :margin="4" role="img" aria-label="浏览器互传二维码" />
+          <p>用手机相机扫码，或在浏览器打开以下链接自动连接</p>
+          <code>{{ browserUrl }}</code>
+        </div>
+        <p>链接含访问码，仅分享给可信设备。重启共享后失效。</p>
         <p>浏览器访问码 <code>{{ snapshot.browser_code }}</code></p>
         <small>仅限可信内网，HTTP 未加密。持码者可查看最近 100 条消息和文件。关闭共享后访问码失效，已接收文件保留。</small>
         <button type="button" :disabled="busy" @click="browserRoom(false)">打开网页收发文件</button>
@@ -370,6 +381,8 @@ onUnmounted(() => clearInterval(timer));
 .browser-room summary { cursor: pointer; font-weight: 600; }
 .browser-room > * + * { display: block; margin-top: 10px; }
 .browser-room > form.controls { display: flex; }
+.browser-room > .qr { display: grid; grid-template-columns: minmax(0, 1fr); }
+.browser-room code { user-select: all; }
 .room-feed { max-height: 30vh; overflow: auto; white-space: pre-wrap; }
 .room-feed p { padding: 6px 0; }
 .sharing-head, .controls, li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }

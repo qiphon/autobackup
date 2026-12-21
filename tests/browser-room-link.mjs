@@ -1,0 +1,20 @@
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+const script=readFileSync(new URL('../crates/lan-transfer/src/room.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0];
+for(const [query,expected,status] of [['',null,200],['?code=bad',null,200],['?code=abcdef123456&code=abcdef123456',null,200],['?code=ABCDEF123456','abcdef123456',200],['?code=abcdef123456','abcdef123456',401]]){
+ test('room link '+query+' '+status,async()=>{
+  const nodes={},calls=[];
+  const querySelector=s=>nodes[s]??={hidden:s==='main',elements:[{},{}],reset(){},replaceChildren(){},requestSubmit(){this.pending=this.onsubmit({preventDefault(){}})}};
+  runInNewContext(script,{document:{querySelector},location:{search:query,pathname:'/'},URLSearchParams,AbortSignal,
+   history:{replaceState:(_,title,path)=>calls.push(path)},clearTimeout,setTimeout:()=>0,
+   fetch:async(path,options)=>{
+    calls.push([path,options.headers['X-Room-Code']]);
+    return {ok:status===200,status,json:async()=>[],text:async()=>'expired'};
+   }});
+  await nodes['#login'].pending;
+  assert.deepEqual(calls,expected?['/',['/room/events',expected]]:query?['/']:[]);
+  assert.equal(nodes.main.hidden,!expected||status===401);
+ });
+}

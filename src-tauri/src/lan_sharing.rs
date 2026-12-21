@@ -384,6 +384,6 @@ pub async fn browser_room(app: AppHandle, text: Option<String>) -> Result<(), St
     if let Some(text) = text {
         return sharing.room.add("本机".into(), text, None).await.map_err(|(_, msg)| msg.to_owned());
     }
-    app.opener().open_url(format!("http://{}/", sharing.browser_address()), None::<&str>)
+    app.opener().open_url(format!("http://{}/?code={}", sharing.browser_address(), sharing.room.code), None::<&str>)
         .map_err(|_| "请在浏览器中打开上方地址。".to_owned())
 }
