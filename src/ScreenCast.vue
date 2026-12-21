@@ -13,6 +13,7 @@ let disposed = false;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 const platform = ref("");
 const views = reactive(new Map<string, View>());
+const frames = computed(() => [...views.entries()].filter(([, view]) => view.image));
 const sending = ref<Peer>();
 const pending = ref(false);
 const problem = ref("");
@@ -22,10 +23,16 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 async function openViewer() {
   if (opening.value) return;
+  const links = [...views.keys()];
+  if (!links.length && devices.value.length === 1) links.push(devices.value[0].link);
+  if (!links.length) {
+    problem.value = "请先选择要观看的投屏。";
+    return;
+  }
   opening.value = true;
   problem.value = "";
   try {
-    await invoke("open_cast_window", { links: [...views.keys()] });
+    await invoke("open_cast_window", { links });
   } catch {
     problem.value = "无法打开独立窗口，请重试。";
   } finally {
@@ -39,6 +46,9 @@ async function refreshViewer() {
     if (disposed) return;
     connected.value = peers;
     problem.value = "";
+    if (requested.length) {
+      for (const link of views.keys()) if (!requested.includes(link)) closeView(link);
+    }
     for (const peer of peers) if (requested.includes(peer.link)) watchPeer(peer);
   } catch {
     connected.value = [];
@@ -154,14 +164,17 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="casting" :class="{ standalone }" aria-label="局域网投屏">
+  <div v-if="standalone" class="viewer"
+    :style="{ '--columns': Math.max(1, Math.ceil(Math.sqrt(frames.length))) }">
+    <img v-for="[link, view] in frames" :key="link" :src="view.image" :alt="view.name + ' 的屏幕'" />
+  </div>
+  <section v-else class="casting" aria-label="局域网投屏">
     <h3><ScreenShare :size="18" /> 屏幕投送
-      <button v-if="!standalone && ['windows', 'macos', 'linux'].includes(platform)" :disabled="opening" @click="openViewer">
+      <button v-if="['windows', 'macos', 'linux'].includes(platform)" :disabled="opening" @click="openViewer">
         <ExternalLink :size="16" />独立窗口打开
       </button>
     </h3>
-    <p v-if="standalone && !devices.length && !problem" role="status">请在主窗口的局域网互传中连接设备。</p>
-    <small v-if="!standalone">只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
+    <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
     <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
     <div v-if="sending" class="live" role="status">
       <span>{{ pending ? "等待授权" : "正在投屏" }} · {{ sending.name }}</span>
@@ -169,7 +182,7 @@ onUnmounted(() => {
     </div>
     <div v-for="peer in devices" :key="peer.link" class="controls">
       <strong>{{ peer.name }}</strong>
-      <button v-if="!standalone" :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
+      <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
       <button :aria-pressed="views.has(peer.link)" @click="views.has(peer.link) ? closeView(peer.link) : watchPeer(peer)">
         <Monitor :size="16" />{{ views.has(peer.link) ? "停止观看" : "观看投屏" }}
       </button>
@@ -198,6 +211,14 @@ figcaption { justify-content: space-between; padding: 6px 10px; overflow-wrap: a
 figure p { padding: 20px; text-align: center; }
 img { display: block; width: 100%; max-height: 55vh; object-fit: contain; background: black; }
 h3 button { margin-left: auto; }
-.standalone { padding: var(--space); border: 0; }
-.standalone img { max-height: calc(100dvh - 200px); min-height: 100px; }
+.viewer {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+  background: black;
+  overflow: hidden;
+}
+.viewer img { min-width: 0; min-height: 0; height: 100%; max-height: none; object-fit: contain; }
 </style>

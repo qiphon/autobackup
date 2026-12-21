@@ -37,7 +37,9 @@ it("keeps multiple views, removes disconnected devices and stops polling on clos
   const wrapper = mount(ScreenCast, { props: { peers: [], standalone: true } });
   await flushPromises();
   expect(wrapper.findAll("img")).toHaveLength(2);
-  expect(wrapper.text()).not.toContain("向对方投屏");
+  expect(wrapper.text()).toBe("");
+  expect(wrapper.find("button, h3, figcaption, .controls, .casting").exists()).toBe(false);
+  expect(wrapper.get(".viewer").element.children).toHaveLength(2);
   snapshot = [[peers[1]], []];
   await vi.advanceTimersByTimeAsync(1000);
   expect(wrapper.get("img").attributes("alt")).toBe("PC 的屏幕");
@@ -47,4 +49,22 @@ it("keeps multiple views, removes disconnected devices and stops polling on clos
   invoke.mockClear();
   await vi.advanceTimersByTimeAsync(2000);
   expect(invoke).not.toHaveBeenCalled();
+});
+
+it("opens the sole peer directly without requiring controls in the viewer", async () => {
+  invoke.mockResolvedValueOnce("macos");
+  const wrapper = mount(ScreenCast, { props: { peers: [peers[0]] } });
+  await flushPromises();
+  await wrapper.get("h3 button").trigger("click");
+  expect(invoke).toHaveBeenCalledWith("open_cast_window", { links: ["a"] });
+  wrapper.unmount();
+});
+
+it("renders no labels or placeholders while waiting for frames", async () => {
+  invoke.mockResolvedValueOnce([peers, ["a"]]).mockResolvedValue("");
+  const wrapper = mount(ScreenCast, { props: { peers: [], standalone: true } });
+  await flushPromises();
+  expect(wrapper.get(".viewer").element.childElementCount).toBe(0);
+  expect(wrapper.text()).toBe("");
+  wrapper.unmount();
 });
