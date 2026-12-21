@@ -1,0 +1,270 @@
+use crate::{
+    cast::{cipher, open, seal},
+    lan_sharing::shared,
+};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{Mutex, mpsc},
+    time::{Duration, Instant},
+};
+use tauri::{Manager, PhysicalPosition, State, WebviewWindow};
+
+#[derive(Default)]
+pub struct Receiver(Mutex<Option<mpsc::Sender<()>>>);
+
+#[derive(Serialize, Deserialize)]
+pub struct Packet {
+    x: u16,
+    y: u16,
+    buttons: u8,
+    wheel: i8,
+}
+
+fn pointer_cipher(secret: &[u8; 32]) -> ring::aead::LessSafeKey {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let tag = ring::hmac::sign(&key, b"AutoBackup/mouse/v1");
+    cipher(tag.as_ref().try_into().expect("SHA-256 tag is 32 bytes"))
+}
+
+fn main_only(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可操作鼠标".into());
+    }
+    if cfg!(target_os = "linux") && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+        return Err("鼠标共享需要 X11 会话。".into());
+    }
+    Ok(())
+}
+
+const BUTTONS: [(u8, Button); 3] = [(1, Button::Left), (2, Button::Right), (4, Button::Middle)];
+
+fn apply(mouse: &mut impl Mouse, held: &mut u8, packet: Packet) -> enigo::InputResult<()> {
+    let (w, h) = mouse.main_display()?;
+    let pixel = |v: u16, size: i32| (i64::from(v) * i64::from(size - 1) / 65535) as i32;
+    mouse.move_mouse(pixel(packet.x, w), pixel(packet.y, h), Coordinate::Abs)?;
+    for (bit, button) in BUTTONS {
+        if (*held ^ packet.buttons) & bit != 0 {
+            mouse.button(
+                button,
+                if packet.buttons & bit == 0 {
+                    Direction::Release
+                } else {
+                    Direction::Press
+                },
+            )?;
+            *held ^= bit;
+        }
+    }
+    if packet.wheel != 0 {
+        mouse.scroll(i32::from(packet.wheel.clamp(-8, 8)), Axis::Vertical)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mouse_allow(
+    window: WebviewWindow,
+    state: State<'_, Receiver>,
+    link: String,
+) -> Result<(), String> {
+    main_only(&window)?;
+    let sharing = shared(window.app_handle()).await?;
+    let key = pointer_cipher(&sharing.screen_key(&link).await?);
+    let mut inbox = sharing.allow_pointer(link).await;
+    let (tx, lease) = mpsc::channel();
+    *state.0.lock().map_err(|_| "鼠标服务不可用")? = Some(tx);
+    // Keep the native input handle on one thread. The UI must renew its lease.
+    std::thread::spawn(move || {
+        let Ok(mut mouse) = Enigo::new(&Settings::default()) else {
+            return;
+        };
+        let mut renewed = Instant::now();
+        let mut last = Instant::now();
+        let mut held = 0;
+        loop {
+            match lease.try_recv() {
+                Ok(()) => renewed = Instant::now(),
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                _ => {}
+            }
+            if renewed.elapsed() > Duration::from_secs(2)
+                || (held != 0 && last.elapsed() > Duration::from_millis(600))
+            {
+                break;
+            }
+            match inbox.try_recv() {
+                Ok((expected, bytes)) => {
+                    let Ok(data) = open(&key, &mut bytes.to_vec()) else {
+                        break;
+                    };
+                    let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data)
+                    else {
+                        break;
+                    };
+                    if nonce != expected || apply(&mut mouse, &mut held, packet).is_err() {
+                        break;
+                    }
+                    last = Instant::now();
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(4)),
+            }
+        }
+        for (bit, button) in BUTTONS {
+            if held & bit != 0 {
+                let _ = mouse.button(button, Direction::Release);
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mouse_lease(window: WebviewWindow, state: State<'_, Receiver>, stop: bool) -> bool {
+    if window.label() != "main" {
+        return false;
+    }
+    let Ok(mut slot) = state.0.lock() else {
+        return false;
+    };
+    if stop {
+        slot.take();
+        return false;
+    }
+    slot.as_ref().is_some_and(|tx| tx.send(()).is_ok())
+}
+
+#[tauri::command]
+pub async fn mouse_send(
+    window: WebviewWindow,
+    link: String,
+    challenge: String,
+    packet: Option<Packet>,
+) -> Result<String, String> {
+    main_only(&window)?;
+    let sharing = shared(window.app_handle()).await?;
+    let key = pointer_cipher(&sharing.screen_key(&link).await?);
+    let mut request = sharing
+        .client()?
+        .post(format!("{link}/pointer"))
+        .timeout(Duration::from_millis(450));
+    if let Some(packet) = packet {
+        let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
+        request = request.body(seal(&key, json)?);
+    }
+    let mut response = request
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| "请确认对方已允许本机控制鼠标，且网络畅通。")?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "鼠标连接中断")? {
+        if data.len() + chunk.len() > 36 {
+            return Err("鼠标响应无效".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let nonce = String::from_utf8(data).map_err(|_| "鼠标响应无效")?;
+    uuid::Uuid::parse_str(&nonce).map_err(|_| "鼠标响应无效")?;
+    Ok(nonce)
+}
+
+#[tauri::command]
+pub async fn mouse_position(window: WebviewWindow, mode: String) -> Result<[f64; 4], String> {
+    main_only(&window)?;
+    let fail = |_| "无法读取或移动鼠标，请检查系统权限。".to_string();
+    let monitor = window
+        .primary_monitor()
+        .map_err(fail)?
+        .ok_or("没有主屏幕")?;
+    let p = window.cursor_position().map_err(fail)?;
+    let w = monitor.size().width as f64;
+    let h = monitor.size().height as f64;
+    let x = p.x - monitor.position().x as f64;
+    let y = p.y - monitor.position().y as f64;
+    if mode == "edge" {
+        return Ok([x, y, w, h]);
+    }
+    let origin = window.inner_position().map_err(fail)?;
+    let size = window.inner_size().map_err(fail)?;
+    let center = PhysicalPosition::new((size.width / 2) as i32, (size.height / 2) as i32);
+    if mode == "enter" {
+        window.unminimize().map_err(fail)?;
+        window.set_focus().map_err(fail)?;
+    } else if !window.is_focused().map_err(fail)? {
+        return Err("窗口已失去焦点".into());
+    }
+    window.set_cursor_position(center).map_err(fail)?;
+    Ok([
+        p.x - origin.x as f64 - center.x as f64,
+        p.y - origin.y as f64 - center.y as f64,
+        w,
+        h,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MockMouse {
+        pos: (i32, i32),
+        presses: Vec<Direction>,
+        scroll: i32,
+    }
+    impl Mouse for MockMouse {
+        fn main_display(&self) -> enigo::InputResult<(i32, i32)> {
+            Ok((1920, 1080))
+        }
+        fn location(&self) -> enigo::InputResult<(i32, i32)> {
+            Ok(self.pos)
+        }
+        fn move_mouse(&mut self, x: i32, y: i32, _: Coordinate) -> enigo::InputResult<()> {
+            self.pos = (x, y);
+            Ok(())
+        }
+        fn button(&mut self, _: Button, d: Direction) -> enigo::InputResult<()> {
+            self.presses.push(d);
+            Ok(())
+        }
+        fn scroll(&mut self, n: i32, _: Axis) -> enigo::InputResult<()> {
+            self.scroll += n;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn maps_edges_and_only_changes_buttons_once() {
+        let mut m = MockMouse::default();
+        let mut held = 0;
+        for buttons in [1, 1, 0] {
+            apply(
+                &mut m,
+                &mut held,
+                Packet {
+                    x: 65535,
+                    y: 0,
+                    buttons,
+                    wheel: 1,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(m.pos, (1919, 0));
+        assert_eq!(m.presses, [Direction::Press, Direction::Release]);
+        assert_eq!(m.scroll, 3);
+        assert_eq!(held, 0);
+    }
+
+    #[test]
+    fn rejects_screen_frames_and_modified_packets() {
+        let key = pointer_cipher(&[4; 32]);
+        let mut data = seal(&key, "mouse".into()).unwrap();
+        assert!(open(&cipher(&[4; 32]), &mut data.clone()).is_err());
+        assert_eq!(open(&key, &mut data.clone()).unwrap(), "mouse");
+        data[0] ^= 1;
+        assert!(open(&key, &mut data).is_err());
+    }
+}

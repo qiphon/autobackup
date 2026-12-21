@@ -17,11 +17,11 @@ struct Sender {
 #[derive(Default)]
 pub struct Cast(Mutex<Option<Sender>>);
 
-fn cipher(bytes: &[u8; 32]) -> LessSafeKey {
+pub(crate) fn cipher(bytes: &[u8; 32]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, bytes).expect("32-byte key"))
 }
 
-fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> {
+pub(crate) fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> {
     if frame.is_empty() || frame.len() > MAX { return Err("投屏画面大小异常。".into()); }
     let mut data = frame.into_bytes();
     let mut nonce = [0u8; 12];
@@ -32,7 +32,7 @@ fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn open(key: &LessSafeKey, data: &mut [u8]) -> Result<String, String> {
+pub(crate) fn open(key: &LessSafeKey, data: &mut [u8]) -> Result<String, String> {
     if !(29..=MAX+28).contains(&data.len()) { return Err("投屏数据无效。".into()); }
     let (body, nonce) = data.split_at_mut(data.len() - 12);
     let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| "投屏数据无效。")?;

@@ -3,6 +3,7 @@ import { QrcodeSvg } from "qrcode.vue";
 import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
 import { parseEndpoint, parsePairCode } from "./lanPairing";
 import ScreenCast from "./ScreenCast.vue";
+import MouseShare from "./MouseShare.vue";
 import { invoke } from "./diagnostics";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 
@@ -276,6 +277,7 @@ onUnmounted(() => clearInterval(timer));
           </div>
         </li>
       </ul>
+      <MouseShare v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <div v-if="peer" class="paired">
         <h3>发送给 {{ peer.name }}</h3>

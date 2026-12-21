@@ -100,6 +100,7 @@ pub struct Sharing {
     own: Connection,
     peers: Mutex<HashMap<String, Peer>>,
     screen: Mutex<Screen>,
+    pointer: Mutex<Option<Pointer>>,
     attempts: Mutex<(Instant, u32)>,
     clipboard: Mutex<Option<String>>,
 }
@@ -116,6 +117,7 @@ impl Sharing {
             own: Connection { name, link: url },
             peers: Mutex::default(),
             screen: Mutex::default(),
+            pointer: Mutex::default(),
             attempts: Mutex::new((Instant::now(), 0)),
             clipboard: Mutex::default(),
         }
@@ -501,6 +503,55 @@ pub(crate) async fn leave(
     Ok(StatusCode::NO_CONTENT)
 }
 
+struct Pointer {
+    link: String,
+    challenge: String,
+    tx: tokio::sync::mpsc::Sender<(String, Bytes)>,
+}
+
+impl Sharing {
+    pub async fn allow_pointer(
+        &self,
+        link: String,
+    ) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        *self.pointer.lock().await = Some(Pointer {
+            link,
+            challenge: uuid::Uuid::new_v4().to_string(),
+            tx,
+        });
+        rx
+    }
+}
+
+pub(crate) async fn pointer(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<String, HttpError> {
+    crate::authorize_data(&receiver, &token).await?;
+    let denied = (StatusCode::FORBIDDEN, "未允许鼠标共享");
+    let sharing = receiver.sharing.as_ref().ok_or(denied)?;
+    let link = sharing.granted_link(&token).await?;
+    let mut slot = sharing.pointer.lock().await;
+    let session = slot.as_mut().ok_or(denied)?;
+    if session.link != link
+        || session.tx.is_closed()
+        || !matches!(invite_url(&link).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
+    {
+        return Err(denied);
+    }
+    if !body.is_empty() {
+        session
+            .tx
+            .try_send((session.challenge.clone(), body))
+            .map_err(|_| denied)?;
+        session.challenge = uuid::Uuid::new_v4().to_string();
+    }
+    Ok(session.challenge.clone())
+}
+
 pub(crate) async fn screen(
     State(receiver): State<Receiver>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
@@ -591,6 +642,27 @@ mod tests {
             .into_bytes()
             .into();
         assert_eq!(sharing.screen_key(&link).await.unwrap(), expected);
+        let send = |ip, bytes| {
+            pointer(
+                State(receiver.clone()),
+                ConnectInfo(ip),
+                Path(token.clone()),
+                bytes,
+            )
+        };
+        assert!(send(source, Bytes::new()).await.is_err());
+        let mut inbox = sharing.allow_pointer(link.clone()).await;
+        assert!(
+            send("192.168.1.4:8081".parse().unwrap(), Bytes::new())
+                .await
+                .is_err()
+        );
+        let challenge = send(source, Bytes::new()).await.unwrap();
+        let next = send(source, Bytes::from_static(b"packet")).await.unwrap();
+        assert_ne!(challenge, next);
+        assert_eq!(inbox.recv().await.unwrap().0, challenge);
+        drop(inbox);
+        assert!(send(source, Bytes::new()).await.is_err());
         sharing.publish_screen(link, vec![1, 2, 3]).await;
         let read = |ip| {
             screen(

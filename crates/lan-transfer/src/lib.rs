@@ -131,6 +131,10 @@ fn receiver_routes(receiver: Receiver) -> Router {
             post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
+        .route(
+            "/{token}/pointer",
+            post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
+        )
         .route("/{token}/screen", get(sharing::screen))
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
