@@ -5,6 +5,8 @@
     "requestPermissions":[{"name":"ohos.permission.INTERNET"}],
     "abilities":[{
       "name":"EntryAbility","srcEntry":"./ets/entryability/EntryAbility.ets","exported":true,
+      "startWindowIcon":"$media:icon",
+      "startWindowBackground":"$color:start_window_background",
       "skills":[{"entities":["entity.system.home"],"actions":["action.system.home"]}]
     }]
   }
