@@ -1823,3 +1823,28 @@ it("待备份和网盘备份列表共用单行文件名，保留完整名称和�
   expect(view.get(".cloud-file small").text()).toBe("1.0 KB");
   expect(view.get(".cloud-file button").attributes("aria-label")).toBe("下载 " + name);
 });
+
+it.each([idle,connected])("设置可直接编辑首页并按连接状态备份 $status", async state => {
+  responses.baidu_auth_status = state;
+  const view = await render(App);
+  await click(view,"设置");
+  const field = view.get("#homepage-url");
+  await field.setValue("javascript:alert(1)");
+  await view.get(".home-settings form").trigger("submit");
+  await flushPromises();
+  expect(field.attributes("aria-invalid")).toBe("true");
+  expect(invoke).not.toHaveBeenCalledWith("backup_configuration",expect.anything());
+  await field.setValue("example.org/home?q=1");
+  await view.get(".home-settings form").trigger("submit");
+  await flushPromises();
+  const homepage = "https://example.org/home?q=1";
+  expect(field.element.value).toBe(homepage);
+  expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
+  expect(invoke.mock.calls.filter(([cmd])=>cmd==="backup_configuration"))
+    .toEqual(state===connected ? [["backup_configuration",{folder:"AutoBackup",homepage}]] : []);
+  await click(view,"浏览器");
+  expect(invoke).toHaveBeenCalledWith("open_browser",{address:homepage});
+  await click(view,"设置");
+  await click(view,"恢复默认首页");
+  expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
+});

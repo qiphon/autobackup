@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
-import { savedHomepage } from "./homepage";
+import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
@@ -31,6 +31,27 @@ const settingsOpen = ref(false);
 watch(settingsOpen, open => {
   if (open && document.scrollingElement) document.scrollingElement.scrollTop = 0;
 }, { flush: "post" });
+const homeDraft = ref(savedHomepage() ?? defaultHomepage);
+const homeNotice = ref("");
+const homeInvalid = ref(false);
+function refreshHome() {
+  homeDraft.value = savedHomepage() ?? defaultHomepage;
+  homeNotice.value = "";
+  homeInvalid.value = false;
+}
+watch(settingsOpen, open => { if (open) refreshHome(); });
+onMounted(() => window.addEventListener("homepage-changed", refreshHome));
+onUnmounted(() => window.removeEventListener("homepage-changed", refreshHome));
+function saveHome(value: string) {
+  try {
+    saveHomepage(value);
+    homeNotice.value = "首页已保存到本机。";
+    if (status.value === "connected") void backupConfiguration();
+  } catch {
+    homeInvalid.value = true;
+    homeNotice.value = "无法保存首页，请检查本机存储并输入不含账号密码的 HTTP 或 HTTPS 网址。";
+  }
+}
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function openBrowserTab() {
   settingsOpen.value = false;
@@ -431,6 +452,23 @@ onUnmounted(() => {
         <p v-else-if="recovery === 'clear_failed'" class="error" role="alert">本机凭据已清除，但系统恢复副本未确认删除。请恢复 Google Play 服务后重启应用重试。</p>
       </section>
     </main>
+    <section v-if="settingsOpen" class="card home-settings" aria-labelledby="home-title">
+      <h2 id="home-title">浏览器首页</h2>
+      <form class="auth-form" @submit.prevent="saveHome(homeDraft)">
+        <label for="homepage-url">首页网址</label>
+        <input id="homepage-url" v-model="homeDraft" required inputmode="url" autocapitalize="none"
+          spellcheck="false" autocomplete="off" :aria-invalid="homeInvalid" aria-describedby="home-hint"
+          @input="homeNotice = ''; homeInvalid = false" />
+        <small id="home-hint">{{ status === 'connected' ? '保存后自动备份完整网址到百度网盘。' : '连接百度网盘后可通过「备份配置」备份完整网址。' }}请勿填写含私密信息的链接。</small>
+        <div class="home-buttons">
+          <button class="primary" type="submit">保存首页</button>
+          <button type="button" @click="saveHome(defaultHomepage)">恢复默认首页</button>
+        </div>
+        <small v-if="homeNotice" :role="homeInvalid ? 'alert' : 'status'">{{ homeNotice }}
+          {{ !homeInvalid && status === 'connected' ? (backupRunning ? '正在备份…' : backupError || (backupPath ? '已备份到百度网盘。' : '')) : '' }}
+        </small>
+      </form>
+    </section>
     <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
       :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
       :blocked="busy || backupRunning || fileBusy"
@@ -439,6 +477,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.home-settings { margin-block: 16px; }
+.home-settings h2 { margin-bottom: 12px; }
+.home-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .exit-dialog { width: min(90vw, 360px); margin: auto; color: var(--foreground); }
 .exit-dialog::backdrop { background: rgb(0 0 0 / 50%); }
 .exit-dialog p { margin-block: 12px 20px; }
