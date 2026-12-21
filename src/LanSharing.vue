@@ -8,10 +8,12 @@ import LanChat from "./LanChat.vue";
 import { invoke } from "./diagnostics";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 
+type Known = { name: string; ip: string };
 type Device = { name: string; ip: string; port: number };
 type Connection = { name: string; link: string };
 type Snapshot = {
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
+  known?: Known[];
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
   address?: string; scanner?: boolean; reconnecting?: string[];
   connections: Connection[]; clipboard: string | null; error: string | null;
@@ -35,6 +37,18 @@ const busy = ref(false);
 const problem = ref("");
 const notice = ref("");
 let timer: ReturnType<typeof setInterval> | undefined;
+
+function matchDevice(saved: Known) {
+  const candidates = snapshot.value?.devices.filter(d => d.name === saved.name) ?? [];
+  return candidates.find(d => d.ip === saved.ip) ?? (candidates.length === 1 ? candidates[0] : undefined);
+}
+
+function forget(saved: Known) {
+  void run(async () => {
+    await invoke("forget_lan_device", {device:saved});
+    notice.value = "已移除历史记录，不影响当前连接。";
+  });
+}
 
 function cancelPairing() {
   device.value = null;
@@ -92,6 +106,8 @@ async function refresh(mutation = false) {
     cancelPairing();
   }
   if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
+  if (snapshot.value && JSON.stringify(snapshot.value.known ?? []) !== JSON.stringify(fresh.known ?? []))
+    emit("configurationChanged");
   snapshot.value = fresh;
   if (!peer.value && fresh.connections.length === 1) peer.value = fresh.connections[0];
   if (peer.value) {
@@ -219,6 +235,20 @@ onUnmounted(() => clearInterval(timer));
       <small role="status">{{ syncStatus || "用户名会随配置备份到百度网盘。" }}</small>
     </form>
 
+    <template v-if="snapshot?.known?.length">
+      <h3>曾连接的设备</h3>
+      <small>共享开启时，下次启动会自动查找。连接前仍需验证配对码。</small>
+      <ul>
+        <li v-for="item in snapshot.known" :key="item.ip + '/' + item.name">
+          <span>{{ item.name }} <small>{{ item.ip }} · {{ !snapshot.enabled ? "共享已关闭" : !matchDevice(item) ? "暂未发现" : matchDevice(item)?.ip === item.ip ? "已发现" : "发现同名设备" }}</small></span>
+          <div class="controls">
+            <button v-if="snapshot.enabled && matchDevice(item)" :disabled="busy"
+              @click="beginPairing(matchDevice(item) ?? null)">配对</button>
+            <button :disabled="busy" @click="forget(item)">忘记</button>
+          </div>
+        </li>
+      </ul>
+    </template>
     <p v-if="snapshot?.network_changed" role="alert" class="error">原网络已断开。请关闭共享，选择新网络后重新开启，使用新地址和配对码连接。</p>
     <template v-else-if="snapshot?.enabled">
       <div class="local-endpoint">

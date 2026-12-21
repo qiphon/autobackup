@@ -38,6 +38,11 @@ async fn two_interfaces_pair_exchange_data_revoke_and_repair() {
     let (right, b) = fixture.device(3).await;
     let sender = left.sharing.as_ref().unwrap();
     let receiver = right.sharing.as_ref().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for side in [sender, receiver] {
+        let tx = tx.clone();
+        side.on_pair(move |peer| { tx.send(peer.name.clone()).unwrap(); });
+    }
     let pin = receiver.pin().await;
     assert!(
         sender
@@ -65,7 +70,11 @@ async fn two_interfaces_pair_exchange_data_revoke_and_repair() {
             .contains("配对码错误")
     );
     assert!(receiver.connections().await.is_empty());
+    assert!(rx.try_recv().is_err());
     sender.connect(b.clone(), pin.to_uppercase()).await.unwrap();
+    let mut names = [rx.try_recv().unwrap(),rx.try_recv().unwrap()];
+    names.sort();
+    assert_eq!(names, ["设备2", "设备3"]);
     assert_ne!(pin, receiver.pin().await);
     assert!(sender.connect(b.clone(), pin).await.is_err());
     let send = sender.connections().await.pop().unwrap().link;

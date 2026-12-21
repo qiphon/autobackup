@@ -97,7 +97,10 @@ struct Peer {
     received: u64,
 }
 
+type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
+
 pub struct Sharing {
+    on_pair: std::sync::OnceLock<OnPair>,
     http: std::sync::OnceLock<reqwest::Client>,
     pairing: Mutex<Pairing>,
     own: Connection,
@@ -113,8 +116,13 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Sharing {
+    pub fn on_pair(&self, handler: impl Fn(&Connection) + Send + Sync + 'static) {
+        let _ = self.on_pair.set(Box::new(handler));
+    }
+
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
+            on_pair: Default::default(),
             http: std::sync::OnceLock::new(),
             pairing: Mutex::new(Pairing::new()),
             own: Connection { name, link: url },
@@ -211,6 +219,11 @@ impl Sharing {
                 received: 0,
             },
         );
+        let connected = peers[&link].device.clone();
+        drop(peers);
+        if let Some(handler) = self.on_pair.get() {
+            handler(&connected);
+        }
         if sessions {
             let weak = Arc::downgrade(self);
             let http = self.client()?;

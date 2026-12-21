@@ -14,6 +14,7 @@ mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
+mod known_devices;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod mac_folder;
 mod permissions;
@@ -109,6 +110,9 @@ pub fn run() {
             lan::lan_history,
             lan::lan_send,
             lan::lan_download,
+            known_devices::lan_resume,
+            known_devices::restore_lan_devices,
+            known_devices::forget_lan_device,
             lan_sharing::lan_sharing_start,
             lan_sharing::lan_sharing_stop,
             lan_sharing::lan_sharing_status,

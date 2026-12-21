@@ -87,11 +87,11 @@ function backupLanName() {
 }
 const lanSyncStatus = computed(() => {
   if (status.value !== "connected") return "连接百度网盘后，可通过「备份配置」保存用户名。";
-  if (!lanBackupRequested.value) return "保存用户名时会自动备份配置到百度网盘。";
+  if (!lanBackupRequested.value) return "用户名和历史设备变更时自动备份到百度网盘。";
   if (backupRunning.value) return "正在备份配置到百度网盘…";
   if (backupError.value) return backupError.value;
   if (backupPath.value) return "配置已备份到百度网盘。";
-  return "保存用户名时会自动备份配置到百度网盘。";
+  return "用户名和历史设备变更时自动备份到百度网盘。";
 });
 
 const includeBookmarks = ref(false);
@@ -248,6 +248,7 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
+  void invoke("lan_resume").catch(() => { /* Retry manually on the LAN page. */ });
   void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
   window.addEventListener("autobackup-back", back);
   window.addEventListener("autobackup-exit", requestExit);
@@ -430,7 +431,7 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <small>配置包含已保存的局域网用户名和浏览器首页完整网址。</small>
+            <small>配置包含局域网用户名、历史设备名和内网 IP、浏览器首页完整网址。</small>
             <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
               本次备份包含浏览器书签</label>
             <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>

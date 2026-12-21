@@ -3,6 +3,7 @@ use autobackup_lan::{
     sharing::{Connection, Device, valid_name},
 };
 use serde::Serialize;
+use crate::known_devices;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
@@ -12,7 +13,6 @@ struct Active {
     automatic: bool,
     session: Session,
     ip: std::net::Ipv4Addr,
-    #[cfg(not(target_os = "ios"))]
     beacon: Option<autobackup_lan::beacon::Beacon>,
     #[cfg(not(target_os = "ios"))]
     discovery: Option<autobackup_lan::discovery::Discovery>,
@@ -34,6 +34,7 @@ pub struct Snapshot {
     scanner: bool,
     reconnecting: Vec<String>,
     devices: Vec<Device>,
+    known: Vec<known_devices::Known>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
     error: Option<String>,
@@ -122,12 +123,22 @@ pub async fn lan_sharing_start(app: AppHandle, name: String, local_ip: Option<st
     let session = Session::share(crate::lan::directory(&app)?, ip, name.clone())
         .await
         .map_err(|_| "无法开启局域网共享。")?;
-    *active = Some(advertise(&app, session, interface, name, local_ip.is_none()).await?);
+    let next = advertise(&app, session, interface, name, local_ip.is_none()).await?;
+    known_devices::set_resume(&app,true,local_ip)?;
+    *active = Some(next);
     Ok(())
 }
 
 async fn advertise(app: &AppHandle, session: Session, interface: &network::Interface, name: String, automatic: bool) -> Result<Active, String> {
     let ip = interface.ip;
+    let sharing = session.sharing.as_ref().ok_or("共享未开启")?;
+    let file = known_devices::path(app)?;
+    sharing.on_pair(move |peer| {
+        let _ = known_devices::remember(file.clone(), peer);
+    });
+    for peer in sharing.connections().await {
+        known_devices::remember(known_devices::path(app)?,&peer)?;
+    }
     let port = url::Url::parse(&session.url)
         .ok()
         .and_then(|url| url.port())
@@ -136,7 +147,6 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
     // Multicast discovery can be unavailable even when unicast works.
     #[cfg(not(target_os = "ios"))]
     let discovery = autobackup_lan::discovery::Discovery::start(&name, ip, port).ok();
-    #[cfg(not(target_os = "ios"))]
     let beacon = autobackup_lan::beacon::Beacon::start(interface, &name, port).await.ok();
     #[cfg(not(target_os = "ios"))]
     let available = discovery.is_some() || beacon.is_some();
@@ -146,10 +156,12 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
     let available = native::<serde_json::Value>(
         app, "startDiscovery", serde_json::json!({ "name": name, "port": port }),
     ).await.is_ok() && available;
+    if let Some(beacon) = &beacon {
+        beacon.set_known(known_devices::saved(app)?.into_iter().map(|d| d.ip).filter(|i| *i!=ip).collect());
+    }
     Ok(Active {
         automatic,
         ip,
-        #[cfg(not(target_os = "ios"))]
         beacon,
         address: format!("{ip}:{port}"),
         discovery_error: (!available).then(|| "附近设备发现不可用，请扫码或输入地址连接。".into()),
@@ -164,17 +176,19 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
     active.take();
+    let saved = known_devices::set_resume(&app,false,None);
     crate::cast::stop(&app).await;
     #[cfg(mobile)]
     {
         let _: serde_json::Value = native(&app, "stopDiscovery", ()).await?;
     }
-    Ok(())
+    saved
 }
 
 #[tauri::command]
 pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
     let name = saved_name(&app)?;
+    let known = known_devices::saved(&app)?;
     let interfaces = network::interfaces();
     let state = app.state::<Nearby>();
     let lock = state.0.lock().await;
@@ -182,6 +196,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         return Ok(Snapshot {
             name,
             interfaces,
+            known,
             ..Snapshot::default()
         });
     };
@@ -201,8 +216,8 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         }
     };
     let mut devices = devices;
-    #[cfg(not(target_os = "ios"))]
     if let Some(beacon) = &active.beacon {
+        beacon.set_known(known.iter().map(|d|d.ip).filter(|ip|*ip!=active.ip).collect());
         beacon.append(&mut devices);
     }
     devices.retain(|d| autobackup_lan::lan_ip(d.ip) && d.port != 0 && valid_name(&d.name)
@@ -216,6 +231,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         name,
         pin: Some(sharing.pin().await),
         address: Some(active.address.clone()),
+        known,
         scanner: cfg!(mobile),
         reconnecting: sharing.reconnecting().await,
         devices,
@@ -251,7 +267,6 @@ pub async fn lan_sharing_connect(
                     .await.map_err(|_| "无法在目标网络开启共享。")?;
                 session.sharing.as_ref().ok_or("共享未开启")?.connect(device, pin.trim().to_owned()).await?;
                 if !sharing.connections().await.is_empty() { return Err("已有新连接，请重试。".into()); }
-                #[cfg(not(target_os = "ios"))]
                 if let Some(old) = slot.as_mut() { old.beacon.take(); }
                 *slot = Some(advertise(&app, session, interface, name, true).await?);
                 return Ok(());

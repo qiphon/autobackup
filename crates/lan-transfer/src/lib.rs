@@ -1,4 +1,3 @@
-#[cfg(not(target_os = "ios"))]
 pub mod beacon;
 #[cfg(not(target_os = "ios"))]
 pub mod discovery;
