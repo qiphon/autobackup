@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { QrcodeSvg } from "qrcode.vue";
 import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
-import { parseEndpoint, parsePairCode } from "./lanPairing";
+import { manualEndpoint, parsePairCode } from "./lanPairing";
 import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
 import LanChat from "./LanChat.vue";
@@ -165,7 +165,7 @@ function toggle() {
 
 function connect() {
   void run(async () => {
-    const target = manual.value ? parseEndpoint(address.value) : device.value;
+    const target = manual.value ? manualEndpoint(address.value) : device.value;
     if (!target) return;
     checkTarget(target);
     const code = pin.value.replace(/[\s-]/g, "").toLowerCase();
@@ -244,6 +244,7 @@ onUnmounted(() => clearInterval(timer));
           <div class="controls">
             <button v-if="snapshot.enabled && matchDevice(item)" :disabled="busy"
               @click="beginPairing(matchDevice(item) ?? null)">配对</button>
+            <button v-else-if="snapshot.enabled" :disabled="busy" @click="beginPairing(null); address = item.ip">按 IP 连接</button>
             <button :disabled="busy" @click="forget(item)">忘记</button>
           </div>
         </li>
@@ -282,8 +283,9 @@ onUnmounted(() => clearInterval(timer));
       </ul>
       <form v-if="manual || device" ref="pairingForm" class="settings pairing" @submit.prevent="connect">
         <template v-if="manual">
-          <label for="device-address">对方地址和端口</label>
-          <input id="device-address" v-model="address" required maxlength="21" autocomplete="off" placeholder="192.168.1.20:52180" />
+          <label for="device-address">对方 IP 或 IP:端口</label>
+          <input id="device-address" v-model="address" required maxlength="21" autocomplete="off" placeholder="192.168.1.20" />
+          <small>跨网段可直接输入对方 IP。默认使用 TCP 45873，若对方显示其他端口，请一并填写。两端网络需允许双向访问。</small>
         </template>
         <label for="pair-code">{{ device?.name || "对方" }} 的配对码</label>
         <small v-if="device">{{ device.ip }}:{{ device.port }}</small>

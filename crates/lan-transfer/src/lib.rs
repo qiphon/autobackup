@@ -78,7 +78,15 @@ impl Session {
                 "LAN IPv4 required",
             ));
         }
-        let listener = TcpListener::bind((ip, 0)).await?;
+        // A predictable TCP port allows a narrow inter-VLAN firewall rule.
+        // Temporary upload links still use ephemeral ports.
+        let port = if name.is_some() { 45873 } else { 0 };
+        let listener = match TcpListener::bind((ip, port)).await {
+            Err(e) if port != 0 && e.kind() == io::ErrorKind::AddrInUse => {
+                TcpListener::bind((ip, 0)).await?
+            }
+            result => result?,
+        };
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
         let url = format!("http://{address}/{token}");

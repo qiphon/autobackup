@@ -182,3 +182,19 @@ async fn three_devices_keep_independent_sessions_and_handle_stopped_listener() {
         Some("在线")
     );
 }
+
+#[tokio::test]
+async fn sharing_falls_back_when_the_routed_port_is_busy() {
+    let fixture = Fixture::new();
+    let ip = Ipv4Addr::new(127, 77, 2, 4);
+    let occupied = TcpListener::bind((ip, 45873)).await.unwrap();
+    let session = Session::share(fixture.0.clone(), ip, "Mac".into())
+        .await
+        .unwrap();
+    assert_ne!(invite_url(&session.url).unwrap().port(), Some(45873));
+    drop(occupied);
+    let next = Session::share(fixture.0.clone(), ip, "Mac".into())
+        .await
+        .unwrap();
+    assert_eq!(invite_url(&next.url).unwrap().port(), Some(45873));
+}

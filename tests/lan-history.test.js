@@ -34,3 +34,20 @@ it.each([true,false])("restores configuration with or without device history (%s
   expect(view.text()).toContain("配置已恢复");
   view.unmount();
 });
+
+it("跨网段未收到广播时通过历史 IP 直接配对", async () => {
+  const snapshot = {enabled:true, known, address:"10.2.0.3:45873", devices:[], connections:[], clipboard:null};
+  invoke.mockImplementation(async cmd => cmd === "lan_sharing_status" ? snapshot : undefined);
+  const view = mount(LanSharing);
+  await flushPromises();
+  await view.findAll("button").find(b => b.text() === "按 IP 连接").trigger("click");
+  expect(view.get("#device-address").element.value).toBe(known[0].ip);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await view.get("#pair-code").setValue("abcdef012345");
+  await view.get(".pairing").trigger("submit");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect", {
+    device:{name:known[0].ip, ip:known[0].ip, port:45873}, pin:"abcdef012345"
+  });
+  view.unmount();
+});

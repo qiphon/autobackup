@@ -86,6 +86,15 @@ impl Beacon {
         let worker = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(4));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Use a symmetric UDP flow for stateful routers, but never advertise
+            // an address different from the interface hosting the TCP listener.
+            let unicast = |ip| {
+                if crate::network::route_ip(ip) == Some(local) {
+                    &receive
+                } else {
+                    &send
+                }
+            };
             let mut buf = [0u8; 513];
             loop {
                 tokio::select! {
@@ -93,7 +102,7 @@ impl Beacon {
                         if let Some(ip)=target { let _=send.send_to(&packet,(ip,PORT)).await; }
                         if round == 0 {
                             let ips = targets.lock().map(|g|g.clone()).unwrap_or_default();
-                            for ip in ips { if Some(ip) != target && lan_ip(ip) && ip != local { let _=send.send_to(&probe,(ip,PORT)).await; } }
+                            for ip in ips { if Some(ip) != target && lan_ip(ip) && ip != local { let _=unicast(ip).send_to(&probe,(ip,PORT)).await; } }
                         }
                         round=(round+1)%3;
                         if let Ok(mut map)=found.lock() {map.retain(|_,(_,t)|t.elapsed()<TTL);}
@@ -101,7 +110,7 @@ impl Beacon {
                     result=receive.recv_from(&mut buf)=>{
                         let Ok((n,SocketAddr::V4(src)))=result else {break};
                         if buf[..n] == probe && lan_ip(*src.ip()) && *src.ip()!=local {
-                            let _=send.send_to(&packet,(*src.ip(),PORT)).await;
+                            let _=unicast(*src.ip()).send_to(&packet,(*src.ip(),PORT)).await;
                             continue;
                         }
                         if let Some(device)=decode(&buf[..n],*src.ip(),local)
