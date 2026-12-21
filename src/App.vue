@@ -94,14 +94,14 @@ const lanSyncStatus = computed(() => {
   return "用户名和历史设备变更时自动备份到百度网盘。";
 });
 
-const includeBookmarks = ref(false);
+const backupScope = "每次备份都包含百度网盘授权方式、局域网用户名、历史设备名称和内网 IP、已设置的浏览器首页，以及全部书签的名称、分类和网址。";
+const backupPrivacy = "网盘以明文 JSON 保存完整网址（含查询参数），请勿保存含私密信息的链接。备份不含应用密钥或登录令牌。";
+
 async function manualBackup() {
   saveBackupFolder();
-  const include = includeBookmarks.value;
-  includeBookmarks.value = false;
-  await backupConfiguration(include);
+  await backupConfiguration();
 }
-async function backupConfiguration(withBookmarks = false) {
+async function backupConfiguration() {
   if (status.value !== "connected") return;
   backupRequested = true;
   if (backupRunning.value) return;
@@ -112,11 +112,11 @@ async function backupConfiguration(withBookmarks = false) {
       backupPath.value = "";
       backupError.value = "";
       try {
-        const options = withBookmarks ? {bookmarks: await updateBookmarks()} : {};
-        withBookmarks = false;
+        const bookmarks = await updateBookmarks();
+        if (status.value !== "connected") break;
         const homepage = savedHomepage();
         const path = await invoke<string>("backup_configuration", {
-          folder: backupFolder.value, ...options, ...(homepage ? { homepage } : {}),
+          folder: backupFolder.value, bookmarks, ...(homepage ? { homepage } : {}),
         });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
@@ -397,7 +397,7 @@ onUnmounted(() => {
               <input id="backup-folder" v-model.trim="backupFolder" required
                 aria-describedby="backup-folder-hint" />
             </div>
-            <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。</p>
+            <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。{{ backupScope }}{{ backupPrivacy }}</p>
 
             <button class="primary" :disabled="busy">
               {{ busy ? "正在处理…" : "获取设备授权码" }}
@@ -431,10 +431,8 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <small>配置包含局域网用户名、历史设备名和内网 IP、浏览器首页完整网址。</small>
-            <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
-              本次备份包含浏览器书签</label>
-            <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>
+            <small>{{ backupScope }}</small>
+            <small>{{ backupPrivacy }}</small>
             <button class="secondary" :disabled="backupRunning || fileBusy" type="submit">备份配置</button>
           </form>
           <button class="secondary disconnect" type="button" :disabled="busy || fileBusy" @click="reset()">断开连接</button>
@@ -491,7 +489,7 @@ onUnmounted(() => {
   padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
     max(36px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
-.topbar, .brand, .connection, .steps, .steps li, .session-note, .bookmark-option {
+.topbar, .brand, .connection, .steps, .steps li, .session-note {
   display: flex; align-items: center; gap: 9px;
 }
 .topbar { padding-block: 6px 20px; flex-wrap: wrap; gap: 12px; }
