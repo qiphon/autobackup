@@ -92,6 +92,9 @@ struct Peer {
     grant: String,
     key: [u8; 32],
     missed: u32,
+    history: std::collections::VecDeque<Message>,
+    sent: u64,
+    received: u64,
 }
 
 pub struct Sharing {
@@ -203,6 +206,9 @@ impl Sharing {
                 grant,
                 key,
                 missed: 0,
+                history: Default::default(),
+                sent: 0,
+                received: 0,
             },
         );
         if sessions {
@@ -293,7 +299,7 @@ impl Sharing {
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    "连接超时，请确认两端连接同一局域网，并检查防火墙、VPN 和访客网络隔离。"
+                    "连接超时，请检查网段间双向路由、防火墙、VPN 和访客隔离。"
                 } else {
                     "无法连接对方，请确认共享已开启，核对地址和端口，检查本机网络选择及局域网权限。"
                 }
@@ -587,6 +593,122 @@ pub(crate) async fn clipboard(
         return Err((StatusCode::BAD_REQUEST, "文本不能为空"));
     }
     *sharing.clipboard.lock().await = Some(text);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Clone, Serialize)]
+pub struct Message {
+    pub mine: bool,
+    pub text: String,
+}
+
+impl Peer {
+    fn append(&mut self, mine: bool, text: String) {
+        if self.history.len() >= 100 {
+            self.history.pop_front();
+        }
+        self.history.push_back(Message { mine, text });
+    }
+}
+
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+
+fn chat_key(secret: &[u8; 32], grant: &str) -> LessSafeKey {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("session key");
+    mac.update(b"autobackup/chat/v1:");
+    mac.update(grant.as_bytes());
+    LessSafeKey::new(
+        UnboundKey::new(&CHACHA20_POLY1305, &mac.finalize().into_bytes()).expect("32 bytes"),
+    )
+}
+
+impl Sharing {
+    pub async fn messages(&self, link: &str) -> Vec<Message> {
+        self.peers
+            .lock()
+            .await
+            .get(link)
+            .map(|p| p.history.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn send_message(&self, link: &str, text: String) -> Result<(), String> {
+        if text.trim().is_empty() || text.len() > 4096 {
+            return Err("消息不能为空或超过 4096 字节。".into());
+        }
+        let (secret, seq) = {
+            let mut peers = self.peers.lock().await;
+            let peer = peers.get_mut(link).ok_or("设备已断开。")?;
+            peer.sent += 1;
+            (peer.key, peer.sent)
+        };
+        let grant = link.rsplit('/').next().ok_or("设备地址无效")?;
+        let mut body = text.as_bytes().to_vec();
+        let mut nonce = [0; 12];
+        nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        chat_key(&secret, grant)
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut body)
+            .map_err(|_| "消息加密失败")?;
+        body.extend_from_slice(&seq.to_be_bytes());
+        let response = self
+            .client()?
+            .post(format!("{link}/message"))
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "未收到发送确认，请检查连接。")?;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err("发送失败，请确认双方已更新并重新配对。".into());
+        }
+        if let Some(peer) = self
+            .peers
+            .lock()
+            .await
+            .get_mut(link)
+            .filter(|p| p.key == secret)
+        {
+            peer.append(true, text);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn message(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, HttpError> {
+    crate::authorize_data(&receiver, &token).await?;
+    let denied = (StatusCode::FORBIDDEN, "消息无效");
+    let sharing = receiver.sharing.as_ref().ok_or(denied)?;
+    let mut peers = sharing.peers.lock().await;
+    let peer = peers
+        .values_mut()
+        .find(|p| p.grant == token)
+        .ok_or(denied)?;
+    if !(25..=4120).contains(&body.len())
+        || !matches!(invite_url(&peer.device.link).and_then(|url|url.host_str().map(str::to_owned)),Some(ip) if ip==source.ip().to_string())
+    {
+        return Err(denied);
+    }
+    let (ciphertext, counter) = body.split_at(body.len() - 8);
+    let seq = u64::from_be_bytes(counter.try_into().map_err(|_| denied)?);
+    if seq <= peer.received {
+        return Err(denied);
+    }
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(counter);
+    let mut data = ciphertext.to_vec();
+    let plain = chat_key(&peer.key, &token)
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
+        .map_err(|_| denied)?;
+    let text = std::str::from_utf8(plain).map_err(|_| denied)?;
+    if text.trim().is_empty() {
+        return Err(denied);
+    }
+    peer.received = seq;
+    peer.append(false, text.to_owned());
     Ok(StatusCode::NO_CONTENT)
 }
 

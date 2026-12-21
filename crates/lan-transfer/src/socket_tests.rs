@@ -15,7 +15,7 @@ impl Fixture {
         Self(std::env::temp_dir().join(Uuid::new_v4().simple().to_string()))
     }
     async fn device(&self, id: u8) -> (Session, Device) {
-        let ip = Ipv4Addr::new(127, 77, 0, id);
+        let ip = Ipv4Addr::new(127, 77, id, id);
         let name = format!("设备{id}");
         let session = Session::share(self.0.join(&name), ip, name.clone())
             .await
@@ -70,6 +70,12 @@ async fn two_interfaces_pair_exchange_data_revoke_and_repair() {
     assert!(sender.connect(b.clone(), pin).await.is_err());
     let send = sender.connections().await.pop().unwrap().link;
     let back = receiver.connections().await.pop().unwrap().link;
+    sender.send_message(&send,"你好".into()).await.unwrap();
+    receiver.send_message(&back,"收到".into()).await.unwrap();
+    assert_eq!(sender.messages(&send).await[1].text,"收到");
+    assert!(!receiver.messages(&back).await[0].mine);
+    assert!(sender.messages("other").await.is_empty());
+    assert!(sender.send_message(&send," ".into()).await.is_err());
     assert_eq!(
         sender.screen_key(&send).await.unwrap(),
         receiver.screen_key(&back).await.unwrap()
@@ -133,6 +139,9 @@ async fn three_devices_keep_independent_sessions_and_handle_stopped_listener() {
     let peers = hub.connections().await;
     assert_eq!(peers.len(), 2);
     let target = peers.iter().find(|p| p.name == c.name).unwrap();
+    hub.send_message(&target.link, "私信".into()).await.unwrap();
+    let unrelated = peers.iter().find(|p| p.name != c.name).unwrap();
+    assert!(hub.messages(&unrelated.link).await.is_empty());
     third
         .sharing
         .as_ref()
@@ -146,6 +155,8 @@ async fn three_devices_keep_independent_sessions_and_handle_stopped_listener() {
             .is_err()
     );
     assert_eq!(hub.connections().await.len(), 1);
+    assert!(hub.messages(&target.link).await.is_empty());
+    assert!(hub.send_message(&target.link,"断开".into()).await.is_err());
     drop(third);
     tokio::task::yield_now().await;
     assert!(hub.connect(c, "abcdef123456".into()).await.is_err());

@@ -135,6 +135,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
             "/{token}/pointer",
             post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
         )
+        .route("/{token}/message", post(sharing::message).layer(DefaultBodyLimit::max(4128)))
         .route("/{token}/screen", get(sharing::screen))
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
@@ -144,7 +145,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
 pub fn lan_ip(ip: Ipv4Addr) -> bool {
     // Only the isolated Linux socket fixture opts in to its loopback aliases.
     #[cfg(all(test, target_os = "linux"))]
-    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 0, 2..=4]) {
+    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 2..=4, 2..=4]) {
         return true;
     }
     ip.is_private() || ip.is_link_local()

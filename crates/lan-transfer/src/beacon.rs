@@ -28,12 +28,8 @@ struct Announcement {
     port: u16,
 }
 
-fn decode(bytes: &[u8], from: Ipv4Addr, local: Ipv4Addr, mask: u32) -> Option<Device> {
-    if bytes.len() > 512
-        || from == local
-        || !lan_ip(from)
-        || (u32::from(from) & mask) != (u32::from(local) & mask)
-    {
+fn decode(bytes: &[u8], from: Ipv4Addr, local: Ipv4Addr) -> Option<Device> {
+    if bytes.len() > 512 || from == local || !lan_ip(from) {
         return None;
     }
     let msg: Announcement = serde_json::from_slice(bytes).ok()?;
@@ -94,7 +90,7 @@ impl Beacon {
                     }
                     result=receive.recv_from(&mut buf)=>{
                         let Ok((n,SocketAddr::V4(src)))=result else {break};
-                        if let Some(device)=decode(&buf[..n],*src.ip(),local,mask)
+                        if let Some(device)=decode(&buf[..n],*src.ip(),local)
                             && let Ok(mut map)=found.lock() {
                             let key=(device.ip,device.port);
                             if map.len()<128 || map.contains_key(&key) {map.insert(key,(device,Instant::now()));}
@@ -123,17 +119,13 @@ impl Drop for Beacon {
 mod tests {
     use super::*;
     #[test]
-    fn accepts_only_same_network_valid_announcements_and_expires_duplicates() {
+    fn accepts_routed_private_valid_announcements_and_expires_duplicates() {
         let local = Ipv4Addr::new(192, 168, 1, 2);
         let other = Ipv4Addr::new(192, 168, 1, 3);
-        let parse = |data: &[u8], ip| decode(data, ip, local, 0xffffff00);
+        let parse = |data: &[u8], ip| decode(data, ip, local);
         let good = br#"{"protocol":"autobackup-lan-v1","name":"Mac","port":4321}"#;
-        for ip in [
-            local,
-            Ipv4Addr::new(192, 168, 2, 3),
-            Ipv4Addr::LOCALHOST,
-            Ipv4Addr::new(8, 8, 8, 8),
-        ] {
+        assert!(parse(good, Ipv4Addr::new(192, 168, 2, 3)).is_some());
+        for ip in [local, Ipv4Addr::LOCALHOST, Ipv4Addr::new(8, 8, 8, 8)] {
             assert!(parse(good, ip).is_none());
         }
         for data in [

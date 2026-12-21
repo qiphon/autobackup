@@ -4,6 +4,7 @@ import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
 import { parseEndpoint, parsePairCode } from "./lanPairing";
 import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
+import LanChat from "./LanChat.vue";
 import { invoke } from "./diagnostics";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 
@@ -92,6 +93,7 @@ async function refresh(mutation = false) {
   }
   if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
   snapshot.value = fresh;
+  if (!peer.value && fresh.connections.length === 1) peer.value = fresh.connections[0];
   if (peer.value) {
     peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
     if (!peer.value) text.value = "";
@@ -240,8 +242,8 @@ onUnmounted(() => clearInterval(timer));
           role="img" aria-label="本机一次性配对二维码" />
         <small>请在另一台手机的「局域网互传」中扫码连接。</small>
       </div>
-      <h3>同一网络的设备</h3>
-      <p v-if="!snapshot.devices.length">请在另一台设备开启共享。找不到设备时可扫码或手动输入对方的本机地址和端口。</p>
+      <h3>附近设备</h3>
+      <p v-if="!snapshot.devices.length">跨网段请扫码或手动输入对方地址和端口。两端需开启共享，且网段间允许双向访问。</p>
       <ul v-else>
         <li v-for="entry in snapshot.devices" :key="`${entry.ip}:${entry.port}`">
           <span>{{ entry.name }} <small>{{ entry.ip }}:{{ entry.port }}</small></span>
@@ -270,13 +272,14 @@ onUnmounted(() => clearInterval(timer));
             <small v-if="snapshot.reconnecting?.includes(connection.link)" role="status">正在重连…</small>
           </span>
           <div class="controls">
-            <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">选择</button>
+            <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">聊天与共享</button>
             <button type="button" :disabled="busy" :aria-label="'断开与' + connection.name + '的连接'" @click="disconnect(connection)">
               <Unplug :size="15" aria-hidden="true"/>断开
             </button>
           </div>
         </li>
       </ul>
+      <LanChat v-if="peer" :key="peer.link" :link="peer.link" :name="peer.name" />
       <MouseShare v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <div v-if="peer" class="paired">

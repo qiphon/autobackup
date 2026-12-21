@@ -115,6 +115,8 @@ pub fn run() {
             lan_sharing::lan_sharing_connect,
             lan_sharing::lan_sharing_disconnect,
             lan_sharing::lan_scan_pair,
+            lan_sharing::lan_messages,
+            lan_sharing::lan_send_message,
             lan_sharing::lan_sharing_clipboard,
             #[cfg(desktop)]
             cast::open_cast_window,
