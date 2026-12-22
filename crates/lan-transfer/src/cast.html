@@ -8,9 +8,17 @@ video{display:block;width:100%;max-height:48vh;margin-top:16px;border-radius:12p
 </style>
 <h1>投屏到 __HOST__</h1>
 <p>仅在可信内网使用，画面未经加密。允许弹窗并保留连接窗口，返回此页选择要分享的内容。请勿分享此文件。</p>
+<label id="qualityLabel">发送画质（长边上限） <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option></select></label>
 <button id="connect">连接设备</button> <button id="share" disabled>选择画面</button> <button id="stop" disabled>停止投屏</button>
 <p role="status"></p><video muted playsinline></video>
 <script>
+function encodeCast(canvas,edge){
+ for(const q of [edge===960?0.65:edge===1920?0.9:0.8,0.45,0.2,0.09]){
+  const data=canvas.toDataURL('image/jpeg',q).split(',')[1];
+  if(data.length<=800000)return data;
+ }
+ throw Error('投屏画面过大');
+}
 const host='http://__HOST__',key='__KEY__',find=s=>document.querySelector(s);
 const video=find('video'),connect=find('#connect'),share=find('#share'),stop=find('#stop'),note=find('p[role]');
 const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
@@ -28,11 +36,12 @@ function frame(){
  if(ended || !stream)return;
  const w=video.videoWidth,h=video.videoHeight;
  if(!w||!h){timer=setTimeout(frame,100);return}
- const scale=Math.min(1,960/Math.max(w,h));
+ const edge=Number(document.querySelector('#castQuality').value);
+ const scale=Math.min(1,edge/Math.max(w,h));
  const width=Math.round(w*scale),height=Math.round(h*scale);
  if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
  ctx.drawImage(video,0,0,width,height);
- send(canvas.toDataURL('image/jpeg',0.62).split(',')[1]);
+ send(encodeCast(canvas,edge));
 }
 if(!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia){
  connect.disabled=true;note.textContent='请用支持屏幕共享的桌面浏览器打开本地文件。';

@@ -11,6 +11,14 @@ const devices = computed(() => props.standalone ? connected.value : props.peers)
 const opening = ref(false);
 let disposed = false;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+const quality = ref(1440);
+try {
+  const saved = Number(localStorage.getItem("cast.edge"));
+  if ([960, 1440, 1920].includes(saved)) quality.value = saved;
+} catch { /* Storage may be disabled. */ }
+watch(quality, edge => {
+  try { localStorage.setItem("cast.edge", String(edge)); } catch { /* Session only. */ }
+});
 const platform = ref("");
 const views = reactive(new Map<string, View>());
 const frames = computed(() => [...views.entries()].filter(([, view]) => view.image));
@@ -156,7 +164,7 @@ async function start(peer: Peer) {
       await video.play();
     }
     if (id !== generation) return;
-    await invoke("screen_start", { link: peer.link });
+    await invoke("screen_start", { link: peer.link, edge: quality.value });
     if (id !== generation) return;
     pending.value = false;
     async function tick() {
@@ -164,13 +172,17 @@ async function start(peer: Peer) {
       if (id !== generation) return;
       try {
         if (video && video.videoWidth) {
-          const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+          const scale = Math.min(1, quality.value / Math.max(video.videoWidth, video.videoHeight));
           const width = Math.round(video.videoWidth * scale);
           const height = Math.round(video.videoHeight * scale);
           if (canvas.width !== width) canvas.width = width;
           if (canvas.height !== height) canvas.height = height;
           canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
-          await invoke("screen_frame", { frame: canvas.toDataURL("image/jpeg", 0.65).split(",")[1] });
+          const encode = (q: number) => canvas.toDataURL("image/jpeg", q).split(",")[1];
+          let frame = encode(quality.value === 960 ? 0.65 : quality.value === 1440 ? 0.8 : 0.9);
+          if (frame.length > 1500000) frame = encode(0.45);
+          if (frame.length > 1500000) frame = encode(0.2);
+          if (frame.length <= 1500000) await invoke("screen_frame", { frame });
         } else if (!await invoke<boolean>("screen_active")) throw "投屏已结束。";
         if (id === generation) timer = setTimeout(tick, video ? frameDelay(started) : 1000);
       } catch (e) {
@@ -214,6 +226,12 @@ onUnmounted(() => {
   </div>
   <section v-else class="casting" aria-label="局域网投屏">
     <h3><ScreenShare :size="18" /> 屏幕投送</h3>
+    <label>发送画质（长边上限）
+      <select v-model.number="quality" :disabled="pending || (!!sending && ['android', 'ios'].includes(platform))">
+        <option value="960">流畅 · 960 px</option><option value="1440">高清 · 1440 px</option><option value="1920">超清 · 1920 px</option>
+      </select>
+    </label>
+    <small v-if="sending && ['android', 'ios'].includes(platform)">停止投屏后可更改画质。</small>
     <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
     <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
     <div v-if="sending" class="live" role="status">

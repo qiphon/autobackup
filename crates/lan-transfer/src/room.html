@@ -9,6 +9,7 @@
 <form id="login"><input aria-label="浏览器访问码" placeholder="输入设备上的浏览器访问码" required maxlength="12" autocomplete="off" type="password"><button>连接</button></form>
 <main hidden>
 <section style="margin:16px 0;padding:16px;background:#1b1e21;border-radius:14px">
+<label id="qualityLabel">发送画质（长边上限） <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option></select></label>
 <button id="cast">投屏到 AutoBackup</button>
 <button id="endCast" hidden>停止投屏</button>
 <div id="castHint" aria-live="polite" style="margin-top:10px;color:#b5bec5"></div>
@@ -21,6 +22,13 @@
 </main>
 <p role="status"></p>
 <script>
+function encodeCast(canvas,edge){
+ for(const q of [edge===960?0.65:edge===1920?0.9:0.8,0.45,0.2,0.09]){
+  const data=canvas.toDataURL('image/jpeg',q).split(',')[1];
+  if(data.length<=800000)return data;
+ }
+ throw Error('投屏画面过大');
+}
 const $=s=>document.querySelector(s), login=$('#login'), main=$('main'), feed=$('#feed'), statusLine=$('p'), chat=$('#chat'), upload=$('#upload');
 let code='', last='', timer, busy=false;
 async function request(path,options={}){
@@ -90,6 +98,7 @@ function connectFromLink(){
 }
 const castButton=$('#cast'),endCast=$('#endCast'),hint=$('#castHint');
 const direct=globalThis.isSecureContext && !!navigator.mediaDevices?.getDisplayMedia;
+document.querySelector('#qualityLabel').hidden=!direct;
 const instructions=direct?'选择屏幕、窗口或标签页，仅分享画面。':'电脑浏览器点击下载投屏页，3 分钟内打开并连接。仅分享画面，请勿转发文件。';
 hint.textContent=instructions;
 let current=null;
@@ -110,12 +119,13 @@ async function publish(s){
   const video=s.video,canvas=s.canvas;
   const w=video.videoWidth,h=video.videoHeight;
   if(!w||!h)throw Error();
-  const scale=Math.min(1,960/Math.max(w,h));
+  const edge=Number(document.querySelector('#castQuality').value);
+ const scale=Math.min(1,edge/Math.max(w,h));
   const width=Math.round(w*scale),height=Math.round(h*scale);
   if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
   canvas.getContext('2d').drawImage(video,0,0,width,height);
   const res=await fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':s.key},
-   body:canvas.toDataURL('image/jpeg',0.62).split(',')[1],redirect:'error',signal:AbortSignal.timeout(6000)});
+   body:encodeCast(canvas,edge),redirect:'error',signal:AbortSignal.timeout(6000)});
   if(!res.ok)throw Error();
   if(current===s){
    hint.textContent='正在投屏，请在 AutoBackup 中点击「观看投屏」。';

@@ -42,7 +42,10 @@ final class PermissionsPlugin: Plugin {
     private var castGeneration = 0
     private let castContext = CIContext()
 
+    private struct ScreenOptions: Decodable { let edge: Int }
     @objc func screenStart(_ invoke: Invoke) {
+        let edge = (try? invoke.parseArgs(ScreenOptions.self).edge) ?? 1440
+        let quality: CGFloat = edge == 960 ? 0.65 : (edge == 1920 ? 0.9 : 0.8)
         DispatchQueue.main.async {
             let recorder = RPScreenRecorder.shared()
             guard recorder.isAvailable, !recorder.isRecording else {
@@ -65,10 +68,12 @@ final class PermissionsPlugin: Plugin {
                       let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
                 last = now
                 let image = CIImage(cvPixelBuffer: pixels)
-                let scale = min(1, 960 / max(image.extent.width, image.extent.height))
+                let scale = min(1, CGFloat(edge) / max(image.extent.width, image.extent.height))
                 let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 guard let cg = self.castContext.createCGImage(scaled, from: scaled.extent),
-                      let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.65) else { return }
+                      let data = [quality, 0.45, 0.2].lazy.compactMap({ level in
+                          UIImage(cgImage: cg).jpegData(compressionQuality: level)
+                      }).first(where: { $0.count <= 1_125_000 }) else { return }
                 DispatchQueue.main.async {
                     if generation == self.castGeneration { self.castFrame = data.base64EncodedString() }
                 }

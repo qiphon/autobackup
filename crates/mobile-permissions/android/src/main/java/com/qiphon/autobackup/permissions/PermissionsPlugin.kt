@@ -39,6 +39,9 @@ import app.tauri.plugin.Plugin
 private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
 @InvokeArg
+class ScreenOptions { var edge: Int = 1440 }
+
+@InvokeArg
 class DriveVideoArgs {
     lateinit var url: String
     var position: Int = 0
@@ -117,6 +120,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     private var pendingScreen = false
+    private var screenEdge = 1440
 
     @Command
     fun screenStart(invoke: Invoke) {
@@ -126,6 +130,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 return@runOnUiThread
             }
             val manager = host.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            screenEdge = invoke.parseArgs(ScreenOptions::class.java).edge
             pendingScreen = true
             try {
                 startActivityForResult(invoke, requireNotNull(manager).createScreenCaptureIntent(), "screenPermission")
@@ -147,6 +152,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         try {
             ScreenService.ended = false
             val intent = Intent(host, ScreenService::class.java).putExtra("permission", result.data)
+                .putExtra("edge", screenEdge)
             if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent) else host.startService(intent)
             invoke.resolve(JSObject())
         } catch (_: Exception) { invoke.reject("无法启动投屏服务") }
