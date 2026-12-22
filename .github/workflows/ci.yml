@@ -183,7 +183,7 @@ jobs:
             runner: macos-15
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             paths: |
               src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
               src-tauri/target/universal-apple-darwin/release/bundle/AutoBackup.app.zip
@@ -222,7 +222,7 @@ jobs:
         run: |
           set -eo pipefail
           build=(npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES")
-          if [[ "$RUNNER_OS" != macOS || "$TAURI_BUILD_BUNDLES" != dmg ]]; then
+          if [[ "$RUNNER_OS" != macOS || ",$TAURI_BUILD_BUNDLES," != *,dmg,* ]]; then
             exec "${build[@]}"
           fi
           log=$(mktemp "$RUNNER_TEMP/dmg-build.XXXXXX")
@@ -246,6 +246,7 @@ jobs:
         run: |
           set -euo pipefail
           cd src-tauri/target/universal-apple-darwin/release/bundle
+          test -d macos/AutoBackup.app || { echo "::error::Missing macOS application bundle"; exit 1; }
           ditto -c -k --sequesterRsrc --keepParent macos/AutoBackup.app AutoBackup.app.zip
           check=$(mktemp -d)
           trap 'rm -rf "$check"' EXIT
