@@ -97,7 +97,7 @@ it.each([true, false])("新旧凭据均通过设备码连接，旧回调设置 %
   expect(invoke).toHaveBeenCalledWith("baidu_start_device_auth",
     { appKey: "demo", secretKey: legacy ? "" : "secret" });
   expect(invoke.mock.calls.filter(([cmd]) => cmd === "backup_configuration"))
-    .toEqual([["backup_configuration", { folder: "AutoBackup" }]]);
+    .toEqual([["backup_configuration", { folder: "AutoBackup", bookmarks: [] }]]);
   expect(view.text()).toContain("配置已备份");
 });
 
@@ -240,7 +240,7 @@ it("默认用户名可在共享关闭时单独保存，并触发网盘配置备�
   responses.restore_cloud_name = ({ name }) => { responses.lan_sharing_status.name = name; };
   await click(view, "保存用户名");
   expect(invoke).toHaveBeenCalledWith("restore_cloud_name", { name: "工作手机" });
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", bookmarks: [] });
   expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_start")).toBe(false);
   expect(view.get("#lan-name").element.value).toBe("工作手机");
   expect(view.text()).toContain("配置已备份到百度网盘");
@@ -333,7 +333,7 @@ it("配置上传失败后可修改目录重试", async () => {
   await view.get("#connected-backup-folder").setValue("demo");
   await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
   await flushPromises();
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "demo" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "demo", bookmarks: [] });
   expect(view.text()).toContain("/apps/demo/config.json");
 });
 
@@ -833,12 +833,14 @@ it("新书签读取网页标题，支持按名称过滤", async () => {
   expect(view.find(".bookmark").exists()).toBe(false);
 });
 
-it("明确勾选后才将书签写入网盘配置", async () => {
+it("无需勾选即可将分类书签写入网盘配置", async () => {
   responses.baidu_auth_status = connected;
-  responses.browser_bookmarks = [{url:"https://example.org/", title:"文档"}];
+  responses.browser_bookmarks = [{url:"https://example.org/", title:"文档", category:"工作"}];
   const view = await render(App);
   await click(view,"设置");
-  await view.get("#include-bookmarks").setValue(true);
+  expect(view.find("#include-bookmarks").exists()).toBe(false);
+  expect(view.text()).toContain("全部书签的名称、分类和网址");
+  invoke.mockClear();
   await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
   await flushPromises();
   expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder:"AutoBackup", bookmarks:responses.browser_bookmarks});
@@ -1743,7 +1745,7 @@ it("设置首页后独立备份，重新进入浏览器使用保存的网址，�
   await view.get("#browser-address").setValue("example.org/start?q=1");
   await click(view, "设为首页");
   const homepage = "https://example.org/start?q=1";
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", bookmarks: [], homepage });
   await click(view, "局域网互传");
   await click(view, "浏览器");
   expect(invoke).toHaveBeenCalledWith("open_browser", { address: homepage });
@@ -1751,7 +1753,7 @@ it("设置首页后独立备份，重新进入浏览器使用保存的网址，�
   await click(view, "打开首页");
   expect(view.get("#browser-address").element.value).toBe(homepage);
   await click(view, "恢复默认");
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage: "https://www.baidu.com/" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", bookmarks: [], homepage: "https://www.baidu.com/" });
 });
 
 it("不将含账号密码的网址、脚本和应用内部地址设为首页", async () => {
@@ -1842,7 +1844,7 @@ it.each([idle,connected])("设置可直接编辑首页并按连接状态备份 $
   expect(field.element.value).toBe(homepage);
   expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
   expect(invoke.mock.calls.filter(([cmd])=>cmd==="backup_configuration"))
-    .toEqual(state===connected ? [["backup_configuration",{folder:"AutoBackup",homepage}]] : []);
+    .toEqual(state===connected ? [["backup_configuration", { folder: "AutoBackup", bookmarks: [],homepage}]] : []);
   await click(view,"浏览器");
   expect(invoke).toHaveBeenCalledWith("open_browser",{address:homepage});
   await click(view,"设置");

@@ -208,6 +208,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           npm test
+          node --test tests/config-backup.mjs
           python3 -m unittest discover -s tests
           npm run build
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --release --target x86_64-unknown-linux-gnu
@@ -216,7 +217,26 @@ jobs:
           TAURI_BUILD_TARGET: ${{ matrix.target }}
           TAURI_BUILD_BUNDLES: ${{ matrix.bundles }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES"
+        run: |
+          set -eo pipefail
+          build=(npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES")
+          if [[ "$RUNNER_OS" != macOS || "$TAURI_BUILD_BUNDLES" != dmg ]]; then
+            exec "${build[@]}"
+          fi
+          log=$(mktemp "$RUNNER_TEMP/dmg-build.XXXXXX")
+          trap 'rm -f "$log"' EXIT
+          for attempt in 1 2 3; do
+            if "${build[@]}" 2>&1 | tee "$log"; then
+              exit 0
+            else
+              result=$?
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Fq 'hdiutil: create failed - Resource busy' "$log"; then
+              exit "$result"
+            fi
+            echo "::warning::DMG device busy, retrying after $((attempt * 10)) seconds"
+            sleep "$((attempt * 10))"
+          done
         shell: bash
       - uses: actions/upload-artifact@v6
         with:
