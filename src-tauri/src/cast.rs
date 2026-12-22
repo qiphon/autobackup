@@ -63,7 +63,7 @@ pub async fn screen_active(app: AppHandle) -> bool {
 #[tauri::command]
 pub async fn screen_start(app: AppHandle, link: String, edge: Option<u16>) -> Result<(), String> {
     let edge = edge.unwrap_or(1440);
-    if !matches!(edge, 960 | 1440 | 1920) { return Err("无效的投屏画质。".into()); }
+    if !matches!(edge, 960 | 1440 | 1920 | 2560) { return Err("无效的投屏画质。".into()); }
     let sharing = shared(&app).await?;
     let key = cipher(&sharing.screen_key(&link).await?);
     let id = uuid::Uuid::new_v4();

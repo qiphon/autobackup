@@ -57,7 +57,7 @@ class ScreenService : Service() {
             }, Handler(Looper.getMainLooper()))
             val metrics = resources.displayMetrics
             val edge = intent?.getIntExtra("edge", 1440) ?: 1440
-            val quality = when (edge) { 960 -> 65; 1920 -> 90; else -> 80 }
+            val quality = when (edge) { 960 -> 65; 1920, 2560 -> 90; else -> 80 }
             val scale = minOf(1.0, edge.toDouble() / maxOf(metrics.widthPixels, metrics.heightPixels))
             val width = (metrics.widthPixels * scale).toInt().coerceAtLeast(1)
             val height = (metrics.heightPixels * scale).toInt().coerceAtLeast(1)
@@ -85,6 +85,10 @@ class ScreenService : Service() {
                         if (bytes.size() > 1_125_000) {
                             bytes.reset()
                             crop.compress(Bitmap.CompressFormat.JPEG, 20, bytes)
+                        }
+                        if (bytes.size() > 1_125_000) {
+                            bytes.reset()
+                            crop.compress(Bitmap.CompressFormat.JPEG, 9, bytes)
                         }
                         if (crop !== raw) crop.recycle()
                         if (!closed && bytes.size() <= 1_125_000) latest = Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)

@@ -45,7 +45,7 @@ final class PermissionsPlugin: Plugin {
     private struct ScreenOptions: Decodable { let edge: Int }
     @objc func screenStart(_ invoke: Invoke) {
         let edge = (try? invoke.parseArgs(ScreenOptions.self).edge) ?? 1440
-        let quality: CGFloat = edge == 960 ? 0.65 : (edge == 1920 ? 0.9 : 0.8)
+        let quality: CGFloat = edge == 960 ? 0.65 : (edge >= 1920 ? 0.9 : 0.8)
         DispatchQueue.main.async {
             let recorder = RPScreenRecorder.shared()
             guard recorder.isAvailable, !recorder.isRecording else {
@@ -71,7 +71,7 @@ final class PermissionsPlugin: Plugin {
                 let scale = min(1, CGFloat(edge) / max(image.extent.width, image.extent.height))
                 let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 guard let cg = self.castContext.createCGImage(scaled, from: scaled.extent),
-                      let data = [quality, 0.45, 0.2].lazy.compactMap({ level in
+                      let data = [quality, 0.45, 0.2, 0.09].lazy.compactMap({ level in
                           UIImage(cgImage: cg).jpegData(compressionQuality: level)
                       }).first(where: { $0.count <= 1_125_000 }) else { return }
                 DispatchQueue.main.async {
