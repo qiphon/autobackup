@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { MousePointer2 } from "@lucide/vue";
+import { MousePointer2, Laptop, RotateCcw } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 
@@ -8,7 +8,97 @@ const props = defineProps<{ peers: Peer[] }>();
 const platform = ref("");
 const selected = ref("");
 const peer = computed(() => props.peers.find(item => item.link === selected.value));
-const side = ref("right");
+type Point = { x: number; y: number };
+const layout = ref<Record<string, Point>>({});
+const radius = computed(() => Math.max(2, Math.ceil((Math.sqrt(props.peers.length + 1) - 1) / 2)));
+const columns = computed(() => radius.value * 2 + 1);
+const storageKey = "autobackup.device-layout.v1";
+function identity(p: Peer) {
+  let host = "";
+  try { host = new URL(p.link).hostname; } catch { /* no address */ }
+  return JSON.stringify([p.name, host]);
+}
+function arrange(reset = false) {
+  let saved: Record<string, Point> = {};
+  try { saved = JSON.parse(localStorage.getItem(storageKey) || "{}") ?? {}; } catch { /* defaults */ }
+  const free: Point[] = [];
+  for (let d = 1; d <= radius.value; d++) {
+    free.push({x:d,y:0},{x:-d,y:0},{x:0,y:-d},{x:0,y:d});
+    for (let x = -d; x <= d; x++) for (let y = -d; y <= d; y++)
+      if (x && y && Math.max(Math.abs(x),Math.abs(y)) === d) free.push({x,y});
+  }
+  const next: Record<string,Point> = Object.create(null);
+  if (!reset) for (const p of props.peers) {
+    const wanted = layout.value[p.link] ?? saved[identity(p)];
+    const i = free.findIndex(q => q.x === wanted?.x && q.y === wanted?.y);
+    if (i >= 0) next[p.link] = free.splice(i,1)[0];
+  }
+  for (const p of props.peers) next[p.link] ??= free.shift()!;
+  layout.value = next;
+  if (reset) persist();
+}
+function persist() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) || "{}") ?? {};
+    for (const p of props.peers) saved[identity(p)] = layout.value[p.link];
+    localStorage.setItem(storageKey, JSON.stringify(saved));
+  } catch { /* Layout still works without local storage. */ }
+}
+const side = computed(() => {
+  const q = layout.value[selected.value] ?? {x:1,y:0};
+  return Math.abs(q.x) >= Math.abs(q.y) ? (q.x > 0 ? "right" : "left") : (q.y > 0 ? "bottom" : "top");
+});
+const names = { left:"左", right:"右", top:"上", bottom:"下" };
+const opposite = { left:"右", right:"左", top:"下", bottom:"上" };
+function move(link: string, point: Point) {
+  const old = layout.value[link];
+  if (!old || (!point.x && !point.y) || Math.max(Math.abs(point.x), Math.abs(point.y)) > radius.value) return;
+  const other = props.peers.find(p => layout.value[p.link].x === point.x && layout.value[p.link].y === point.y);
+  if (other) layout.value[other.link] = old;
+  layout.value[link] = point;
+  selected.value = link;
+  persist();
+}
+function place(direction: string) {
+  move(selected.value, { x: Number(direction === "right") - Number(direction === "left"),
+    y: Number(direction === "bottom") - Number(direction === "top") });
+}
+const drag = ref<{link:string; id:number; startX:number; startY:number; dx:number; dy:number}>();
+function begin(e: PointerEvent, link: string) {
+  if (e.button !== 0 || drag.value) return;
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  selected.value = link;
+  drag.value = {link,id:e.pointerId,startX:e.clientX,startY:e.clientY,dx:0,dy:0};
+}
+function track(e: PointerEvent, finish = false) {
+  const d = drag.value;
+  if (!d || d.id !== e.pointerId) return;
+  d.dx = e.clientX - d.startX;
+  d.dy = e.clientY - d.startY;
+  if (!finish) return;
+  drag.value = undefined;
+  const box = (e.currentTarget as HTMLElement).parentElement!.getBoundingClientRect();
+  const q = layout.value[d.link];
+  if (q && box.width && box.height) move(d.link, {
+    x:q.x + Math.round(d.dx * columns.value / box.width),
+    y:q.y + Math.round(d.dy * columns.value / box.height)
+  });
+}
+function nudge(e: KeyboardEvent, link:string) {
+  const q = layout.value[link];
+  if (!e.key.startsWith("Arrow")) return;
+  e.preventDefault();
+  const x = Number(e.key === "ArrowRight") - Number(e.key === "ArrowLeft");
+  const y = Number(e.key === "ArrowDown") - Number(e.key === "ArrowUp");
+  const step = q.x + x === 0 && q.y + y === 0 ? 2 : 1;
+  move(link,{x:q.x+x*step,y:q.y+y*step});
+}
+function cell(link:string) {
+  const q = layout.value[link];
+  const d = drag.value;
+  return { gridColumn:q.x+radius.value+1, gridRow:q.y+radius.value+1,
+    transform:d?.link === link ? `translate(${d.dx}px,${d.dy}px)` : undefined };
+}
 const mode = ref<"idle" | "receive" | "armed" | "control">("idle");
 const error = ref("");
 let generation = 0;
@@ -65,7 +155,8 @@ function arm() {
   if (!peer.value || mode.value !== "idle") return;
   const id = ++generation;
   const link = selected.value;
-  const right = side.value === "right";
+  const vertical = side.value === "top" || side.value === "bottom";
+  const forward = side.value === "right" || side.value === "bottom";
   mode.value = "armed";
   error.value = "";
   let ready = false;
@@ -77,13 +168,15 @@ function arm() {
       if (mode.value === "armed") {
         const [px, py, w, h] = await position("edge");
         if (id !== generation) return;
-        const distance = right ? w - 1 - px : px;
+        const [along, span, across, limit] = vertical ? [py,h,px,w] : [px,w,py,h];
+        const distance = forward ? span - 1 - along : along;
         if (distance > 8) ready = true;
-        if (ready && distance >= 0 && distance <= 1 && py >= 0 && py < h) {
+        if (ready && distance >= 0 && distance <= 1 && across >= 0 && across < limit) {
           challenge = await invoke<string>("mouse_send", { link, challenge: "", packet: null });
           if (id !== generation) return;
-          x = right ? 256 : 65279;
-          y = clamp(py * 65535 / h);
+          const entry = forward ? 256 : 65279;
+          x = vertical ? clamp(px * 65535 / w) : entry;
+          y = vertical ? entry : clamp(py * 65535 / h);
           mode.value = "control";
           await position("enter");
         }
@@ -92,7 +185,7 @@ function arm() {
         if (id !== generation) return;
         x = clamp(x + dx * 65535 / w);
         y = clamp(y + dy * 65535 / h);
-        const back = right ? x === 0 : x === 65535;
+        const back = (vertical ? y : x) === (forward ? 0 : 65535);
         buttons = back ? 0 : changes.shift() ?? buttons;
         const packet = { x, y, buttons, wheel };
         wheel = 0;
@@ -110,6 +203,7 @@ function arm() {
   void tick();
 }
 watch(() => props.peers, peers => {
+  arrange();
   if (!peers.some(p => p.link === selected.value)) {
     if (mode.value !== "idle") stop("设备已断开。");
     selected.value = peers[0]?.link ?? "";
@@ -130,14 +224,28 @@ onUnmounted(() => {
   <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享">
     <h3><MousePointer2 :size="18"/>鼠标共享</h3>
     <template v-if="mode === 'idle'">
+      <div class="layout">
+        <header><strong>多设备布局</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
+        <div class="scroll">
+          <div class="board" :style="{ '--n': columns }">
+            <div class="local" :class="side" :style="{gridColumn:radius+1,gridRow:radius+1}"><Laptop :size="24"/>本机</div>
+            <button v-for="p in peers" :key="p.link" class="device" :title="p.name"
+              :aria-pressed="selected === p.link" :style="cell(p.link)" @click="selected = p.link"
+              @pointerdown="begin($event,p.link)" @pointermove="track($event)" @pointerup="track($event,true)"
+              @lostpointercapture="drag = undefined" @keydown="nudge($event,p.link)"><span>{{ p.name }}</span></button>
+          </div>
+        </div>
+        <small>拖动设备或用方向键排列，重叠时交换位置。选中设备后开启跨屏。</small>
+      </div>
       <label>已配对设备
         <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
       </label>
       <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
       <button :disabled="!peer" @click="allow">允许对方控制本机鼠标</button>
       <div class="row">
-        <select v-model="side" aria-label="对方屏幕位置">
+        <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
           <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
+          <option value="top">对方在上方</option><option value="bottom">对方在下方</option>
         </select>
         <button :disabled="!peer" @click="arm">开启跨屏</button>
       </div>
@@ -146,10 +254,10 @@ onUnmounted(() => {
     <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
       @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
       @wheel.prevent="wheel = Math.max(-8, Math.min(8, wheel + Math.sign($event.deltaY)))">
-      正在控制 {{ peer?.name }} · 移回{{ side === "right" ? "左" : "右" }}边缘返回，按 Esc 停止
+      正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
     </div>
     <template v-else>
-      <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到主屏幕' + (side === "right" ? "右" : "左") + '边缘控制 ' + peer?.name }}</p>
+      <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到主屏幕' + names[side] + '边缘控制 ' + peer?.name }}</p>
       <button @click="stop()">停止共享鼠标（Esc）</button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
@@ -162,4 +270,18 @@ section { display: grid; gap: 10px; padding-block: 14px; min-width: 0; }
 small { color: var(--muted-foreground); }
 [role=alert] { color: var(--destructive); }
 .capture { position: fixed; inset: 0; z-index: 9999; background: var(--background); color: var(--foreground); display: grid; place-items: center; cursor: none; text-align: center; padding: 20px; user-select: none; }
+.layout { min-width:0; padding:12px; border-radius:16px; border:1px solid var(--border); background:linear-gradient(135deg, color-mix(in srgb,#669eff 14%,var(--background)),var(--muted)); }
+header { display:flex; align-items:center; justify-content:space-between; }
+.scroll { overflow:auto; }
+.board { display:grid; grid-template-columns:repeat(var(--n),1fr); grid-template-rows:repeat(var(--n),58px); min-width:calc(var(--n) * 54px); max-width:760px; margin:10px auto; }
+.local,.device { margin:2px; border-radius:7px; font-size:13px; padding:3px; }
+.local { display:grid; justify-items:center; align-content:center; background:#458eff26; border:2px solid #428afa; }
+.local.left { border-left-color:#f45b52; }
+.local.right { border-right-color:#f45b52; }
+.local.top { border-top-color:#f45b52; }
+.local.bottom { border-bottom-color:#f45b52; }
+.device { touch-action:none; user-select:none; cursor:grab; border:1px dashed var(--muted-foreground); background:var(--background); }
+.device[aria-pressed=true] { border:2px solid #428afa; background:color-mix(in srgb,#428afa 16%,var(--background)); color:var(--foreground); }
+.device:active { cursor:grabbing; z-index:2; }
+.device span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 </style>

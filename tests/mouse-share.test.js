@@ -12,15 +12,16 @@ afterEach(() => {
   invoke.mockReset();
 });
 
-it.each(["left","right"])("crosses the %s edge, preserves clicks, returns and stops on Escape", async side => {
+it.each(["left","right","top","bottom"])("crosses the %s edge, preserves clicks, returns and stops on Escape", async side => {
   vi.useFakeTimers();
-  const sign = side === "left" ? -1 : 1;
+  const vertical = side === "top" || side === "bottom";
+  const sign = side === "left" || side === "top" ? -1 : 1;
   const edge = sign < 0 ? 0 : 999;
   const positions = [[500,400],[edge,400],[0,0],[sign * 20,0],[0,0],[-sign * 100,0]];
   const packets = [];
   invoke.mockImplementation(async (cmd, args) => {
     if (cmd === "screen_platform") return "macos";
-    if (cmd === "mouse_position") return [...positions.shift(),1000,800];
+    if (cmd === "mouse_position") return vertical ? [...positions.shift().reverse(),800,1000] : [...positions.shift(),1000,800];
     if (cmd === "mouse_send") {
       if (args.packet) packets.push(args.packet);
       return "challenge";
@@ -38,7 +39,7 @@ it.each(["left","right"])("crosses the %s edge, preserves clicks, returns and st
   await vi.advanceTimersByTimeAsync(36);
   expect(packets.map(p=>p.buttons)).toEqual([1,0,0]);
   expect(packets[0].wheel).toBe(1);
-  expect(packets[2].x).toBe(sign < 0 ? 65535 : 0);
+  expect(vertical ? packets[2].y : packets[2].x).toBe(sign < 0 ? 65535 : 0);
   expect(wrapper.find(".capture").exists()).toBe(false);
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
   await flushPromises();
@@ -50,7 +51,7 @@ it("requires explicit permission and revokes on disconnect", async () => {
   wrapper = mount(MouseShare,{props:{peers}});
   await flushPromises();
   expect(invoke).toHaveBeenCalledTimes(1);
-  await wrapper.get("button").trigger("click");
+  await wrapper.get("section > button").trigger("click");
   expect(invoke).toHaveBeenCalledWith("mouse_allow",{link:"paired"});
   await wrapper.setProps({peers:[]});
   expect(invoke).toHaveBeenCalledWith("mouse_lease",{stop:true});
@@ -61,4 +62,28 @@ it("does not present desktop controls on Android", async () => {
   wrapper = mount(MouseShare,{props:{peers}});
   await flushPromises();
   expect(wrapper.find("button").exists()).toBe(false);
+});
+
+it("swaps devices, remembers positions and resets the layout", async () => {
+  localStorage.clear();
+  invoke.mockResolvedValue("macos");
+  const props = { peers: [...peers, {name:"PC", link:"second"}] };
+  wrapper = mount(MouseShare,{props});
+  await flushPromises();
+  const device = wrapper.get(".device");
+  device.element.setPointerCapture = vi.fn();
+  wrapper.get(".board").element.getBoundingClientRect = () => ({width:500,height:290});
+  await device.trigger("pointerdown",{button:0,pointerId:1,clientX:350,clientY:145});
+  await device.trigger("pointerup",{pointerId:1,clientX:150,clientY:145});
+  expect(wrapper.get("select[aria-label]").element.value).toBe("left");
+  expect(wrapper.findAll(".device")[1].element.style.gridColumn).toBe("4");
+  await device.trigger("keydown",{key:"ArrowUp"});
+  await device.trigger("keydown",{key:"ArrowRight"});
+  wrapper.unmount();
+  wrapper = mount(MouseShare,{props});
+  await flushPromises();
+  expect(wrapper.get("select[aria-label]").element.value).toBe("top");
+  await wrapper.get("header button").trigger("click");
+  expect(wrapper.get("select[aria-label]").element.value).toBe("right");
+  localStorage.clear();
 });
