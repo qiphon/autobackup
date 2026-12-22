@@ -21,7 +21,7 @@ class ReleaseTests(unittest.TestCase):
             "ios-arm64-simulator": ["zip"],
             "ios-arm64-unsigned-ipa": ["ipa"],
             "linux-x64": ["deb", "rpm", "AppImage"],
-            "macos-universal": ["dmg"],
+            "macos-universal": ["dmg", "app.zip"],
             "windows-x64": ["exe", "msi"],
         }.items():
             directory = self.root / f"autobackup-{platform}" / "nested"
@@ -41,6 +41,10 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             stage(self.root, self.output)
         self.assertFalse(self.output.exists())
+
+    def test_missing_macos_update(self):
+        self.packages["autobackup-macos-universal.app.zip"].unlink()
+        self.assert_rejected()
 
     def test_missing(self):
         self.apk.unlink()

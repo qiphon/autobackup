@@ -1,9 +1,9 @@
 #!/bin/bash
-# Invoked by install_update only after the downloaded DMG passes SHA-256.
+# Invoked by install_update only after the downloaded ZIP passes SHA-256.
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 077
-image=$1
+archive=$1
 exe=$2
 pid=$3
 fail() { echo "$1" >&2; exit 1; }
@@ -16,14 +16,9 @@ case "$app" in
 esac
 parent=${app%/*}
 work=$(mktemp -d "$parent/.autobackup-update.XXXXXXXX") || fail "安装目录不可写，请检查权限或将应用移至个人应用程序目录。"
-mount="$work/image"
-new="$work/AutoBackup.app"
+new="$work/unpacked/AutoBackup.app"
 old="$work/previous.app"
-mounted=0
 cleanup() {
-  if [ "$mounted" = 1 ]; then
-    hdiutil detach "$mount" -quiet || return 0
-  fi
   if [ -d "$old" ]; then
     [ -e "$app" ] || mv "$old" "$app" || true
     return 0
@@ -31,15 +26,9 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-mkdir "$mount"
-hdiutil attach -readonly -nobrowse -noautoopen -quiet -mountpoint "$mount" "$image" || fail "无法静默挂载更新包。"
-mounted=1
-source_app="$mount/AutoBackup.app"
-[ -d "$source_app" ] && [ ! -L "$source_app" ] || fail "更新包缺少 AutoBackup.app。"
-ditto "$source_app" "$new" || fail "复制新版失败，请检查磁盘空间。"
-hdiutil detach "$mount" -quiet || fail "无法卸载更新镜像。"
-mounted=0
-rmdir "$mount" 2>/dev/null || true
+mkdir "$work/unpacked"
+ditto -x -k "$archive" "$work/unpacked" || fail "解压新版失败，请检查磁盘空间。"
+[ -d "$new" ] && [ ! -L "$new" ] || fail "更新包缺少 AutoBackup.app。"
 identifier() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist"; }
 for bundle in "$app" "$new"; do
   [ "$(identifier "$bundle")" = com.qiphon.autobackup ] || fail "应用标识不匹配，已取消升级。"
@@ -61,10 +50,10 @@ mv "$new" "$app" || fail "安装失败，正在恢复旧版。"
   trap '' HUP
   for ((i=0; i<300; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
-      if open "$app"; then
+      if open -n "$app"; then
         rm -rf "$work"
       else
-        mv "$app" "$new" && mv "$old" "$app" && open "$app" && rm -rf "$work"
+        mv "$app" "$new" && mv "$old" "$app" && open -n "$app" && rm -rf "$work"
       fi
       exit
     fi

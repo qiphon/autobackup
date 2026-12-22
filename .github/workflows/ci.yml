@@ -184,7 +184,9 @@ jobs:
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: dmg
-            paths: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            paths: |
+              src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+              src-tauri/target/universal-apple-darwin/release/bundle/AutoBackup.app.zip
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -238,6 +240,19 @@ jobs:
             sleep "$((attempt * 10))"
           done
         shell: bash
+      - name: Package and check macOS in-app update
+        if: matrix.platform == 'macos-universal'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src-tauri/target/universal-apple-darwin/release/bundle
+          ditto -c -k --sequesterRsrc --keepParent macos/AutoBackup.app AutoBackup.app.zip
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          ditto -x -k AutoBackup.app.zip "$check"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' macos/AutoBackup.app/Contents/Info.plist)
+          test -x "$check/AutoBackup.app/Contents/MacOS/$binary"
+          cmp "macos/AutoBackup.app/Contents/MacOS/$binary" "$check/AutoBackup.app/Contents/MacOS/$binary"
       - uses: actions/upload-artifact@v6
         with:
           name: autobackup-${{ matrix.platform }}

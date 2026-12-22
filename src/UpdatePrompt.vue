@@ -3,7 +3,7 @@ import { invoke, record } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
-type Update = Progress & { tag: string; build: string; size: number };
+type Update = Progress & { name?: string; tag: string; build: string; size: number };
 const update = ref<Update>();
 const downloading = ref(false);
 const message = ref("");
@@ -212,7 +212,7 @@ async function install() {
         <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
         <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
       </section>
-      <p v-else>{{ mb(update.size) }} MB · 下载并校验后将打开安装包。</p>
+      <p v-else>{{ mb(update.size) }} MB · {{ update.name?.endsWith(".app.zip") ? "校验通过后将自动安装并重启 AutoBackup，请先保存工作。" : "下载并校验后将打开安装包。" }}</p>
     </template>
     <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
     <button v-if="background || resetNeeded || resetting || (expanded && info?.canReset && checkFailed)"

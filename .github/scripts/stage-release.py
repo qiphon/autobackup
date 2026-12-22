@@ -14,7 +14,7 @@ PACKAGES = {
     "android-arm64-debug-aab": (".aab",),
     "ios-arm64-simulator": (".zip",),
     "ios-arm64-unsigned-ipa": (".ipa",),
-    "macos-universal": (".dmg",),
+    "macos-universal": (".dmg", ".app.zip"),
     "windows-x64": (".msi", ".exe"),
     "linux-x64": (".deb", ".rpm", ".AppImage"),
 }

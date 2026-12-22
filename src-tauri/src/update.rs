@@ -32,7 +32,6 @@ pub struct Update {
     tag: String,
     build: String,
     size: u64,
-    #[serde(skip)]
     name: String,
     #[serde(skip)]
     digest: String,
@@ -51,7 +50,7 @@ fn package() -> Option<&'static str> {
         }
         ("android", "aarch64") => Some("autobackup-android-arm64-debug.apk"),
         ("windows", "x86_64") => Some("autobackup-windows-x64.exe"),
-        ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.dmg"),
+        ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.app.zip"),
         ("linux", "x86_64") if std::path::Path::new("/etc/debian_version").exists() => {
             Some("autobackup-linux-x64.deb")
         }
