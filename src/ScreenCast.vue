@@ -101,22 +101,31 @@ function closeView(link: string) {
   views.delete(link);
 }
 
+// Include IPC, encoding and network time in the frame budget. Never queue reads.
+function frameDelay(start: number, count = 1) {
+  const budget = Math.max(67, 33 * count);
+  return Math.max(5, budget - (performance.now() - start));
+}
+
 function watchPeer(peer: Peer) {
   if (views.has(peer.link)) return;
   const view = reactive<View>({ name: peer.name, image: "", state: "正在连接…" });
   views.set(peer.link, view);
+  let misses = 0;
   async function read() {
+    const started = performance.now();
     try {
       const frame = await invoke<string>("screen_read", { link: peer.link });
       if (!frame) throw "等待对方投屏…";
+      misses = 0;
       view.image = "data:image/jpeg;base64," + frame;
       view.state = "";
     } catch (e) {
-      view.image = "";
+      if (++misses >= 3) view.image = "";
       view.state = typeof e === "string" ? e : "暂时无法接收画面";
     }
     if (views.get(peer.link) === view)
-      view.timer = setTimeout(read, view.image ? 150 : 1100);
+      view.timer = setTimeout(read, misses ? Math.min(1100, 150 * misses) : frameDelay(started, views.size));
   }
   void read();
 }
@@ -159,16 +168,19 @@ async function start(peer: Peer) {
     if (id !== generation) return;
     pending.value = false;
     async function tick() {
+      const started = performance.now();
       if (id !== generation) return;
       try {
         if (video && video.videoWidth) {
           const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
-          canvas.width = Math.round(video.videoWidth * scale);
-          canvas.height = Math.round(video.videoHeight * scale);
+          const width = Math.round(video.videoWidth * scale);
+          const height = Math.round(video.videoHeight * scale);
+          if (canvas.width !== width) canvas.width = width;
+          if (canvas.height !== height) canvas.height = height;
           canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
           await invoke("screen_frame", { frame: canvas.toDataURL("image/jpeg", 0.65).split(",")[1] });
         } else if (!await invoke<boolean>("screen_active")) throw "投屏已结束。";
-        if (id === generation) timer = setTimeout(tick, video ? 150 : 1000);
+        if (id === generation) timer = setTimeout(tick, video ? frameDelay(started) : 1000);
       } catch (e) {
         if (id === generation) {
           problem.value = typeof e === "string" ? e : "投屏已中断。";

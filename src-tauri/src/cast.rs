@@ -84,9 +84,11 @@ pub async fn screen_start(app: AppHandle, link: String) -> Result<(), String> {
 
 #[cfg(mobile)]
 async fn pump(app: AppHandle, id: uuid::Uuid) {
-    let mut waiting = 0;
+    let mut last_frame = std::time::Instant::now();
+    let mut next = tokio::time::Instant::now();
     loop {
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep_until(next).await;
+        next = tokio::time::Instant::now() + Duration::from_millis(67);
         let frame = crate::lan_sharing::native::<serde_json::Value>(&app, "screenFrame", ()).await;
         let state = app.state::<Cast>();
         let slot = state.0.lock().await;
@@ -94,12 +96,11 @@ async fn pump(app: AppHandle, id: uuid::Uuid) {
         let Ok(frame) = frame else { break };
         if frame["ended"] == true { break; }
         if let Some(value) = frame["jpeg"].as_str().filter(|v| !v.is_empty()) {
-            waiting = 0;
+            last_frame = std::time::Instant::now();
             let Ok(bytes) = seal(&sender.key, value.into()) else { break };
             sender.sharing.publish_screen(sender.link.clone(), bytes).await;
-        } else {
-            waiting += 1;
-            if waiting > 70 { break; }
+        } else if last_frame.elapsed() >= Duration::from_secs(10) {
+            break;
         }
     }
     stop(&app).await;
