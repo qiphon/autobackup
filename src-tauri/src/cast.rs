@@ -148,7 +148,7 @@ mod tests {
 #[tauri::command]
 pub fn screen_platform() -> &'static str { std::env::consts::OS }
 
-// Only the desktop viewer consumes these one-shot watch requests.
+// Both windows share the active viewer selection.
 #[cfg(desktop)]
 #[derive(Default)]
 pub struct Viewer(Mutex<Vec<String>>);
@@ -165,6 +165,13 @@ pub async fn open_cast_window(
     }
     let mut pending = viewer.0.lock().await;
     let app = window.app_handle();
+    if links.is_empty() {
+        if let Some(existing) = app.get_webview_window("cast-viewer") {
+            existing.close().map_err(|e| e.to_string())?;
+        }
+        pending.clear();
+        return Ok(());
+    }
     if let Some(existing) = app.get_webview_window("cast-viewer") {
         existing.unminimize().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
@@ -175,13 +182,8 @@ pub async fn open_cast_window(
             .min_inner_size(360.0, 300.0)
             .build()
             .map_err(|e| e.to_string())?;
-        pending.clear();
     }
-    for link in links {
-        if !pending.contains(&link) {
-            pending.push(link);
-        }
-    }
+    *pending = links;
     Ok(())
 }
 
@@ -191,6 +193,15 @@ pub async fn cast_window_peers(
     window: tauri::WebviewWindow,
     viewer: tauri::State<'_, Viewer>,
 ) -> Result<(Vec<autobackup_lan::sharing::Connection>, Vec<String>), String> {
+    if window.label() == "main" {
+        let active = viewer.0.lock().await;
+        let links = if window.app_handle().get_webview_window("cast-viewer").is_some() {
+            active.clone()
+        } else {
+            Vec::new()
+        };
+        return Ok((Vec::new(), links));
+    }
     if window.label() != "cast-viewer" {
         return Err("仅投屏窗口可读取。".into());
     }
@@ -198,6 +209,6 @@ pub async fn cast_window_peers(
         Ok(sharing) => sharing.connections().await,
         Err(_) => Vec::new(),
     };
-    let requested = std::mem::take(&mut *viewer.0.lock().await);
+    let requested = viewer.0.lock().await.clone();
     Ok((peers, requested))
 }

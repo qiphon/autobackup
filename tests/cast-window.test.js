@@ -11,13 +11,27 @@ afterEach(() => {
   invoke.mockReset();
 });
 
-it("opens a viewer with the watched devices and leaves inline viewing active", async () => {
-  invoke.mockResolvedValueOnce("macos").mockResolvedValue("frame");
+it("moves playback to the viewer and resumes inline only after close", async () => {
+  vi.useFakeTimers();
+  let links = [];
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "screen_platform") return "macos";
+    if (cmd === "cast_window_peers") return [[], links];
+    if (cmd === "open_cast_window") links = args.links;
+    return "frame";
+  });
   const wrapper = mount(ScreenCast, { props: { peers } });
   await flushPromises();
   await wrapper.find("[aria-pressed]").trigger("click");
   await wrapper.get("h3 button").trigger("click");
   expect(invoke).toHaveBeenCalledWith("open_cast_window", { links: ["a"] });
+  await flushPromises();
+  expect(wrapper.find(".screens").exists()).toBe(false);
+  invoke.mockClear();
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(invoke).not.toHaveBeenCalledWith("screen_read", expect.anything());
+  links = [];
+  await vi.advanceTimersByTimeAsync(1000);
   expect(wrapper.findAll("img")).toHaveLength(1);
   wrapper.unmount();
 });
@@ -66,5 +80,21 @@ it("renders no labels or placeholders while waiting for frames", async () => {
   await flushPromises();
   expect(wrapper.get(".viewer").element.childElementCount).toBe(0);
   expect(wrapper.text()).toBe("");
+  wrapper.unmount();
+});
+
+it("keeps inline playback when opening fails", async () => {
+  invoke.mockImplementation(async cmd => {
+    if (cmd === "screen_platform") return "macos";
+    if (cmd === "cast_window_peers") return [[], []];
+    if (cmd === "open_cast_window") throw Error();
+    return "frame";
+  });
+  const wrapper = mount(ScreenCast, { props: { peers } });
+  await flushPromises();
+  await wrapper.get("[aria-pressed]").trigger("click");
+  await wrapper.get("h3 button").trigger("click");
+  await flushPromises();
+  expect(wrapper.get("img").attributes("alt")).toBe("Mac 的屏幕");
   wrapper.unmount();
 });

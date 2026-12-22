@@ -21,7 +21,36 @@ let stream: MediaStream | undefined;
 let generation = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-async function openViewer() {
+const detached = ref<string[]>([]);
+let revision = 0;
+
+async function syncViewer() {
+  const id = revision;
+  try {
+    const [, links] = await invoke<[Peer[], string[]]>("cast_window_peers");
+    if (disposed || id !== revision || !Array.isArray(links)) return;
+    const previous = detached.value;
+    detached.value = links;
+    for (const peer of devices.value) {
+      if (links.includes(peer.link)) closeView(peer.link);
+      else if (previous.includes(peer.link)) watchPeer(peer);
+    }
+  } catch {
+    // Keep ownership unchanged while the window state is unavailable.
+  }
+  if (!disposed && id === revision && detached.value.length)
+    refreshTimer = setTimeout(syncViewer, 1000);
+}
+
+function toggleViewer(peer: Peer) {
+  if (!detached.value.length) return views.has(peer.link) ? closeView(peer.link) : watchPeer(peer);
+  const links = detached.value.filter(link => link !== peer.link);
+  if (links.length === detached.value.length) links.push(peer.link);
+  void setViewer(links);
+}
+
+function openViewer() {
+  if (detached.value.length) return setViewer(detached.value);
   if (opening.value) return;
   const links = [...views.keys()];
   if (!links.length && devices.value.length === 1) links.push(devices.value[0].link);
@@ -29,14 +58,24 @@ async function openViewer() {
     problem.value = "请先选择要观看的投屏。";
     return;
   }
+  return setViewer(links);
+}
+
+async function setViewer(links: string[]) {
+  if (opening.value) return;
+  revision++;
+  clearTimeout(refreshTimer);
   opening.value = true;
   problem.value = "";
   try {
     await invoke("open_cast_window", { links });
+    detached.value = links;
+    for (const link of links) closeView(link);
   } catch {
     problem.value = "无法打开独立窗口，请重试。";
   } finally {
     opening.value = false;
+    if (!disposed && detached.value.length) refreshTimer = setTimeout(syncViewer, 1000);
   }
 }
 
@@ -154,6 +193,7 @@ onMounted(async () => {
   if (props.standalone) return refreshViewer();
   try { platform.value = await invoke<string>("screen_platform"); }
   catch { problem.value = "当前版本不支持发起投屏。"; }
+  if (!disposed && ["windows", "macos", "linux"].includes(platform.value)) void syncViewer();
 });
 onUnmounted(() => {
   disposed = true;
@@ -171,7 +211,7 @@ onUnmounted(() => {
   <section v-else class="casting" aria-label="局域网投屏">
     <h3><ScreenShare :size="18" /> 屏幕投送
       <button v-if="['windows', 'macos', 'linux'].includes(platform)" :disabled="opening" @click="openViewer">
-        <ExternalLink :size="16" />独立窗口打开
+        <ExternalLink :size="16" />{{ detached.length ? "显示独立窗口" : "独立窗口打开" }}
       </button>
     </h3>
     <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
@@ -183,8 +223,8 @@ onUnmounted(() => {
     <div v-for="peer in devices" :key="peer.link" class="controls">
       <strong>{{ peer.name }}</strong>
       <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
-      <button :aria-pressed="views.has(peer.link)" @click="views.has(peer.link) ? closeView(peer.link) : watchPeer(peer)">
-        <Monitor :size="16" />{{ views.has(peer.link) ? "停止观看" : "观看投屏" }}
+      <button :disabled="opening" :aria-pressed="views.has(peer.link) || detached.includes(peer.link)" @click="toggleViewer(peer)">
+        <Monitor :size="16" />{{ views.has(peer.link) || detached.includes(peer.link) ? "停止观看" : "观看投屏" }}
       </button>
     </div>
     <p v-if="problem" role="alert">{{ problem }}</p>
