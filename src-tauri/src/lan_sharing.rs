@@ -179,6 +179,11 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
     active.take();
+    drop(active);
+    #[cfg(desktop)]
+    for (label, view) in app.webview_windows() {
+        if label.starts_with("cast-viewer-") { let _ = view.destroy(); }
+    }
     let saved = known_devices::set_resume(&app,false,None);
     crate::cast::stop(&app).await;
     #[cfg(mobile)]

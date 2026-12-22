@@ -140,6 +140,8 @@ fn random_token() -> String {
 }
 
 struct Peer {
+    // Dropping this specific session wakes viewers even on remote leave or replacement.
+    lifetime: tokio::sync::watch::Sender<()>,
     device: Connection,
     grant: String,
     key: [u8; 32],
@@ -236,6 +238,12 @@ impl Sharing {
         }
     }
 
+    pub async fn watch_connection(&self, link: &str) -> Option<(String, tokio::sync::watch::Receiver<()>)> {
+        let peers = self.peers.lock().await;
+        let peer = peers.get(link)?;
+        Some((peer.device.name.clone(), peer.lifetime.subscribe()))
+    }
+
     pub async fn connections(&self) -> Vec<Connection> {
         self.peers
             .lock()
@@ -286,6 +294,7 @@ impl Sharing {
         peers.insert(
             link.clone(),
             Peer {
+                lifetime: tokio::sync::watch::channel(()).0,
                 device,
                 grant,
                 key,

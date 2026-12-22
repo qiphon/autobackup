@@ -118,7 +118,14 @@ async fn two_interfaces_pair_exchange_data_revoke_and_repair() {
     let frame = http.get(format!("{send}/screen")).send().await.unwrap();
     assert_eq!(frame.status(), 200);
     assert_eq!(frame.bytes().await.unwrap().as_ref(), &[7, 8, 9]);
+    let (title, local) = sender.watch_connection(&send).await.unwrap();
+    let (_, remote) = receiver.watch_connection(&back).await.unwrap();
+    assert_eq!(title, b.name);
+    assert!(!local.has_changed().unwrap());
     sender.disconnect(&send).await.unwrap();
+    assert!(local.has_changed().is_err());
+    assert!(remote.has_changed().is_err());
+    assert!(sender.watch_connection(&send).await.is_none());
     assert!(receiver.connections().await.is_empty());
     assert_eq!(
         http.get(format!("{send}/session"))

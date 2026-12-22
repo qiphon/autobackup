@@ -177,14 +177,35 @@ pub async fn open_cast_window(
         existing.unminimize().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
     } else {
+        let (name, mut session) = shared(app).await?.watch_connection(&link).await
+            .ok_or("设备已断开。")?;
         let label = format!("cast-viewer-{}", uuid::Uuid::new_v4());
-        tauri::WebviewWindowBuilder::new(app, label.clone(), tauri::WebviewUrl::App("index.html".into()))
-            .title("投屏 · AutoBackup")
+        let child = tauri::WebviewWindowBuilder::new(app, label.clone(), tauri::WebviewUrl::App("index.html".into()))
+            .title(name)
             .inner_size(960.0, 640.0)
             .min_inner_size(360.0, 300.0)
             .build()
             .map_err(|e| e.to_string())?;
-        windows.insert(link, label);
+        let (closed, mut destroyed) = tokio::sync::watch::channel(());
+        child.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = closed.send(());
+            }
+        });
+        windows.insert(link, label.clone());
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = session.changed() => {
+                    if let Some(view) = handle.get_webview_window(&label) {
+                        let _ = view.destroy();
+                    }
+                }
+                _ = destroyed.changed() => {}
+            }
+            let state = handle.state::<Viewer>();
+            state.0.lock().await.retain(|_, current| *current != label);
+        });
     }
     Ok(())
 }
@@ -210,5 +231,6 @@ pub async fn cast_window_peers(
         Err(_) => Vec::new(),
     };
     peers.retain(|peer| peer.link == link);
+    if peers.is_empty() { let _ = window.destroy(); }
     Ok((peers, vec![link]))
 }
