@@ -16,6 +16,7 @@ type Snapshot = {
   browser_entries?: {sender:string; text:string; file?: {name:string; bytes:number} | null}[];
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
+  invitation?: Known & { id: string };
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
   address?: string; scanner?: boolean; reconnecting?: string[];
   connections: Connection[]; clipboard: string | null; error: string | null;
@@ -43,6 +44,27 @@ let timer: ReturnType<typeof setInterval> | undefined;
 function matchDevice(saved: Known) {
   const candidates = snapshot.value?.devices.filter(d => d.name === saved.name) ?? [];
   return candidates.find(d => d.ip === saved.ip) ?? (candidates.length === 1 ? candidates[0] : undefined);
+}
+
+const waitingFor = ref("");
+async function requestPair(target?: Device) {
+  if (!target || waitingFor.value) return;
+  cancelPairing();
+  waitingFor.value = target.name;
+  problem.value = notice.value = "";
+  try {
+    await invoke("lan_sharing_connect", { device: target, pin: null });
+    notice.value = "已连接，可在下方选择共享内容。";
+    await refresh();
+  } catch (e) {
+    problem.value = typeof e === "string" ? e : "配对失败，请尝试配对码。";
+  } finally { waitingFor.value = ""; }
+}
+function answer(id: string, accept: boolean) {
+  void run(async () => {
+    await invoke("lan_answer_pair", { id, accept });
+    notice.value = accept ? "已同意，正在建立连接。" : "已拒绝配对。";
+  });
 }
 
 function forget(saved: Known) {
@@ -253,15 +275,26 @@ onUnmounted(() => clearInterval(timer));
       <small role="status">{{ syncStatus || "用户名会随配置备份到百度网盘。" }}</small>
     </form>
 
+    <div v-if="snapshot?.invitation" role="alert" class="pairing">
+      <strong>{{ snapshot.invitation.name }}（{{ snapshot.invitation.ip }}）请求配对</strong>
+      <p>仅同意可信设备。配对后可互传文件和消息。</p>
+      <div class="controls">
+        <button :disabled="busy" @click="answer(snapshot.invitation.id, false)">拒绝</button>
+        <button class="primary" :disabled="busy" @click="answer(snapshot.invitation.id, true)">同意配对</button>
+      </div>
+    </div>
+    <p v-if="waitingFor" role="status">等待 {{ waitingFor }} 确认，请对方打开局域网互传页面（45 秒内有效）。</p>
     <template v-if="snapshot?.known?.length">
       <h3>曾连接的设备</h3>
-      <small>共享开启时，下次启动会自动查找。连接前仍需验证配对码。</small>
-      <ul>
+      <small>共享开启时，下次启动会自动查找。可请求对方确认，也可使用配对码。</small>
+      <ul class="history">
         <li v-for="item in snapshot.known" :key="item.ip + '/' + item.name">
           <span>{{ item.name }} <small>{{ item.ip }} · {{ !snapshot.enabled ? "共享已关闭" : !matchDevice(item) ? "暂未发现" : matchDevice(item)?.ip === item.ip ? "已发现" : "发现同名设备" }}</small></span>
           <div class="controls">
-            <button v-if="snapshot.enabled && matchDevice(item)" :disabled="busy"
-              @click="beginPairing(matchDevice(item) ?? null)">配对</button>
+            <template v-if="snapshot.enabled && matchDevice(item)">
+              <button :disabled="busy || !!waitingFor" @click="requestPair(matchDevice(item))">配对</button>
+              <button :disabled="busy || !!waitingFor" @click="beginPairing(matchDevice(item) ?? null)">配对码</button>
+            </template>
             <button v-else-if="snapshot.enabled" :disabled="busy" @click="beginPairing(null); address = item.ip">按 IP 连接</button>
             <button :disabled="busy" @click="forget(item)">忘记</button>
           </div>
@@ -317,7 +350,10 @@ onUnmounted(() => clearInterval(timer));
       <ul v-else>
         <li v-for="entry in snapshot.devices" :key="`${entry.ip}:${entry.port}`">
           <span>{{ entry.name }} <small>{{ entry.ip }}:{{ entry.port }}</small></span>
-          <button :disabled="busy" type="button" @click="beginPairing(entry)">连接</button>
+          <div class="controls">
+            <button :disabled="busy || !!waitingFor" type="button" @click="requestPair(entry)">配对</button>
+            <button :disabled="busy || !!waitingFor" type="button" aria-label="配对码连接" @click="beginPairing(entry)">连接</button>
+          </div>
         </li>
       </ul>
       <form v-if="manual || device" ref="pairingForm" class="settings pairing" @submit.prevent="connect">
@@ -377,6 +413,15 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
+.history { container-type: inline-size; min-width: 0; }
+.history li > span { flex: 1 1 180px; min-width: 0; }
+.history small { display: block; }
+.history li > span, .pairing, .sharing [role=status] { overflow-wrap: anywhere; }
+.history .controls { min-width: 0; max-width: 100%; gap: 6px; }
+@container (max-width: 470px) {
+  .history li > span, .history .controls { flex-basis: 100%; }
+  .history button { flex: 1 1 68px; padding-inline: 6px; }
+}
 .browser-room { border-block: 1px solid var(--border); padding-block: 10px; overflow-wrap: anywhere; }
 .browser-room summary { cursor: pointer; font-weight: 600; }
 .browser-room > * + * { display: block; margin-top: 10px; }

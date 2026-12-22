@@ -51,3 +51,27 @@ it("跨网段未收到广播时通过历史 IP 直接配对", async () => {
   });
   view.unmount();
 });
+
+it("requests approval from history without entering a code", async () => {
+  const target = {...known[0],port:51234};
+  invoke.mockResolvedValue({enabled:true,known,devices:[target],connections:[]});
+  const view = mount(LanSharing);
+  await flushPromises();
+  await view.get(".history button").trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_sharing_connect",{device:target,pin:null});
+  expect(view.find("#pair-code").exists()).toBe(false);
+  await view.findAll(".history button")[1].trigger("click");
+  expect(view.find("#pair-code").exists()).toBe(true);
+  view.unmount();
+});
+
+it.each([true,false])("answers only the displayed request (%s)", async accept => {
+  invoke.mockResolvedValue({enabled:true,devices:[],connections:[],invitation:{...known[0],id:"one"}});
+  const view = mount(LanSharing);
+  await flushPromises();
+  expect(invoke).not.toHaveBeenCalledWith("lan_answer_pair",expect.anything());
+  await view.get(".pairing").findAll("button")[Number(accept)].trigger("click");
+  expect(invoke).toHaveBeenCalledWith("lan_answer_pair",{id:"one",accept});
+  view.unmount();
+});

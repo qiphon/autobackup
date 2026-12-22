@@ -69,7 +69,58 @@ fn proof(pin: &str, role: &str, nonce: &str, link: &str) -> Hmac<Sha256> {
     mac
 }
 
+#[derive(Clone, Serialize)]
+pub struct Invitation {
+    pub id: String,
+    pub name: String,
+    pub ip: Ipv4Addr,
+}
+
+struct Request {
+    info: Invitation,
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Proposal {
+    public: Vec<u8>,
+    name: String,
+    nonce: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Accepted {
+    public: Vec<u8>,
+    paired: Paired,
+}
+
+use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519};
+
+fn ephemeral() -> Result<(EphemeralPrivateKey, Vec<u8>), &'static str> {
+    let key = EphemeralPrivateKey::generate(&X25519, &ring::rand::SystemRandom::new())
+        .map_err(|_| "无法生成会话密钥")?;
+    let public = key.compute_public_key().map_err(|_| "无法生成公钥")?;
+    Ok((key, public.as_ref().to_vec()))
+}
+
+fn session_secret(key: EphemeralPrivateKey, public: Vec<u8>, nonce: &str) -> Result<String, &'static str> {
+    ring::agreement::agree_ephemeral(key, &UnparsedPublicKey::new(&X25519, public), |raw| {
+        use sha2::Digest;
+        format!("{:x}", Sha256::new().chain_update(b"autobackup-pair-v1").chain_update(raw)
+            .chain_update(nonce.as_bytes()).finalize())
+    }).map_err(|_| "会话密钥无效")
+}
+
+struct Approval {
+    token: String,
+    secret: String,
+    ip: Ipv4Addr,
+    name: String,
+    issued: Instant,
+}
+
 struct Pairing {
+    approved: Option<Approval>,
     pin: String,
     pending: Option<(String, Instant)>,
 }
@@ -79,6 +130,7 @@ impl Pairing {
         Self {
             pin: random_token()[..12].to_owned(),
             pending: None,
+            approved: None,
         }
     }
 }
@@ -104,6 +156,8 @@ pub struct Sharing {
     on_pair: std::sync::OnceLock<OnPair>,
     http: std::sync::OnceLock<reqwest::Client>,
     pairing: Mutex<Pairing>,
+    request: Mutex<Option<Request>>,
+    requests: Mutex<(Instant, u32)>,
     own: Connection,
     peers: Mutex<HashMap<String, Peer>>,
     screen: Mutex<Screen>,
@@ -131,6 +185,8 @@ impl Sharing {
             on_pair: Default::default(),
             http: std::sync::OnceLock::new(),
             pairing: Mutex::new(Pairing::new()),
+            request: Mutex::default(),
+            requests: Mutex::new((Instant::now(), 0)),
             own: Connection { name, link: url },
             peers: Mutex::default(),
             screen: Mutex::default(),
@@ -152,6 +208,20 @@ impl Sharing {
             .ok_or("本机共享地址无效，请重新开启共享。")?;
         let http = client(Some(IpAddr::V4(ip)))?;
         Ok(self.http.get_or_init(|| http).clone())
+    }
+
+    pub async fn invitation(&self) -> Option<Invitation> {
+        let slot = self.request.lock().await;
+        slot.as_ref().filter(|r| !r.reply.is_closed()).map(|r| r.info.clone())
+    }
+
+    pub async fn answer(&self, id: &str, accept: bool) -> Result<(), String> {
+        let mut slot = self.request.lock().await;
+        if !slot.as_ref().is_some_and(|r| r.info.id == id) {
+            return Err("请求已失效。".into());
+        }
+        let request = slot.take().ok_or("请求已失效。")?;
+        request.reply.send(accept).map_err(|_| "请求已过期。".to_owned())
     }
 
     pub async fn pin(&self) -> String {
@@ -286,7 +356,11 @@ impl Sharing {
     }
 
     pub async fn connect(self: &Arc<Self>, peer: Device, pin: String) -> Result<(), String> {
-        if pin.len() != 12 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        self.connect_with(peer, Some(pin)).await
+    }
+
+    pub async fn connect_with(self: &Arc<Self>, peer: Device, code: Option<String>) -> Result<(), String> {
+        if code.as_ref().is_some_and(|pin| pin.len() != 12 || !pin.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err("请输入对方显示的 12 位配对码。".into());
         }
         if !lan_ip(peer.ip) || peer.port == 0 || !valid_name(&peer.name) {
@@ -304,8 +378,17 @@ impl Sharing {
         }
         let client = self.client()?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let pin = pin.to_ascii_lowercase();
-        let response = client
+        let request = code.is_none();
+        let mut pin = code.unwrap_or_default().to_ascii_lowercase();
+        let mut private = None;
+        let builder = if request {
+            let (key, public) = ephemeral()?;
+            private = Some(key);
+            client.post(format!("http://{}:{}/pair/request", peer.ip, peer.port))
+                .timeout(Duration::from_secs(50))
+                .json(&Proposal { public, name: self.own.name.clone(), nonce: nonce.clone() })
+        } else {
+            client
             .post(format!("http://{}:{}/pair", peer.ip, peer.port))
             .json(&Pair {
                 proof: proof(&pin, "client", &nonce, "")
@@ -314,10 +397,11 @@ impl Sharing {
                     .to_vec(),
                 nonce: nonce.clone(),
             })
-            .send()
+        };
+        let response = builder.send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                if request && e.is_timeout() { "配对请求超时，可改用配对码。" } else if e.is_timeout() {
                     "连接超时，请检查网段间双向路由、防火墙、VPN 和访客隔离。"
                 } else {
                     "无法连接对方，请确认共享已开启，核对地址和端口，检查本机网络选择及局域网权限。"
@@ -325,6 +409,10 @@ impl Sharing {
             })?;
         if !response.status().is_success() {
             return Err(match response.status() {
+                StatusCode::FORBIDDEN if request => "对方拒绝了配对请求。",
+                StatusCode::REQUEST_TIMEOUT => "对方未及时确认，请重新配对。",
+                StatusCode::CONFLICT => "对方正在处理其他请求，请稍后重试。",
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED if request => "对方不支持直接配对，请改用配对码。",
                 StatusCode::FORBIDDEN => "配对码错误或已更新，请输入对方当前的 12 位配对码。",
                 StatusCode::TOO_MANY_REQUESTS => "配对尝试过于频繁，请等一分钟再试。",
                 StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
@@ -334,7 +422,13 @@ impl Sharing {
             }
             .into());
         }
-        let paired: Paired = response.json().await.map_err(|_| "配对响应无效。")?;
+        let paired: Paired = if let Some(key) = private {
+            let accepted: Accepted = response.json().await.map_err(|_| "配对响应无效。")?;
+            pin = session_secret(key, accepted.public, &nonce)?;
+            accepted.paired
+        } else {
+            response.json().await.map_err(|_| "配对响应无效。")?
+        };
         let connection = paired.device;
         if proof(&pin, "server", &nonce, &connection.link)
             .verify_slice(&paired.proof)
@@ -430,6 +524,57 @@ fn client(local: Option<IpAddr>) -> Result<reqwest::Client, String> {
         .map_err(|_| "无法初始化局域网连接。".into())
 }
 
+pub(crate) async fn request_pair(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Json(proposal): Json<Proposal>,
+) -> Result<Json<Accepted>, HttpError> {
+    authorized(&receiver, &receiver.token)?;
+    let sharing = receiver.sharing.as_ref().ok_or((StatusCode::NOT_FOUND, "共享未开启"))?;
+    let IpAddr::V4(ip) = source.ip() else { return Err((StatusCode::BAD_REQUEST, "地址无效")); };
+    if !lan_ip(ip) || !valid_name(&proposal.name) || !crate::valid_id(&proposal.nonce) {
+        return Err((StatusCode::BAD_REQUEST, "设备无效"));
+    }
+    {
+        let mut count = sharing.requests.lock().await;
+        if count.0.elapsed() >= Duration::from_secs(60) {
+            *count = (Instant::now(), 0);
+        }
+        if count.1 >= 10 {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "请求过于频繁"));
+        }
+        count.1 += 1;
+    }
+    let (key, public) = ephemeral().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let secret = session_secret(key, proposal.public, &proposal.nonce)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    {
+        let mut slot = sharing.request.lock().await;
+        if slot.as_ref().is_some_and(|r| !r.reply.is_closed()) {
+            return Err((StatusCode::CONFLICT, "等待确认"));
+        }
+        *slot = Some(Request {
+            info: Invitation { id: random_token(), name: proposal.name.clone(), ip },
+            reply,
+        });
+    }
+    match tokio::time::timeout(Duration::from_secs(45), answer).await {
+        Ok(Ok(true)) => (),
+        Ok(Ok(false)) => return Err((StatusCode::FORBIDDEN, "已拒绝")),
+        _ => return Err((StatusCode::REQUEST_TIMEOUT, "请求超时")),
+    }
+    authorized(&receiver, &receiver.token)?;
+    let token = random_token();
+    let device = sharing.issue(&token);
+    let signature = proof(&secret, "server", &proposal.nonce, &device.link)
+        .finalize().into_bytes().to_vec();
+    sharing.pairing.lock().await.approved = Some(Approval {
+        token, secret, ip, name: proposal.name, issued: Instant::now(),
+    });
+    Ok(Json(Accepted { public, paired: Paired { device, proof: signature, sessions: true } }))
+}
+
 pub(crate) async fn pair(
     State(receiver): State<Receiver>,
     Json(request): Json<Pair>,
@@ -488,14 +633,22 @@ pub(crate) async fn register_peer(
     }
     let mut pairing = sharing.pairing.lock().await;
     let own = sharing.issue(&token);
-    if !matches!(&pairing.pending, Some((pending, issued)) if *pending == token && issued.elapsed() < Duration::from_secs(30))
-        || proof(&pairing.pin, "screen-register", &device.link, &own.link)
+    let secret = if let Some(grant) = pairing.approved.as_ref().filter(|a| a.token == token
+        && a.name == device.name && IpAddr::V4(a.ip) == source.ip()
+        && a.issued.elapsed() < Duration::from_secs(15)) {
+        &grant.secret
+    } else if matches!(&pairing.pending, Some((pending, issued)) if *pending == token && issued.elapsed() < Duration::from_secs(30)) {
+        &pairing.pin
+    } else {
+        return Err((StatusCode::FORBIDDEN, "配对凭据已失效"));
+    };
+    if proof(secret, "screen-register", &device.link, &own.link)
             .verify_slice(&registration.screen_proof)
             .is_err()
     {
         return Err((StatusCode::FORBIDDEN, "配对凭据已失效"));
     }
-    let key = proof(&pairing.pin, "screen-key", &device.link, &own.link)
+    let key = proof(secret, "screen-key", &device.link, &own.link)
         .finalize()
         .into_bytes()
         .into();

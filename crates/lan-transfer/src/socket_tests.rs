@@ -236,3 +236,36 @@ async fn browser_room_requires_code_and_scopes_files_to_this_session() {
     assert_eq!(download(&next_base, &code).send().await.unwrap().status(), 401);
     assert_eq!(download(&next_base, &active.room.code).send().await.unwrap().status(), 404);
 }
+
+#[tokio::test]
+async fn direct_pairing_needs_a_fresh_local_decision() {
+    let fixture = Fixture::new();
+    let (left, a) = fixture.device(2).await;
+    let (right, b) = fixture.device(3).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    let mut previous = String::new();
+    for accept in [false, true] {
+        let decide = async {
+            let info = loop {
+                if let Some(info) = receiver.invitation().await { break info; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(info.ip, a.ip);
+            assert_eq!(info.name, a.name);
+            assert!(receiver.connections().await.is_empty());
+            assert!(receiver.answer(&previous, true).await.is_err());
+            receiver.answer(&info.id, accept).await.unwrap();
+            assert!(receiver.answer(&info.id, true).await.is_err());
+            previous = info.id;
+        };
+        let (result, decision) = tokio::join!(
+            sender.connect_with(b.clone(), None),
+            tokio::time::timeout(Duration::from_secs(4), decide)
+        );
+        decision.unwrap();
+        assert_eq!(result.is_ok(), accept);
+        assert_eq!(sender.connections().await.len(), usize::from(accept));
+        assert_eq!(receiver.connections().await.len(), usize::from(accept));
+    }
+}

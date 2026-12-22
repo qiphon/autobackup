@@ -31,6 +31,7 @@ pub struct Snapshot {
     network_changed: bool,
     enabled: bool,
     name: Option<String>,
+    invitation: Option<autobackup_lan::sharing::Invitation>,
     pin: Option<String>,
     address: Option<String>,
     scanner: bool,
@@ -231,6 +232,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         interfaces,
         enabled: true,
         name,
+        invitation: sharing.invitation().await,
         pin: Some(sharing.pin().await),
         browser_code: Some(sharing.room.code.clone()),
         browser_entries: sharing.room.list().await,
@@ -246,11 +248,17 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
+pub async fn lan_answer_pair(app: AppHandle, id: String, accept: bool) -> Result<(), String> {
+    shared(&app).await?.answer(&id, accept).await
+}
+
+#[tauri::command]
 pub async fn lan_sharing_connect(
     app: AppHandle,
     device: Device,
-    pin: String,
+    pin: Option<String>,
 ) -> Result<(), String> {
+    let pin = pin.map(|s| s.trim().to_owned());
     let sharing = shared(&app).await?;
     if network::interfaces().iter().any(|i| i.ip == device.ip) {
         return Err("目标地址属于本机，请检查两端的局域网地址和 VPN 设置。".into());
@@ -269,7 +277,7 @@ pub async fn lan_sharing_connect(
                 let name = saved_name(&app)?.ok_or("请先设置本机名称。")?;
                 let session = Session::share(crate::lan::directory(&app)?, interface.ip, name.clone())
                     .await.map_err(|_| "无法在目标网络开启共享。")?;
-                session.sharing.as_ref().ok_or("共享未开启")?.connect(device, pin.trim().to_owned()).await?;
+                session.sharing.as_ref().ok_or("共享未开启")?.connect_with(device, pin).await?;
                 if !sharing.connections().await.is_empty() { return Err("已有新连接，请重试。".into()); }
                 if let Some(old) = slot.as_mut() { old.beacon.take(); }
                 *slot = Some(advertise(&app, session, interface, name, true).await?);
@@ -277,7 +285,7 @@ pub async fn lan_sharing_connect(
             }
         }
     }
-    sharing.connect(device, pin.trim().to_owned()).await?;
+    sharing.connect_with(device, pin).await?;
     if !std::sync::Arc::ptr_eq(&sharing, &shared(&app).await?) {
         return Err("本机共享已重启，请重新配对。".into());
     }
