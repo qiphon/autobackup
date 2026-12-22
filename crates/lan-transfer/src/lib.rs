@@ -1,3 +1,4 @@
+use tokio_util::io::ReaderStream;
 pub mod beacon;
 #[cfg(not(target_os = "ios"))]
 pub mod discovery;
@@ -28,7 +29,6 @@ use tokio::{
     sync::{Semaphore, watch},
     time::timeout,
 };
-use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
 
@@ -372,45 +372,16 @@ async fn load_record(directory: &Path, id: &str) -> io::Result<Record> {
     Ok(record)
 }
 
-/// Serve one file only on this device so its browser can export it to Downloads.
-pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
-    let record = load_record(&directory, &id).await?;
-    let path = directory.join(id).join("data");
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let token = Uuid::new_v4().simple().to_string();
-    let url = format!("http://{}/{token}", listener.local_addr()?);
-    let name: String = url::form_urlencoded::byte_serialize(record.name.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20");
-    let disposition = format!("attachment; filename*=UTF-8''{name}");
-    let app = Router::new().route(
-        &format!("/{token}"),
-        get(move || {
-            let path = path.clone();
-            let disposition = disposition.clone();
-            async move {
-                let file = fs::File::open(path).await.map_err(write_failed)?;
-                Ok::<_, HttpError>(
-                    (
-                        [
-                            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-                            (header::CONTENT_DISPOSITION, disposition),
-                            (header::CONTENT_LENGTH, record.bytes.to_string()),
-                            (header::CACHE_CONTROL, "no-store".to_owned()),
-                        ],
-                        Body::from_stream(ReaderStream::new(file)),
-                    )
-                        .into_response(),
-                )
-            }
-        }),
-    );
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(tokio::time::sleep(Duration::from_secs(120)))
-            .await;
-    });
-    Ok(url)
+/// Resolve only a complete, app-managed transfer, never a caller-supplied path.
+pub async fn received_file(directory: &Path, id: &str) -> io::Result<(PathBuf, Record)> {
+    let record = load_record(directory, id).await?;
+    let folder = directory.join(id);
+    let path = folder.join("data");
+    let meta = fs::symlink_metadata(&path).await?;
+    if !fs::symlink_metadata(folder).await?.is_dir() || !meta.is_file() || meta.len() != record.bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((path, record))
 }
 
 #[cfg(test)]
@@ -461,19 +432,12 @@ mod tests {
         assert!(records.iter().all(|record| record.name == "照片.png"));
         assert_ne!(records[0].id, records[1].id);
         let first = records.iter().find(|record| record.bytes == 5).unwrap();
-        let url =
-            Url::parse(&download(directory.clone(), first.id.clone()).await.unwrap()).unwrap();
-        assert_eq!(url.host_str(), Some("127.0.0.1"));
-        let response = http(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, url.port().unwrap())),
-            &format!(
-                "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                url.path()
-            ),
-        )
-        .await;
-        assert!(response.starts_with(b"HTTP/1.1 200"));
-        assert!(response.ends_with(b"first"));
+        let (path, saved) = received_file(&directory, &first.id).await.unwrap();
+        assert_eq!(saved.name, first.name);
+        assert_eq!(fs::read(&path).await.unwrap(), b"first");
+        assert!(received_file(&directory, "../data").await.is_err());
+        fs::write(&path, b"bad").await.unwrap();
+        assert!(received_file(&directory, &first.id).await.is_err());
         let _ = stop.send(true);
         let closed = http(
             address,

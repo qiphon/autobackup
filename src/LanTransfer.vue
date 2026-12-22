@@ -39,6 +39,19 @@ async function action(callback: () => Promise<void>) {
   }
 }
 
+const saving = ref("");
+function downloadRecord(record: TransferRecord) {
+  void action(async () => {
+    saving.value = record.id;
+    try {
+      const location = await invoke<string>("lan_download", { id: record.id });
+      message.value = "已保存到 " + location;
+    } finally {
+      saving.value = "";
+    }
+  });
+}
+
 async function copy() {
   if (!invitation.value) return;
   try {
@@ -119,8 +132,8 @@ onUnmounted(() => clearInterval(timer));
             <p>已接收 · {{ size(record.bytes) }} · {{ new Date(record.received_at * 1000).toLocaleString() }}</p>
           </div>
           <button type="button" :disabled="busy" :aria-label="`下载 ${record.name}`"
-            @click="action(async () => { await invoke('lan_download', { id: record.id }); })">
-            <Download :size="18" aria-hidden="true" /> 下载
+            @click="downloadRecord(record)">
+            <Download :size="18" aria-hidden="true" /> {{ saving === record.id ? "保存中…" : "下载" }}
           </button>
         </li>
       </ul>
@@ -129,6 +142,7 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
+.history strong, .transfer > [role=status] { overflow-wrap: anywhere; }
 header p, section p { margin-top: 6px; }
 .transfer-grid { display: grid; gap: 16px; grid-template-columns: repeat(2,minmax(0,1fr)); }
 .transfer-grid section, form { display: flex; flex-direction: column; gap: 10px; }
