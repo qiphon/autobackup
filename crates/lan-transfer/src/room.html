@@ -8,12 +8,15 @@
 <small>仅在可信内网使用。房间成员均可查看最近 100 条消息和文件，传输未经加密。</small>
 <form id="login"><input aria-label="浏览器访问码" placeholder="输入设备上的浏览器访问码" required maxlength="12" autocomplete="off" type="password"><button>连接</button></form>
 <main hidden>
+<section style="margin:16px 0;padding:16px;background:#1b1e21;border-radius:14px">
+<button id="cast">投屏到 AutoBackup</button>
+<button id="endCast" hidden>停止投屏</button>
+<div id="castHint" aria-live="polite" style="margin-top:10px;color:#b5bec5"></div>
+</section>
 <div id="feed" aria-live="polite"></div>
 <form id="chat"><input placeholder="输入消息" aria-label="消息" required maxlength="4096"><button>发送</button></form>
 <form id="upload"><input aria-label="选择文件" type="file" multiple required><button>发送文件</button></form>
-<details><summary>投屏到 AutoBackup</summary>
-<div>电脑浏览器下载并打开投屏页，3 分钟内连接，再选择屏幕、窗口或标签页。仅传画面，不含声音。请只在可信内网使用，勿转发投屏页。</div>
-<button id="cast">下载投屏页</button></details>
+
 <button id="leave">退出房间</button>
 </main>
 <p role="status"></p>
@@ -21,11 +24,12 @@
 const $=s=>document.querySelector(s), login=$('#login'), main=$('main'), feed=$('#feed'), statusLine=$('p'), chat=$('#chat'), upload=$('#upload');
 let code='', last='', timer, busy=false;
 async function request(path,options={}){
- const res=await fetch('/room/'+path,{...options,cache:'no-store',headers:{'X-Room-Code':code},redirect:'error'});
+ const res=await fetch('/room/'+path,{...options,cache:'no-store',headers:{...options.headers,'X-Room-Code':code},redirect:'error'});
  if(!res.ok){if(res.status===401) leave();throw Error(await res.text())}
  return res;
 }
 function leave(){
+ stopCast();
  clearTimeout(timer); code=last=''; feed.replaceChildren(); main.hidden=true; login.hidden=false; login.reset(); chat.reset();upload.reset();statusLine.textContent='';
 }
 function download(file){
@@ -84,14 +88,67 @@ function connectFromLink(){
  login.elements[0].value=codes[0];
  login.requestSubmit();
 }
-$('#cast').onclick=async()=>{
- try {
-  const res=await request('cast',{method:'POST'});
-  const url=URL.createObjectURL(await res.blob());
-  const a=document.createElement('a');a.href=url;a.download='AutoBackup-Cast.html';a.click();
-  setTimeout(()=>URL.revokeObjectURL(url),30000);
-  statusLine.textContent='请打开下载的 AutoBackup-Cast.html 并连接';
- } catch(e){statusLine.textContent=e.message}
+const castButton=$('#cast'),endCast=$('#endCast'),hint=$('#castHint');
+const direct=globalThis.isSecureContext && !!navigator.mediaDevices?.getDisplayMedia;
+const instructions=direct?'选择屏幕、窗口或标签页，仅分享画面。':'电脑浏览器点击下载投屏页，3 分钟内打开并连接。仅分享画面，请勿转发文件。';
+hint.textContent=instructions;
+let current=null;
+function stopCast(reason=instructions){
+ const s=current;current=null;
+ hint.textContent=reason;castButton.disabled=false;endCast.hidden=true;
+ if(!s)return;
+ clearTimeout(s.timer);
+ s.stream?.getTracks().forEach(track=>track.stop());
+ if(s.video)s.video.srcObject=null;
+ if(s.key)fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':s.key},body:'',keepalive:true,redirect:'error'}).catch(()=>{});
+}
+endCast.onclick=()=>stopCast('投屏已结束');
+globalThis.addEventListener?.('pagehide',()=>stopCast());
+async function publish(s){
+ if(current!==s)return;
+ try{
+  const video=s.video,canvas=s.canvas;
+  const w=video.videoWidth,h=video.videoHeight;
+  if(!w||!h)throw Error();
+  const scale=Math.min(1,960/Math.max(w,h));
+  const width=Math.round(w*scale),height=Math.round(h*scale);
+  if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
+  canvas.getContext('2d').drawImage(video,0,0,width,height);
+  const res=await fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':s.key},
+   body:canvas.toDataURL('image/jpeg',0.62).split(',')[1],redirect:'error',signal:AbortSignal.timeout(6000)});
+  if(!res.ok)throw Error();
+  if(current===s){
+   hint.textContent='正在投屏，请在 AutoBackup 中点击「观看投屏」。';
+   s.timer=setTimeout(()=>publish(s),80);
+  }
+ }catch{if(current===s)stopCast('投屏已结束或连接中断，请重试。')}
+}
+castButton.onclick=async()=>{
+ if(current)return;
+ const s=current={};castButton.disabled=true;
+ try{
+  if(!direct){
+   const res=await request('cast',{method:'POST'});
+   const blob=await res.blob();
+   if(current!==s)return;
+   const url=URL.createObjectURL(blob);
+   const a=document.createElement('a');a.href=url;a.download='AutoBackup-Cast.html';a.click();
+   setTimeout(()=>URL.revokeObjectURL(url),30000);
+   stopCast('打开下载的 AutoBackup-Cast.html → 连接设备 → 选择画面。请允许弹窗并保留连接窗口。');
+   return;
+  }
+  const stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:false});
+  if(current!==s){stream.getTracks().forEach(track=>track.stop());return}
+  s.stream=stream;endCast.hidden=false;
+  stream.getVideoTracks()[0].onended=()=>{if(current===s)stopCast('投屏已结束')};
+  s.video=document.createElement('video');s.video.muted=true;s.video.playsInline=true;s.video.srcObject=stream;
+  s.canvas=document.createElement('canvas');
+  await s.video.play();
+  if(current!==s)return;
+  const res=await request('cast',{method:'POST',headers:{Accept:'application/json'},signal:AbortSignal.timeout(6000)});
+  s.key=await res.json();
+  await publish(s);
+ }catch(e){if(current===s)stopCast(e.name==='NotAllowedError'?'已取消屏幕共享。':e.message||'无法发起投屏')}
 };
 if(location.hash==='#cast-relay' && window.opener){
  login.hidden=true;

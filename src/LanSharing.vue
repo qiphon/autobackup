@@ -310,14 +310,14 @@ onUnmounted(() => clearInterval(timer));
       </div>
       <BrowserCast v-if="snapshot.browser_cast" :key="snapshot.browser_cast" :source="snapshot.browser_cast" />
       <details v-if="browserUrl" class="browser-room">
-        <summary>浏览器互传 · {{ snapshot.browser_entries?.length || 0 }} 条记录</summary>
+        <summary>浏览器互传与投屏 · {{ snapshot.browser_entries?.length || 0 }} 条记录</summary>
         <div class="qr">
           <QrcodeSvg :value="browserUrl" :size="212" :margin="4" role="img" aria-label="浏览器互传二维码" />
           <p>用手机相机扫码，或在浏览器打开以下链接自动连接</p>
           <code>{{ browserUrl }}</code>
         </div>
         <p>链接含访问码，仅分享给可信设备。重启共享后失效。</p>
-        <p>电脑浏览器连接后可选择「投屏到 AutoBackup」，打开下载的投屏页并授权共享屏幕。</p>
+        <p>用电脑浏览器打开上方链接，点击页面顶部的「投屏到 AutoBackup」。如下载了投屏页，请打开它并选择画面。收到画面后点击「观看投屏」。</p>
         <p>浏览器访问码 <code>{{ snapshot.browser_code }}</code></p>
         <small>仅限可信内网，HTTP 未加密。持码者可查看最近 100 条消息和文件。关闭共享后访问码失效，已接收文件保留。</small>
         <button type="button" :disabled="busy" @click="browserRoom(false)">打开网页收发文件</button>

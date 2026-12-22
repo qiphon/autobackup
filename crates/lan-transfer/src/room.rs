@@ -95,7 +95,7 @@ pub(super) async fn page(State(r): State<Receiver>, ConnectInfo(src): ConnectInf
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src blob:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
     ], Html(include_str!("room.html"))).into_response())
 }
 
@@ -151,7 +151,10 @@ pub(super) async fn cast_page(State(r): State<Receiver>, ConnectInfo(src): Conne
     }
     let key = Uuid::new_v4().simple().to_string();
     let page = include_str!("cast.html").replace("__HOST__", s.browser_address()).replace("__KEY__", &key);
-    *slot = Some(Cast { key, source: src.ip(), updated: std::time::Instant::now(), jpeg: String::new() });
+    *slot = Some(Cast { key: key.clone(), source: src.ip(), updated: std::time::Instant::now(), jpeg: String::new() });
+    if h.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some("application/json") {
+        return Ok(([(header::CACHE_CONTROL, "no-store")], Json(key)).into_response());
+    }
     Ok(([(header::CACHE_CONTROL, "no-store"), (header::CONTENT_DISPOSITION, "attachment; filename=AutoBackup-Cast.html")], Html(page)).into_response())
 }
 

@@ -18,3 +18,28 @@ for(const [query,expected,status] of [['',null,200],['?code=bad',null,200],['?co
   assert.equal(nodes.main.hidden,!expected||status===401);
  });
 }
+
+for(const direct of [true,false]) test('screen sharing with secure context '+direct,async()=>{
+ const nodes={},calls=[];
+ let stopped=false,download='';
+ const track={stop(){stopped=true}};
+ const stream={getTracks:()=>[track],getVideoTracks:()=>[track]};
+ const querySelector=s=>nodes[s]??={elements:[{},{}],reset(){},replaceChildren(){},requestSubmit(){this.pending=this.onsubmit({preventDefault(){}})}};
+ const createElement=()=>({play:async()=>{},videoWidth:640,videoHeight:480,getContext:()=>({drawImage(){}}),
+   toDataURL:()=> 'data:image/jpeg;base64,/9j/AAAA',click(){download=this.download}});
+ runInNewContext(script,{document:{querySelector,createElement},location:{search:'?code=abcdef123456',pathname:'/'},URLSearchParams,AbortSignal,
+   history:{replaceState(){}},clearTimeout,setTimeout:()=>0,isSecureContext:direct,URL:{createObjectURL:()=>'blob:test'},
+   navigator:{mediaDevices:{getDisplayMedia:async()=>stream}},fetch:async(path,opts)=>{
+    calls.push([path,opts]);return {ok:true,json:async()=>path==='/room/events'?[]:'ticket',blob:async()=>({})};
+   }});
+ await nodes['#login'].pending;
+ await nodes['#cast'].onclick();
+ assert.equal(calls[1][1].headers['X-Room-Code'],'abcdef123456');
+ if(!direct){assert.equal(download,'AutoBackup-Cast.html');return}
+ assert.equal(calls[1][1].headers.Accept,'application/json');
+ assert.equal(calls[2][1].body,'/9j/AAAA');
+ assert.equal(calls[2][1].headers['X-Cast-Key'],'ticket');
+ nodes['#endCast'].onclick();
+ assert.equal(stopped,true);
+ assert.equal(calls[3][1].body,'');
+});
