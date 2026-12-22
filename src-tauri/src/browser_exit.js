@@ -5,7 +5,14 @@
     button.type = "button";
     button.textContent = "•••";
     button.setAttribute("aria-label", "浏览器操作");
-    button.style.cssText = "position:fixed;right:calc(16px + env(safe-area-inset-right, 0px));bottom:calc(16px + env(safe-area-inset-bottom, 0px));z-index:2147483647;padding:12px 18px;border:0;border-radius:24px;color:white;background:#125440;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
+    button.style.cssText = "position:fixed;right:calc(16px + env(safe-area-inset-right, 0px));bottom:calc(16px + env(safe-area-inset-bottom, 0px));z-index:2147483647;padding:0;width:__DOT_SIZE__px;height:__DOT_SIZE__px;border:0;border-radius:50%;color:white;text-shadow:0 1px 3px black;background:__DOT_COLOR__;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
+    window.addEventListener("autobackup-dot", ({detail}) => {
+      if (!detail || !/^#[a-f0-9]{6}$/i.test(detail.color) || !Number.isInteger(detail.size) ||
+          detail.size < 44 || detail.size > 88) return;
+      button.style.backgroundColor = detail.color;
+      button.style.width = button.style.height = detail.size + "px";
+      if (button.style.left) move(button.offsetLeft, button.offsetTop);
+    });
     let start;
     let dragged = false;
     function move(x, y) {
@@ -52,7 +59,7 @@
     input.onkeydown = e => { if (e.key === "Enter") go(); };
     for (const [title, action] of [
       ["前往", go], ["后退", () => history.back()], ["前进", () => history.forward()],
-      ["刷新", () => location.reload()], ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
+      ["刷新", () => location.reload()], ["全部功能与设置", () => location.assign("https://tools.autobackup.invalid/")], ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
     ]) {
       const item = document.createElement("button");
       item.textContent = title;

@@ -1851,3 +1851,56 @@ it.each([idle,connected])("设置可直接编辑首页并按连接状态备份 $
   await click(view,"恢复默认首页");
   expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
 });
+
+it("配置范围可折叠，浏览器外观和 UA 随配置备份、预览和恢复", async () => {
+  responses.baidu_auth_status = connected;
+  responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:90}],has_more:false};
+  const view = await render(App);
+  await click(view,"浏览器");
+  await view.get("#ua-mode").setValue("desktop");
+  await view.get('input[type=color]').setValue("#aa2244");
+  await view.get('input[type=range]').setValue("76");
+  await click(view,"设置");
+  const scope = view.findAll("details").find(d => d.text().includes("配置备份内容"));
+  expect(scope.element.open).toBe(false);
+  expect(scope.findAll("li")).toHaveLength(7);
+  await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  const browser = {mode:"desktop", custom:"", color:"#aa2244", size:76};
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder:"AutoBackup", bookmarks:[], browser});
+  responses.read_cloud_config = {browser:{...browser, mode:"mobile", size:48}};
+  await click(view,"从百度网盘恢复");
+  await click(view,"预览");
+  expect(view.get('input[type=range]').element.value).toBe("76");
+  await click(view,"确认恢复");
+  expect(view.get("#ua-mode").element.value).toBe("mobile");
+  expect(view.get('input[type=range]').element.value).toBe("48");
+  responses.read_cloud_config = {lan_display_name:"老手机"};
+  await click(view,"预览");
+  await click(view,"确认恢复");
+  expect(view.get('input[type=range]').element.value).toBe("48");
+});
+
+it("网页工具面板保留当前网址并按新外观返回", async () => {
+  const view = await render(Browser);
+  view.vm.showTools("https://example.org/current");
+  await flushPromises();
+  expect(view.get("#browser-address").element.value).toBe("https://example.org/current");
+  await view.get('input[type=color]').setValue("#123456");
+  await view.get('input[type=range]').setValue("68");
+  await click(view,"应用设置并返回网页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://example.org/current", resume:true, dotColor:"#123456", dotSize:68});
+  const next = await render(Browser);
+  expect(next.get('input[type=color]').element.value).toBe("#123456");
+  expect(next.get('input[type=range]').element.value).toBe("68");
+});
+
+it("小圆点限制大小、颜色和自定义 UA，兼容只保存 UA 的旧版", async () => {
+  const { validatePreferences, savedPreferences } = await import("../src/browserPreferences");
+  localStorage.setItem("browser.ua.v1", JSON.stringify({mode:"custom", custom:"Reader/1"}));
+  const prefs = savedPreferences();
+  expect(prefs).toEqual({mode:"custom", custom:"Reader/1", color:"#105442", size:58});
+  for (const change of [{size:43},{size:89},{color:"red"},{custom:"x\ny"},{mode:"unknown"}]) {
+    expect(() => validatePreferences({...prefs,...change})).toThrow();
+  }
+});

@@ -17,6 +17,9 @@ private struct BrowserSaveArgs: Decodable {
 }
 
 private struct BrowserArgs: Decodable {
+    let dotColor: String
+    let dotSize: Int
+    let resume: Bool
     let desktopViewport: String?
     let userAgent: String?
     let url: URL
@@ -192,6 +195,9 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
+    private var pausedBrowser: BrowserViewController?
+    private var pausedAgent: String?
+    private var pausedViewport: String?
     @objc func openBrowser(_ invoke: Invoke) {
         do {
             let args = try invoke.parseArgs(BrowserArgs.self)
@@ -200,9 +206,24 @@ final class PermissionsPlugin: Plugin {
                     invoke.reject("无法显示浏览器")
                     return
                 }
-                host.present(BrowserViewController(address: args.url, downloads: args.downloads, userAgent: args.userAgent,
-                                                  desktopViewport: args.desktopViewport),
-                             animated: true) { invoke.resolve([:]) }
+                let browser: BrowserViewController
+                if args.resume, let paused = self.pausedBrowser, self.pausedAgent == args.userAgent,
+                   self.pausedViewport == args.desktopViewport {
+                    browser = paused
+                } else {
+                    browser = BrowserViewController(address: args.url, downloads: args.downloads,
+                                                    userAgent: args.userAgent, desktopViewport: args.desktopViewport)
+                }
+                self.pausedBrowser = nil
+                browser.dotColor = args.dotColor
+                browser.dotSize = args.dotSize
+                if browser.isViewLoaded { browser.styleDot() }
+                browser.onTools = { [weak self] controller in
+                    self?.pausedBrowser = controller
+                    self?.pausedAgent = args.userAgent
+                    self?.pausedViewport = args.desktopViewport
+                }
+                host.present(browser, animated: true) { invoke.resolve([:]) }
             }
         } catch {
             invoke.reject("无法打开浏览器")

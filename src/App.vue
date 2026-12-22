@@ -13,6 +13,9 @@ import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
 import { Settings, Images, HardDrive, Network, Globe } from "@lucide/vue";
+import BackupScope from "./BackupScope.vue";
+import { savedPreferences } from "./browserPreferences";
+import { listen } from "@tauri-apps/api/event";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -53,6 +56,18 @@ function saveHome(value: string) {
   }
 }
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
+let stopTools: Promise<() => void> | undefined;
+onMounted(() => {
+  if ("__TAURI_INTERNALS__" in window) {
+    stopTools = listen<string>("browser-tools", async ({payload}) => {
+      settingsOpen.value = false;
+      page.value = "browser";
+      await nextTick();
+      browserTab.value?.showTools(payload);
+    }).catch(() => () => {});
+  }
+});
+onUnmounted(() => { void stopTools?.then(stop => stop()); });
 async function openBrowserTab() {
   settingsOpen.value = false;
   page.value = "browser";
@@ -94,9 +109,6 @@ const lanSyncStatus = computed(() => {
   return "用户名和历史设备变更时自动备份到百度网盘。";
 });
 
-const backupScope = "每次备份都包含百度网盘授权方式、局域网用户名、历史设备名称和内网 IP、已设置的浏览器首页，以及全部书签的名称、分类和网址。";
-const backupPrivacy = "网盘以明文 JSON 保存完整网址（含查询参数），请勿保存含私密信息的链接。备份不含应用密钥或登录令牌。";
-
 async function manualBackup() {
   saveBackupFolder();
   await backupConfiguration();
@@ -115,8 +127,9 @@ async function backupConfiguration() {
         const bookmarks = await updateBookmarks();
         if (status.value !== "connected") break;
         const homepage = savedHomepage();
+        const browser = savedPreferences();
         const path = await invoke<string>("backup_configuration", {
-          folder: backupFolder.value, bookmarks, ...(homepage ? { homepage } : {}),
+          folder: backupFolder.value, bookmarks, ...(browser ? { browser } : {}), ...(homepage ? { homepage } : {}),
         });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
@@ -333,7 +346,7 @@ onUnmounted(() => {
       </section>
     </template>
     <LanTransfer v-if="page === 'lan'" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
-    <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()"
+    <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()" @preferences-saved="backupConfiguration()"
       :sync-status="backupRunning ? '正在备份配置…' : backupError || (backupPath ? '已备份到百度网盘。' : '')" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
@@ -397,7 +410,8 @@ onUnmounted(() => {
               <input id="backup-folder" v-model.trim="backupFolder" required
                 aria-describedby="backup-folder-hint" />
             </div>
-            <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。{{ backupScope }}{{ backupPrivacy }}</p>
+            <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。</p>
+            <BackupScope />
 
             <button class="primary" :disabled="busy">
               {{ busy ? "正在处理…" : "获取设备授权码" }}
@@ -431,8 +445,7 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <small>{{ backupScope }}</small>
-            <small>{{ backupPrivacy }}</small>
+            <BackupScope />
             <button class="secondary" :disabled="backupRunning || fileBusy" type="submit">备份配置</button>
           </form>
           <button class="secondary disconnect" type="button" :disabled="busy || fileBusy" @click="reset()">断开连接</button>

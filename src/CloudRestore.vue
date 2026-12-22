@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { storePreferences, type BrowserPreferences } from "./browserPreferences";
 import { saveHomepage } from "./homepage";
 import { CloudDownload } from "@lucide/vue";
 import {ref, watch} from "vue";
@@ -7,7 +8,7 @@ import {updateBookmarks, type Bookmark} from "./bookmarks";
 const props = defineProps<{folder:string; bookmarksOnly?:boolean; connected?:boolean; disabled?:boolean}>();
 const emit = defineEmits<{importBookmarks:[items:Bookmark[]]}>();
 type Entry = {name:string;id:string;size:number;config:boolean};
-type Config = {lan_devices?:{name:string;ip:string}[];homepage?:string;lan_display_name?:string;bookmarks?:Bookmark[]};
+type Config = {browser?:BrowserPreferences;lan_devices?:{name:string;ip:string}[];homepage?:string;lan_display_name?:string;bookmarks?:Bookmark[]};
 const entries = ref<Entry[]>([]);
 const selected = ref("");
 const preview = ref<Config>();
@@ -69,6 +70,7 @@ async function restore(){
     if(data.bookmarks?.length){await updateBookmarks("merge","","",data.bookmarks);merged=true;}
     if(data.lan_display_name)await invoke("restore_cloud_name",{name:data.lan_display_name});
     if(data.lan_devices?.length)await invoke("restore_lan_devices",{devices:data.lan_devices});
+    if(data.browser)storePreferences(data.browser);
     if(data.homepage)saveHomepage(data.homepage);
     message.value="配置已恢复。" + (data.lan_display_name ? "局域网名称在下次开启共享时生效。" : "");
     preview.value=undefined;
@@ -96,9 +98,10 @@ async function restore(){
     <strong>备份 {{selected}}</strong>
     <p v-if="!bookmarksOnly">局域网用户名：{{preview.lan_display_name || "保持不变"}}</p>
     <p v-if="!bookmarksOnly && preview.lan_devices?.length">合并 {{preview.lan_devices.length}} 台历史设备，开启共享后自动查找，不恢复授权。</p>
+    <p v-if="!bookmarksOnly && preview.browser">浏览器 UA · {{preview.browser.mode}}，小圆点 {{preview.browser.color}} · {{preview.browser.size}} px</p>
     <p v-if="!bookmarksOnly && preview.homepage">浏览器首页：{{preview.homepage}}</p>
     <p>书签：{{preview.bookmarks?.length || 0}} 条，相同网址保留本机的名称和分类。</p>
-    <div class="row" v-if="(!bookmarksOnly && (preview.lan_display_name || preview.homepage || preview.lan_devices?.length)) || preview.bookmarks?.length">
+    <div class="row" v-if="(!bookmarksOnly && (preview.browser || preview.lan_display_name || preview.homepage || preview.lan_devices?.length)) || preview.bookmarks?.length">
       <button class="secondary" :disabled="busy" @click="preview=undefined">取消</button>
       <button class="primary" :disabled="busy || disabled" @click="restore">{{ bookmarksOnly ? "确认导入书签" : "确认恢复" }}</button>
     </div>

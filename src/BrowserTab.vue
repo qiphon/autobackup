@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
 import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
+import { defaults, savedPreferences, storePreferences } from "./browserPreferences";
 import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
@@ -28,26 +29,34 @@ const agents = {
 type Mode = keyof typeof agents | "custom";
 const mode = ref<Mode>("system");
 const custom = ref("");
-const uaKey = "browser.ua.v1";
-try {
-  const saved = JSON.parse(localStorage.getItem(uaKey) || "{}");
-  if (["system","mobile","desktop","custom"].includes(saved.mode)) mode.value = saved.mode;
-  if (typeof saved.custom === "string") custom.value = saved.custom;
-} catch { /* Keep system defaults when storage is unavailable. */ }
+const color = ref(defaults.color);
+const diameter = ref(defaults.size);
+const currentPage = ref("");
+const panel = ref<HTMLElement>();
+function reloadPreferences() {
+  try {
+    const prefs = savedPreferences() ?? defaults;
+    mode.value = prefs.mode;
+    custom.value = prefs.custom;
+    color.value = prefs.color;
+    diameter.value = prefs.size;
+  } catch { /* Ignore invalid legacy settings. */ }
+}
+reloadPreferences();
 const uaError = computed(() => mode.value === "custom" &&
   (!custom.value.trim() || !/^[ -~]{1,512}$/.test(custom.value))
   ? "请输入 1–512 个可打印的英文字符，不能包含换行。" : "");
-watch([mode, custom], () => {
+watch([mode, custom, color, diameter], () => {
   if (uaError.value) return;
   try {
-    localStorage.setItem(uaKey, JSON.stringify({ mode: mode.value, custom: custom.value }));
-  } catch { error.value = "无法保存 UA，仅本次生效。"; }
+    storePreferences({ mode: mode.value, custom: /^[ -~]{0,512}$/.test(custom.value) ? custom.value : "", color: color.value, size: diameter.value });
+  } catch { error.value = "无法保存浏览器设置，仅本次生效。"; }
 });
 const address = ref("");
 const homepage = ref(savedHomepage() ?? defaultHomepage);
 const homeSaved = ref(false);
 const homeError = ref("");
-const emit = defineEmits<{ homepageSaved: [] }>();
+const emit = defineEmits<{ homepageSaved: []; preferencesSaved: [] }>();
 function loadHomepage() {
   homepage.value = savedHomepage() ?? defaultHomepage;
   address.value = homepage.value;
@@ -153,6 +162,7 @@ async function importBookmarks(items: Bookmark[]) {
 }
 function loadBookmarks() { void edit(); }
 onMounted(() => {
+  window.addEventListener("bookmarks-restored", reloadPreferences);
   window.addEventListener("homepage-changed", loadHomepage);
   loadBookmarks();
   window.addEventListener("focus", loadBookmarks);
@@ -160,7 +170,7 @@ onMounted(() => {
   void refresh();
   timer = setInterval(refresh, 1000);
 });
-onUnmounted(() => { window.removeEventListener("homepage-changed", loadHomepage); clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
+onUnmounted(() => { window.removeEventListener("bookmarks-restored", reloadPreferences); window.removeEventListener("homepage-changed", loadHomepage); clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
 
 async function openFolder() {
   error.value = "";
@@ -171,7 +181,7 @@ async function openFolder() {
   }
 }
 
-async function open() {
+async function open(resume = false) {
   if (opening.value || uaError.value || !address.value.trim()) return;
   opening.value = true;
   error.value = "";
@@ -179,9 +189,12 @@ async function open() {
     const userAgent = mode.value === "custom" ? custom.value.trim() : agents[mode.value];
     await invoke("open_browser", {
       address: address.value,
+      ...(resume ? { resume: true } : {}),
+      ...(color.value !== defaults.color || diameter.value !== defaults.size ? { dotColor: color.value, dotSize: diameter.value } : {}),
       ...(userAgent ? { userAgent } : {}),
       ...(mode.value === "desktop" ? { desktopMode: true } : {}),
     });
+    currentPage.value = "";
   } catch (problem) {
     error.value = String(problem);
   } finally {
@@ -194,13 +207,20 @@ async function openWindow() {
   await open();
 }
 
-defineExpose({ openWindow });
+function showTools(url: string) {
+  currentPage.value = address.value = url;
+  loadBookmarks();
+  void refresh();
+  panel.value?.scrollIntoView?.({block: "start"});
+}
+defineExpose({ openWindow, showTools });
 </script>
 
 <template>
-  <main class="browser-panel">
+  <main ref="panel" class="browser-panel">
     <h1><Globe :size="23" aria-hidden="true" />浏览器</h1>
-    <form class="auth-form" @submit.prevent="open">
+    <button v-if="currentPage" class="primary" :disabled="opening || !!uaError" @click="address = currentPage; open(true)">应用设置并返回网页</button>
+    <form class="auth-form" @submit.prevent="open()">
       <label for="browser-address">网址</label>
       <div class="address-bar">
         <div class="field">
@@ -233,6 +253,15 @@ defineExpose({ openWindow });
         :aria-invalid="!!uaError" rows="3" maxlength="512" placeholder="输入完整的 User-Agent"
         autocapitalize="none" autocomplete="off" spellcheck="false" />
       <small v-if="uaError" role="alert">{{ uaError }}</small>
+      <fieldset class="dot-settings">
+        <legend>浏览器小圆点</legend>
+        <label>颜色 <input type="color" v-model="color" /></label>
+        <label>大小 {{ diameter }} px <input type="range" min="44" max="88" v-model.number="diameter" /></label>
+        <span aria-hidden="true" :style="{background:color,width:diameter+'px',height:diameter+'px'}">•••</span>
+        <button type="button" @click="color = defaults.color; diameter = defaults.size">恢复默认外观</button>
+      </fieldset>
+      <small>更改自动保存在本机。自定义 UA 会明文写入网盘配置，请勿填写私密信息。</small>
+      <button v-if="connected" type="button" :disabled="!!uaError" @click="emit('preferencesSaved')">备份浏览器设置及全部配置</button>
     </form>
     <section class="download-section shelf">
       <h2><BookMarked :size="20" />我的书签<span class="count">{{ bookmarks.length }}</span>
@@ -319,6 +348,9 @@ defineExpose({ openWindow });
 </template>
 
 <style scoped>
+.dot-settings { display:flex; align-items:center; flex-wrap:wrap; gap:12px; min-width:0; border:1px solid var(--border); border-radius:var(--radius); padding:12px; }
+.dot-settings input { width:100%; max-width:150px; min-height:36px; padding:2px; }
+.dot-settings span { display:grid; place-items:center; border-radius:50%; color:white; text-shadow:0 1px 3px black; }
 h1, h2, .address-bar, .visit { display: flex; align-items: center; gap: 8px; }
 h2 { flex-wrap: wrap; margin-bottom: 12px; }
 h2 button { margin-left: auto; font-size: 13px; padding-inline: 10px; }

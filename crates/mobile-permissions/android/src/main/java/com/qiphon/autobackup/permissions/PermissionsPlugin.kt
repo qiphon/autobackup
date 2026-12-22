@@ -73,6 +73,9 @@ class BaiduAuthArgs {
 
 @InvokeArg
 class BrowserArgs {
+    var dotColor: String = "#105442"
+    var dotSize: Int = 58
+    var resume: Boolean = false
     var desktopViewport: String? = null
     var userAgent: String? = null
     lateinit var url: String
@@ -417,6 +420,10 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
         host.runOnUiThread {
+            if (browserMenu?.resumeIfPossible(args) == true) {
+                invoke.resolve(JSObject())
+                return@runOnUiThread
+            }
             val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val web = WebView(host)
             web.settings.javaScriptEnabled = true
@@ -445,7 +452,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             }
             val frame = android.widget.FrameLayout(host)
             frame.addView(web)
-            val menu = BrowserMenu(host, web, dialog)
+            val menu = BrowserMenu(host, web, dialog, args)
             browserMenu = menu
             menu.attach(addFloatingExit(frame, dialog, "浏览器操作", true))
             dialog.setContentView(frame)

@@ -3,6 +3,20 @@ import UIKit
 import WebKit
 
 final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+    var onTools: ((BrowserViewController) -> Void)?
+    var dotSize = 58
+    var dotColor = "#105442"
+    func styleDot() {
+        let side = CGFloat(min(max(dotSize, 44), 88))
+        exit.bounds.size = CGSize(width: side, height: side)
+        exit.layer.cornerRadius = side / 2
+        let rgb = UInt32(dotColor.dropFirst(), radix: 16) ?? 0x105442
+        let red = CGFloat(rgb >> 16) / 255
+        let green = CGFloat((rgb >> 8) & 255) / 255
+        let blue = CGFloat(rgb & 255) / 255
+        exit.backgroundColor = UIColor(red: red, green: green, blue: blue, alpha: 1)
+        exit.setTitleColor(red * 0.299 + green * 0.587 + blue * 0.114 > 0.57 ? .black : .white, for: .normal)
+    }
     private let address: URL
     private let downloads: Channel
     private let web: WKWebView
@@ -42,7 +56,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         exit.titleLabel?.font = .boldSystemFont(ofSize: 14)
         exit.accessibilityLabel = "浏览器操作"
         exit.backgroundColor = UIColor(red: 0.06, green: 0.33, blue: 0.26, alpha: 1)
-        exit.layer.cornerRadius = 29
+        styleDot()
         exit.addTarget(self, action: #selector(menu), for: .touchUpInside)
         exit.addGestureRecognizer(UIPanGestureRecognizer(target: exit,
             action: #selector(BrowserExitButton.drag(_:))))
@@ -191,6 +205,15 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         if web.canGoBack { panel.addAction(UIAlertAction(title: "后退", style: .default) { _ in self.web.goBack() }) }
         if web.canGoForward { panel.addAction(UIAlertAction(title: "前进", style: .default) { _ in self.web.goForward() }) }
         panel.addAction(UIAlertAction(title: "刷新", style: .default) { _ in self.web.reload() })
+        panel.addAction(UIAlertAction(title: "全部功能与设置", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let current = self.web.url ?? self.address
+            let url = ["http", "https"].contains(current.scheme ?? "") ? current : self.address
+            self.onTools?(self)
+            self.dismiss(animated: true) {
+                try? self.downloads.send(["tools": "open", "url": url.absoluteString])
+            }
+        })
         panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in self.dismiss(animated: true) })
         panel.addAction(UIAlertAction(title: "收起", style: .cancel))
         present(panel, animated: true)
