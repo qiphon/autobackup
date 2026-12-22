@@ -127,6 +127,7 @@ impl Drop for Session {
 fn receiver_routes(receiver: Receiver) -> Router {
     Router::new()
         .route("/", get(room::page))
+        .route("/room/cast", post(room::cast_page).put(room::frame).layer(DefaultBodyLimit::max(800_000)))
         .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
         .route("/room/upload/{name}", put(room::upload))
         .route("/room/download/{id}", post(room::download_file).layer(DefaultBodyLimit::max(256)))

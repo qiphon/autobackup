@@ -218,6 +218,19 @@ async fn browser_room_requires_code_and_scopes_files_to_this_session() {
         .timeout(Duration::from_secs(5)).build().unwrap();
     let page = http.get(&base).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("局域网互传") && !page.contains(&code));
+    let cast = format!("{base}/room/cast");
+    assert_eq!(http.post(&cast).send().await.unwrap().status(), 401);
+    let sender = http.post(&cast).header("x-room-code", code.as_str())
+        .send().await.unwrap().text().await.unwrap();
+    assert!(!sender.contains(&code));
+    let ticket = sender.split_once("key='").unwrap().1.split('\'').next().unwrap();
+    assert!(valid_id(ticket));
+    let frame = |key: &str| http.put(&cast).header("x-cast-key", key).body("/9j/AAAA");
+    assert_eq!(frame(&code).send().await.unwrap().status(), 401);
+    assert_eq!(frame(ticket).send().await.unwrap().status(), 204);
+    assert_eq!(sharing.room.read_cast(false).await.as_deref(), Some("/9j/AAAA"));
+    assert!(sharing.room.read_cast(true).await.is_none());
+    assert_eq!(frame(ticket).send().await.unwrap().status(), 401);
     let events = format!("{base}/room/events");
     let upload = format!("{base}/room/upload/test.txt");
     let key = "x-room-code";

@@ -10,7 +10,21 @@ pub struct Entry {
     file: Option<Record>,
 }
 
+struct Cast {
+    key: String,
+    source: std::net::IpAddr,
+    updated: std::time::Instant,
+    jpeg: String,
+}
+
+impl Cast {
+    fn live(&self) -> bool {
+        self.updated.elapsed() < Duration::from_secs(if self.jpeg.is_empty() { 180 } else { 10 })
+    }
+}
+
 pub struct Room {
+    cast: Mutex<Option<Cast>>,
     pub code: String,
     entries: Mutex<VecDeque<Entry>>,
 }
@@ -20,11 +34,24 @@ impl Default for Room {
         Self {
             code: Uuid::new_v4().simple().to_string()[..12].to_owned(),
             entries: Mutex::default(),
+            cast: Mutex::default(),
         }
     }
 }
 
 impl Room {
+    pub async fn cast_source(&self) -> Option<String> {
+        let mut slot = self.cast.lock().await;
+        if slot.as_ref().is_some_and(|cast| !cast.live()) { *slot = None; }
+        slot.as_ref().filter(|cast| !cast.jpeg.is_empty()).map(|cast| cast.source.to_string())
+    }
+
+    pub async fn read_cast(&self, stop: bool) -> Option<String> {
+        let mut slot = self.cast.lock().await;
+        if stop { *slot = None; return None; }
+        slot.as_ref().filter(|cast| cast.live() && !cast.jpeg.is_empty()).map(|cast| cast.jpeg.clone())
+    }
+
     pub async fn list(&self) -> Vec<Entry> {
         self.entries.lock().await.iter().cloned().collect()
     }
@@ -113,4 +140,36 @@ pub(super) async fn download_file(State(r): State<Receiver>, ConnectInfo(src): C
         (header::CONTENT_LENGTH, record.bytes.to_string()),
         (header::CACHE_CONTROL, "no-store".to_owned()),
     ], Body::from_stream(ReaderStream::new(file))).into_response())
+}
+
+pub(super) async fn cast_page(State(r): State<Receiver>, ConnectInfo(src): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, HttpError> {
+    let s = room(&r, src, &h)?;
+    check(&s, &h)?;
+    let mut slot = s.room.cast.lock().await;
+    if slot.as_ref().is_some_and(|cast| cast.live() && (!cast.jpeg.is_empty() || cast.source != src.ip())) {
+        return Err((StatusCode::CONFLICT, "已有浏览器正在准备或发送投屏"));
+    }
+    let key = Uuid::new_v4().simple().to_string();
+    let page = include_str!("cast.html").replace("__HOST__", s.browser_address()).replace("__KEY__", &key);
+    *slot = Some(Cast { key, source: src.ip(), updated: std::time::Instant::now(), jpeg: String::new() });
+    Ok(([(header::CACHE_CONTROL, "no-store"), (header::CONTENT_DISPOSITION, "attachment; filename=AutoBackup-Cast.html")], Html(page)).into_response())
+}
+
+pub(super) async fn frame(State(r): State<Receiver>, ConnectInfo(src): ConnectInfo<SocketAddr>, h: HeaderMap, jpeg: String) -> Result<StatusCode, HttpError> {
+    let s = room(&r, src, &h)?;
+    let mut slot = s.room.cast.lock().await;
+    let cast = slot.as_mut().filter(|cast| cast.live() && cast.source == src.ip()
+        && h.get("x-cast-key").map(|v| v.as_bytes()) == Some(cast.key.as_bytes()))
+        .ok_or((StatusCode::UNAUTHORIZED, "投屏已结束，请重新下载投屏页"))?;
+    if jpeg.is_empty() {
+        *slot = None;
+    } else {
+        if !jpeg.starts_with("/9j/") || jpeg.len() % 4 != 0
+            || !jpeg.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) {
+            return Err((StatusCode::BAD_REQUEST, "画面格式无效"));
+        }
+        cast.jpeg = jpeg;
+        cast.updated = std::time::Instant::now();
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

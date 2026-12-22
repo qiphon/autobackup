@@ -11,6 +11,9 @@
 <div id="feed" aria-live="polite"></div>
 <form id="chat"><input placeholder="输入消息" aria-label="消息" required maxlength="4096"><button>发送</button></form>
 <form id="upload"><input aria-label="选择文件" type="file" multiple required><button>发送文件</button></form>
+<details><summary>投屏到 AutoBackup</summary>
+<div>电脑浏览器下载并打开投屏页，3 分钟内连接，再选择屏幕、窗口或标签页。仅传画面，不含声音。请只在可信内网使用，勿转发投屏页。</div>
+<button id="cast">下载投屏页</button></details>
 <button id="leave">退出房间</button>
 </main>
 <p role="status"></p>
@@ -81,5 +84,28 @@ function connectFromLink(){
  login.elements[0].value=codes[0];
  login.requestSubmit();
 }
-connectFromLink();
+$('#cast').onclick=async()=>{
+ try {
+  const res=await request('cast',{method:'POST'});
+  const url=URL.createObjectURL(await res.blob());
+  const a=document.createElement('a');a.href=url;a.download='AutoBackup-Cast.html';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  statusLine.textContent='请打开下载的 AutoBackup-Cast.html 并连接';
+ } catch(e){statusLine.textContent=e.message}
+};
+if(location.hash==='#cast-relay' && window.opener){
+ login.hidden=true;
+ statusLine.textContent='已连接，请回到投屏页选择画面。投屏期间请保留此窗口。';
+ window.addEventListener('message',async e=>{
+  if(e.source!==window.opener || e.origin!=='null' || !/^[a-f0-9]{32}$/.test(e.data?.key) || typeof e.data.jpeg!=='string')return;
+  const {key,jpeg}=e.data;
+  try{
+   const response=await fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':key},body:jpeg,redirect:'error',signal:AbortSignal.timeout(6000)});
+   if(!response.ok)throw Error();
+   if(!jpeg)window.close();
+   else window.opener.postMessage('next','*');
+  }catch{window.opener?.postMessage('failed','*')}
+ });
+ window.opener.postMessage('ready','*');
+}else connectFromLink();
 </script></html>

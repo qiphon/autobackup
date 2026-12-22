@@ -26,6 +26,7 @@ pub struct Nearby(Mutex<Option<Active>>);
 #[derive(Default, Serialize)]
 pub struct Snapshot {
     browser_code: Option<String>,
+    browser_cast: Option<String>,
     browser_entries: Vec<autobackup_lan::room::Entry>,
     interfaces: Vec<network::Interface>,
     network_changed: bool,
@@ -240,6 +241,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         invitation: sharing.invitation().await,
         pin: Some(sharing.pin().await),
         browser_code: Some(sharing.room.code.clone()),
+        browser_cast: sharing.room.cast_source().await,
         browser_entries: sharing.room.list().await,
         address: Some(active.address.clone()),
         known,
@@ -399,4 +401,10 @@ pub async fn browser_room(app: AppHandle, text: Option<String>) -> Result<(), St
     }
     app.opener().open_url(format!("http://{}/?code={}", sharing.browser_address(), sharing.room.code), None::<&str>)
         .map_err(|_| "请在浏览器中打开上方地址。".to_owned())
+}
+
+#[tauri::command]
+pub async fn browser_cast_frame(window: tauri::WebviewWindow, stop: bool) -> Result<Option<String>, String> {
+    if window.label() != "main" { return Err("仅主界面可接收浏览器投屏".into()); }
+    Ok(shared(window.app_handle()).await?.room.read_cast(stop).await)
 }

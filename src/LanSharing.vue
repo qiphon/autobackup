@@ -2,6 +2,7 @@
 import { QrcodeSvg } from "qrcode.vue";
 import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
 import { manualEndpoint, parsePairCode } from "./lanPairing";
+import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
 import LanChat from "./LanChat.vue";
@@ -13,6 +14,7 @@ type Device = { name: string; ip: string; port: number };
 type Connection = { name: string; link: string };
 type Snapshot = {
   browser_code?: string;
+  browser_cast?: string;
   browser_entries?: {sender:string; text:string; file?: {name:string; bytes:number} | null}[];
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
@@ -306,6 +308,7 @@ onUnmounted(() => clearInterval(timer));
       <div class="local-endpoint">
         <strong>本机地址</strong><code>{{ snapshot.address }}</code>
       </div>
+      <BrowserCast v-if="snapshot.browser_cast" :key="snapshot.browser_cast" :source="snapshot.browser_cast" />
       <details v-if="browserUrl" class="browser-room">
         <summary>浏览器互传 · {{ snapshot.browser_entries?.length || 0 }} 条记录</summary>
         <div class="qr">
@@ -314,6 +317,7 @@ onUnmounted(() => clearInterval(timer));
           <code>{{ browserUrl }}</code>
         </div>
         <p>链接含访问码，仅分享给可信设备。重启共享后失效。</p>
+        <p>电脑浏览器连接后可选择「投屏到 AutoBackup」，打开下载的投屏页并授权共享屏幕。</p>
         <p>浏览器访问码 <code>{{ snapshot.browser_code }}</code></p>
         <small>仅限可信内网，HTTP 未加密。持码者可查看最近 100 条消息和文件。关闭共享后访问码失效，已接收文件保留。</small>
         <button type="button" :disabled="busy" @click="browserRoom(false)">打开网页收发文件</button>
