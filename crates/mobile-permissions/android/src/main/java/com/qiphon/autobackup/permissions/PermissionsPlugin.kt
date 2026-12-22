@@ -431,6 +431,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
+            val menu = BrowserMenu(host, web, dialog, args)
             val fallback = args.desktopViewport?.let { web.configureDesktopViewport(it) }
             web.webViewClient = object : WebViewClient() {
                 override fun onPageCommitVisible(view: WebView, url: String) {
@@ -438,21 +439,20 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val url = request.url.toString()
+                    val name = directDownloadName(url, request.isForMainFrame, request.method)
+                    if (name != null) {
+                        menu.confirmDownload(url, name)
+                        return true
+                    }
                     return request.url.scheme !in setOf("http", "https")
                 }
             }
             web.setDownloadListener { url, agent, disposition, mime, _ ->
-                args.downloads.send(JSObject().apply {
-                    put("url", url)
-                    put("user_agent", args.userAgent ?: agent)
-                    put("cookie", CookieManager.getInstance().getCookie(url))
-                    put("name", URLUtil.guessFileName(url, disposition, mime))
-                })
-                android.widget.Toast.makeText(host, "开始下载，轻触悬浮按钮查看进度", android.widget.Toast.LENGTH_SHORT).show()
+                menu.enqueue(url, agent, URLUtil.guessFileName(url, disposition, mime))
             }
             val frame = android.widget.FrameLayout(host)
             frame.addView(web)
-            val menu = BrowserMenu(host, web, dialog, args)
             browserMenu = menu
             menu.attach(addFloatingExit(frame, dialog, "浏览器操作", true))
             dialog.setContentView(frame)
@@ -479,7 +479,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
             }
-            web.loadUrl(args.url)
+            menu.navigate(args.url, initial = true)
             invoke.resolve(JSObject())
         }
     }

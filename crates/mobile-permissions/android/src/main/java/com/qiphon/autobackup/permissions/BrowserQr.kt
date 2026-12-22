@@ -13,3 +13,14 @@ internal fun browserQrAddress(contents: String?): String? {
         (url.port == 1420 && host in setOf("localhost", "127.0.0.1", "[::1]"))) return null
     return scheme + text.substring(scheme.length)
 }
+
+// Inspect only the last path component. Preserve the original signed URL for the GET.
+internal fun directDownloadName(address: String, mainFrame: Boolean = true, method: String = "GET"): String? {
+    if (!mainFrame || !method.equals("GET", ignoreCase = true)) return null
+    val url = browserQrAddress(address) ?: return null
+    val segment = URI(url).rawPath.substringAfterLast('/')
+    val name = URI("https://download.invalid/$segment").path.removePrefix("/")
+    if (name.isBlank() || name.any { it == '/' || it == '\\' || it.isISOControl() }) return null
+    return name.takeIf { it.substringAfterLast('.', "").lowercase() in
+        setOf("apk", "apks", "xapk", "aab", "zip", "7z", "rar", "gz", "xz", "dmg", "msi", "exe", "deb", "rpm") }
+}

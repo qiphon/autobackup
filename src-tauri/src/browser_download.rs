@@ -283,11 +283,16 @@ pub(crate) fn download(
         runtime: tokio::runtime::Handle::current(),
         signal,
     };
-    let response = transfer
-        .wait(transfer.get().send())
-        .ok_or("下载已中断。")?
-        .and_then(Response::error_for_status)
-        .map_err(|_| "服务器拒绝下载或网络连接失败。")?;
+    // Retry a dropped GET once before reading any body. Both attempts remain cancellable.
+    let send = || transfer.wait(transfer.get().send()).ok_or("下载已中断。");
+    let response = match send()? {
+        Err(e) if (e.is_connect() || e.is_request()) && !e.is_timeout() && !e.is_redirect() => {
+            send()?
+        }
+        result => result,
+    }
+    .and_then(Response::error_for_status)
+    .map_err(|_| "服务器拒绝下载或网络连接失败。")?;
     if response.status() != reqwest::StatusCode::OK {
         return Err("服务器没有返回完整文件。");
     }
@@ -320,6 +325,16 @@ pub(crate) fn download(
                 })
         })
         .unwrap_or_default();
+    if name.to_ascii_lowercase().ends_with(".apk")
+        && response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+    {
+        return Err("下载链接返回了网页，请确认登录状态或重新获取安装包链接。");
+    }
     let mut file =
         tempfile::NamedTempFile::new_in(directory).map_err(|_| "无法创建下载临时文件。")?;
     let length = response.content_length();

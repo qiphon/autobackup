@@ -89,6 +89,40 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
     private lateinit var button: Button
 
     private var pausedForTools = false
+    private var confirming = false
+
+    fun navigate(url: String, initial: Boolean = false) {
+        val name = directDownloadName(url)
+        if (name == null) web.loadUrl(url) else confirmDownload(url, name, initial)
+    }
+
+    fun confirmDownload(url: String, name: String, initial: Boolean = false) {
+        if (confirming) return
+        confirming = true
+        android.app.AlertDialog.Builder(host)
+            .setTitle("下载文件")
+            .setMessage("${Uri.parse(url).host}\n$name")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("下载") { _, _ ->
+                enqueue(url, web.settings.userAgentString, name)
+            }
+            .setOnDismissListener {
+                confirming = false
+                if (initial) browser.dismiss()
+            }
+            .show()
+    }
+
+    fun enqueue(url: String, agent: String?, name: String) {
+        args.downloads.send(app.tauri.plugin.JSObject().apply {
+            put("url", url)
+            put("user_agent", args.userAgent ?: agent)
+            put("cookie", android.webkit.CookieManager.getInstance().getCookie(url))
+            put("name", name)
+        })
+        android.widget.Toast.makeText(host, "已加入应用下载列表", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
     fun resumeIfPossible(next: BrowserArgs): Boolean {
         if (!pausedForTools) return false
         if (!next.resume || args.userAgent != next.userAgent || args.desktopViewport != next.desktopViewport) {
@@ -134,7 +168,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             if (url == null) {
                 Toast.makeText(host, "二维码中没有有效的 HTTP 或 HTTPS 网址", Toast.LENGTH_LONG).show()
             } else {
-                web.loadUrl(url)
+                navigate(url)
             }
         }
 
@@ -207,7 +241,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 address.error = "请输入有效的 HTTP 或 HTTPS 网址"
                 return
             }
-            web.loadUrl(uri.toString())
+            navigate(uri.toString())
             sheet.dismiss()
         }
         address.setOnEditorActionListener { _, action, _ ->

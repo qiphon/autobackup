@@ -11,5 +11,15 @@ fun main() {
         "http://127.0.0.1:1420", "http://[::1]:1420/", "https://localhost:1420")) {
         check(browserQrAddress(value) == null) { "Unexpected QR navigation for $value" }
     }
+    val apk = "https://ext-stats.chost.dev/dl/v0.55.0/codexhost-0.55.0-android.apk"
+    check(directDownloadName(apk) == "codexhost-0.55.0-android.apk")
+    check(directDownloadName("https://example.org/a%20b.APK?key=123#x") == "a b.APK")
+    check(directDownloadName(apk, false) == null)
+    check(directDownloadName(apk, true, "POST") == null)
+    for (url in listOf("https://example.org/?next=foo.apk", "$apk/index.html",
+        "https://example.org/a%2Fb.apk", "https://example.org/%00.apk", "file:///a.apk",
+        "https://tauri.localhost/a.apk", "https://example.org/stream.mp4")) {
+        check(directDownloadName(url) == null)
+    }
     println("Browser QR validation passed")
 }
