@@ -40,24 +40,20 @@ current=$(team "$app")
 if [ -n "$current" ] && [ "$current" != 'not set' ]; then
   [ "$(team "$new")" = "$current" ] || fail "新版签名团队不匹配。"
 fi
-if codesign -d "$new" 2>/dev/null || codesign -d "$app" 2>/dev/null; then
-  codesign --verify --deep --strict "$new" || fail "新版应用签名校验失败。"
-fi
+codesign --verify --deep --strict --all-architectures "$new" || fail "新版应用签名校验失败。"
 mv "$app" "$old" || fail "无法替换当前应用，请检查应用程序目录权限。"
 mv "$new" "$app" || fail "安装失败，正在恢复旧版。"
 # Return to Tauri before waiting for its graceful exit. Launch by path, not bundle ID.
 (
   trap '' HUP
-  for ((i=0; i<300; i++)); do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      if open -n "$app"; then
-        rm -rf "$work"
-      else
-        mv "$app" "$new" && mv "$old" "$app" && open -n "$app" && rm -rf "$work"
-      fi
-      exit
-    fi
-    sleep 0.1
+  # Slow shutdown must not silently cancel the relaunch.
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 0.2
   done
+  if open -n "$app"; then
+    rm -rf "$work"
+  else
+    mv "$app" "$new" && mv "$old" "$app" && open -n "$app" && rm -rf "$work"
+  fi
 ) </dev/null >/dev/null 2>&1 &
 trap - EXIT

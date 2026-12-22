@@ -247,13 +247,37 @@ jobs:
           set -euo pipefail
           cd src-tauri/target/universal-apple-darwin/release/bundle
           test -d macos/AutoBackup.app || { echo "::error::Missing macOS application bundle"; exit 1; }
+          # The preview build uses --no-sign. Seal the complete bundle, including
+          # resources, so the installer can verify both slices after extraction.
+          app=macos/AutoBackup.app
+          if ! codesign --verify --deep --strict --all-architectures "$app" 2>/dev/null; then
+            if codesign -dv --verbose=4 "$app" 2>&1 | grep -E '^TeamIdentifier=[A-Z0-9]+$'; then
+              echo "::error::Refusing to replace an invalid team signature"
+              exit 1
+            fi
+            codesign --force --sign - "$app"
+          fi
           ditto -c -k --sequesterRsrc --keepParent macos/AutoBackup.app AutoBackup.app.zip
           check=$(mktemp -d)
           trap 'rm -rf "$check"' EXIT
           ditto -x -k AutoBackup.app.zip "$check"
           binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' macos/AutoBackup.app/Contents/Info.plist)
+          codesign --verify --deep --strict --all-architectures "$check/AutoBackup.app"
           test -x "$check/AutoBackup.app/Contents/MacOS/$binary"
           cmp "macos/AutoBackup.app/Contents/MacOS/$binary" "$check/AutoBackup.app/Contents/MacOS/$binary"
+          # Run the real installer against a disposable copy. Stub only GUI launch.
+          export installed="$check/Installed.app"
+          mv "$check/AutoBackup.app" "$installed"
+          export marker="$check/launched"
+          open() {
+            [[ "$1" == -n && "$2" == "$installed" ]] && touch "$marker"
+          }
+          ( source "$GITHUB_WORKSPACE/src-tauri/src/macos-update.sh" "$PWD/AutoBackup.app.zip" "$installed/Contents/MacOS/$binary" 99999999 )
+          for i in {1..50}; do
+            [[ -f "$marker" ]] && break
+            sleep 0.1
+          done
+          test -f "$marker"
       - uses: actions/upload-artifact@v6
         with:
           name: autobackup-${{ matrix.platform }}

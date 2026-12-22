@@ -34,14 +34,28 @@ test "$MODE" != rollback || test "$version" = old""",
             tool.write_text("#!/bin/bash\n" + body + "\n")
             tool.chmod(0o755)
 
-    def install(self, mode):
+    def install(self, mode, pid=99999999):
         path = Path(__file__).resolve().parents[1] / "src-tauri/src/macos-update.sh"
         script = path.read_text().replace("export PATH=", 'export PATH="$BIN":').replace(
             "/usr/libexec/PlistBuddy", "PlistBuddy")
         return subprocess.run(
-            ["bash", "-c", script, "update", self.root / "update.zip", self.exe, "99999999"],
+            ["bash", "-c", script, "update", self.root / "update.zip", self.exe, str(pid)],
             env=dict(os.environ, BIN=str(self.root), LOG=str(self.log), MODE=mode),
             capture_output=True, timeout=5)
+
+    def test_relaunch_waits_for_running_application(self):
+        with subprocess.Popen(["sleep", "10"]) as running:
+            try:
+                result = self.install("success", running.pid)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.exe.read_text(), "new")
+                self.assertFalse(self.log.exists())
+            finally:
+                running.terminate()
+        deadline = time.monotonic() + 3
+        while any(self.root.glob(".autobackup-update.*")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.log.read_text().splitlines(), ["new"])
 
     def test_restart_and_rollback(self):
         for mode, launches in [("rollback", ["new", "old"]), ("success", ["new"])]:
