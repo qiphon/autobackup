@@ -149,42 +149,43 @@ mod tests {
 #[tauri::command]
 pub fn screen_platform() -> &'static str { std::env::consts::OS }
 
-// Both windows share the active viewer selection.
+// Each peer owns one opaque window label. Never expose connection URLs in labels.
 #[cfg(desktop)]
 #[derive(Default)]
-pub struct Viewer(Mutex<Vec<String>>);
+pub struct Viewer(Mutex<std::collections::HashMap<String, String>>);
 
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn open_cast_window(
     window: tauri::WebviewWindow,
     viewer: tauri::State<'_, Viewer>,
-    links: Vec<String>,
+    link: String,
+    close: bool,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("请从主窗口打开投屏。".into());
     }
-    let mut pending = viewer.0.lock().await;
+    let mut windows = viewer.0.lock().await;
     let app = window.app_handle();
-    if links.is_empty() {
-        if let Some(existing) = app.get_webview_window("cast-viewer") {
+    let existing = windows.get(&link).and_then(|label| app.get_webview_window(label));
+    if close {
+        if let Some(existing) = existing {
             existing.close().map_err(|e| e.to_string())?;
         }
-        pending.clear();
-        return Ok(());
-    }
-    if let Some(existing) = app.get_webview_window("cast-viewer") {
+        windows.remove(&link);
+    } else if let Some(existing) = existing {
         existing.unminimize().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
     } else {
-        tauri::WebviewWindowBuilder::new(app, "cast-viewer", tauri::WebviewUrl::App("index.html".into()))
+        let label = format!("cast-viewer-{}", uuid::Uuid::new_v4());
+        tauri::WebviewWindowBuilder::new(app, label.clone(), tauri::WebviewUrl::App("index.html".into()))
             .title("投屏 · AutoBackup")
             .inner_size(960.0, 640.0)
             .min_inner_size(360.0, 300.0)
             .build()
             .map_err(|e| e.to_string())?;
+        windows.insert(link, label);
     }
-    *pending = links;
     Ok(())
 }
 
@@ -194,22 +195,20 @@ pub async fn cast_window_peers(
     window: tauri::WebviewWindow,
     viewer: tauri::State<'_, Viewer>,
 ) -> Result<(Vec<autobackup_lan::sharing::Connection>, Vec<String>), String> {
-    if window.label() == "main" {
-        let active = viewer.0.lock().await;
-        let links = if window.app_handle().get_webview_window("cast-viewer").is_some() {
-            active.clone()
-        } else {
-            Vec::new()
-        };
-        return Ok((Vec::new(), links));
-    }
-    if window.label() != "cast-viewer" {
-        return Err("仅投屏窗口可读取。".into());
-    }
-    let peers = match shared(window.app_handle()).await {
+    let link = {
+        let mut windows = viewer.0.lock().await;
+        if window.label() == "main" {
+            windows.retain(|_, label| window.app_handle().get_webview_window(label).is_some());
+            return Ok((Vec::new(), windows.keys().cloned().collect()));
+        }
+        windows.iter().find_map(|(link, label)| {
+            (label.as_str() == window.label()).then(|| link.clone())
+        }).ok_or("未找到对应的投屏窗口。")?
+    };
+    let mut peers = match shared(window.app_handle()).await {
         Ok(sharing) => sharing.connections().await,
         Err(_) => Vec::new(),
     };
-    let requested = viewer.0.lock().await.clone();
-    Ok((peers, requested))
+    peers.retain(|peer| peer.link == link);
+    Ok((peers, vec![link]))
 }

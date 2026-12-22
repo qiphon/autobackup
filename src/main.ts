@@ -9,7 +9,7 @@ import ScreenCast from "./ScreenCast.vue";
 record("startup");
 window.addEventListener("error", () => record("frontend", "error"));
 window.addEventListener("unhandledrejection", () => record("frontend", "error"));
-const viewer = "__TAURI_INTERNALS__" in window && getCurrentWindow().label === "cast-viewer";
+const viewer = "__TAURI_INTERNALS__" in window && getCurrentWindow().label.startsWith("cast-viewer-");
 if (viewer) {
   createApp(ScreenCast, { standalone: true, peers: [] }).mount("#app");
 } else {

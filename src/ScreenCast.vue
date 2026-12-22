@@ -43,36 +43,28 @@ async function syncViewer() {
 }
 
 function toggleViewer(peer: Peer) {
-  if (!detached.value.length) return views.has(peer.link) ? closeView(peer.link) : watchPeer(peer);
-  const links = detached.value.filter(link => link !== peer.link);
-  if (links.length === detached.value.length) links.push(peer.link);
-  void setViewer(links);
+  if (detached.value.includes(peer.link)) return setViewer(peer.link, true);
+  if (views.has(peer.link)) closeView(peer.link);
+  else watchPeer(peer);
 }
 
-function openViewer() {
-  if (detached.value.length) return setViewer(detached.value);
-  if (opening.value) return;
-  const links = [...views.keys()];
-  if (!links.length && devices.value.length === 1) links.push(devices.value[0].link);
-  if (!links.length) {
-    problem.value = "请先选择要观看的投屏。";
-    return;
-  }
-  return setViewer(links);
-}
+const desktop = computed(() => ["windows", "macos", "linux"].includes(platform.value));
 
-async function setViewer(links: string[]) {
+async function setViewer(link: string, close = false) {
   if (opening.value) return;
   revision++;
   clearTimeout(refreshTimer);
   opening.value = true;
   problem.value = "";
   try {
-    await invoke("open_cast_window", { links });
-    detached.value = links;
-    for (const link of links) closeView(link);
+    await invoke("open_cast_window", { link, close });
+    if (close) detached.value = detached.value.filter(item => item !== link);
+    else {
+      if (!detached.value.includes(link)) detached.value.push(link);
+      closeView(link);
+    }
   } catch {
-    problem.value = "无法打开独立窗口，请重试。";
+    problem.value = close ? "无法关闭独立窗口，请重试。" : "无法打开独立窗口，请重试。";
   } finally {
     opening.value = false;
     if (!disposed && detached.value.length) refreshTimer = setTimeout(syncViewer, 1000);
@@ -221,11 +213,7 @@ onUnmounted(() => {
     <img v-for="[link, view] in frames" :key="link" :src="view.image" :alt="view.name + ' 的屏幕'" />
   </div>
   <section v-else class="casting" aria-label="局域网投屏">
-    <h3><ScreenShare :size="18" /> 屏幕投送
-      <button v-if="['windows', 'macos', 'linux'].includes(platform)" :disabled="opening" @click="openViewer">
-        <ExternalLink :size="16" />{{ detached.length ? "显示独立窗口" : "独立窗口打开" }}
-      </button>
-    </h3>
+    <h3><ScreenShare :size="18" /> 屏幕投送</h3>
     <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
     <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
     <div v-if="sending" class="live" role="status">
@@ -235,6 +223,9 @@ onUnmounted(() => {
     <div v-for="peer in devices" :key="peer.link" class="controls">
       <strong>{{ peer.name }}</strong>
       <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
+      <button v-if="desktop && !views.has(peer.link)" :disabled="opening" @click="setViewer(peer.link)">
+        <ExternalLink :size="16" />{{ detached.includes(peer.link) ? "显示独立窗口" : "独立窗口打开" }}
+      </button>
       <button :disabled="opening" :aria-pressed="views.has(peer.link) || detached.includes(peer.link)" @click="toggleViewer(peer)">
         <Monitor :size="16" />{{ views.has(peer.link) || detached.includes(peer.link) ? "停止观看" : "观看投屏" }}
       </button>
@@ -242,7 +233,11 @@ onUnmounted(() => {
     <p v-if="problem" role="alert">{{ problem }}</p>
     <div v-if="views.size" class="screens">
       <figure v-for="[link, view] in views" :key="link">
-        <figcaption>{{ view.name }}<button :aria-label="'关闭 ' + view.name + ' 的投屏'" @click="closeView(link)"><X :size="16" /></button></figcaption>
+        <figcaption><span>{{ view.name }}</span>
+          <button v-if="desktop" :disabled="opening" @click="setViewer(link)">
+            <ExternalLink :size="16" />独立窗口打开
+          </button>
+          <button :aria-label="'关闭 ' + view.name + ' 的投屏'" @click="closeView(link)"><X :size="16" /></button></figcaption>
         <img v-if="view.image" :src="view.image" :alt="view.name + ' 的屏幕'" />
         <p v-else role="status">{{ view.state }}</p>
       </figure>
@@ -262,7 +257,7 @@ figure { min-width: 0; margin: 0; background: var(--muted); border-radius: var(-
 figcaption { justify-content: space-between; padding: 6px 10px; overflow-wrap: anywhere; }
 figure p { padding: 20px; text-align: center; }
 img { display: block; width: 100%; max-height: 55vh; object-fit: contain; background: black; }
-h3 button { margin-left: auto; }
+figcaption span { margin-right: auto; }
 .viewer {
   position: fixed;
   inset: 0;

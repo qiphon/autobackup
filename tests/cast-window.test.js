@@ -17,14 +17,14 @@ it("moves playback to the viewer and resumes inline only after close", async () 
   invoke.mockImplementation(async (cmd, args) => {
     if (cmd === "screen_platform") return "macos";
     if (cmd === "cast_window_peers") return [[], links];
-    if (cmd === "open_cast_window") links = args.links;
+    if (cmd === "open_cast_window") links = [args.link];
     return "frame";
   });
   const wrapper = mount(ScreenCast, { props: { peers } });
   await flushPromises();
   await wrapper.find("[aria-pressed]").trigger("click");
-  await wrapper.get("h3 button").trigger("click");
-  expect(invoke).toHaveBeenCalledWith("open_cast_window", { links: ["a"] });
+  await wrapper.get("figcaption button").trigger("click");
+  expect(invoke).toHaveBeenCalledWith("open_cast_window", { link: "a", close: false });
   await flushPromises();
   expect(wrapper.find(".screens").exists()).toBe(false);
   invoke.mockClear();
@@ -40,7 +40,7 @@ it.each(["android", "ios"])("hides the desktop action on %s", async platform => 
   invoke.mockResolvedValue(platform);
   const wrapper = mount(ScreenCast, { props: { peers } });
   await flushPromises();
-  expect(wrapper.find("h3 button").exists()).toBe(false);
+  expect(wrapper.text()).not.toContain("独立窗口打开");
   wrapper.unmount();
 });
 
@@ -69,8 +69,8 @@ it("opens the sole peer directly without requiring controls in the viewer", asyn
   invoke.mockResolvedValueOnce("macos");
   const wrapper = mount(ScreenCast, { props: { peers: [peers[0]] } });
   await flushPromises();
-  await wrapper.get("h3 button").trigger("click");
-  expect(invoke).toHaveBeenCalledWith("open_cast_window", { links: ["a"] });
+  await wrapper.get(".controls button:nth-of-type(2)").trigger("click");
+  expect(invoke).toHaveBeenCalledWith("open_cast_window", { link: "a", close: false });
   wrapper.unmount();
 });
 
@@ -93,7 +93,7 @@ it("keeps inline playback when opening fails", async () => {
   const wrapper = mount(ScreenCast, { props: { peers } });
   await flushPromises();
   await wrapper.get("[aria-pressed]").trigger("click");
-  await wrapper.get("h3 button").trigger("click");
+  await wrapper.get("figcaption button").trigger("click");
   await flushPromises();
   expect(wrapper.get("img").attributes("alt")).toBe("Mac 的屏幕");
   wrapper.unmount();
@@ -118,5 +118,35 @@ it("paces reads without overlap and keeps the last image on a transient failure"
   expect(wrapper.find("img").exists()).toBe(true);
   await vi.advanceTimersByTimeAsync(200);
   expect(reads).toBe(3);
+  wrapper.unmount();
+});
+
+it("detaches two devices independently and restores only the closed one", async () => {
+  vi.useFakeTimers();
+  const active = new Set();
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "screen_platform") return "macos";
+    if (cmd === "cast_window_peers") return [[], [...active]];
+    if (cmd === "open_cast_window") return args.close ? active.delete(args.link) : active.add(args.link);
+    return "frame";
+  });
+  const wrapper = mount(ScreenCast, { props: { peers } });
+  await flushPromises();
+  for (const button of wrapper.findAll("[aria-pressed]")) await button.trigger("click");
+  expect(wrapper.find("h3 button").exists()).toBe(false);
+  await wrapper.get("figcaption button").trigger("click");
+  await flushPromises();
+  expect(wrapper.get("figure img").attributes("alt")).toBe("PC 的屏幕");
+  await wrapper.get("figcaption button").trigger("click");
+  await flushPromises();
+  expect([...active]).toEqual(["a", "b"]);
+  expect(wrapper.find("figure").exists()).toBe(false);
+  active.delete("a");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(wrapper.get("figure img").attributes("alt")).toBe("Mac 的屏幕");
+  await wrapper.findAll("[aria-pressed]")[1].trigger("click");
+  await flushPromises();
+  expect(active.size).toBe(0);
+  expect(wrapper.findAll("figure")).toHaveLength(1);
   wrapper.unmount();
 });
