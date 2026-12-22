@@ -1387,7 +1387,8 @@ it("可同时观看两台设备并向其中一台投屏，独立关闭且离开�
     "data:image/jpeg;base64,YQ==", "data:image/jpeg;base64,Yg=="
   ]);
   await click(view, "向对方投屏");
-  expect(invoke).toHaveBeenCalledWith("screen_start", { link: peer.link });
+  expect(view.get("select").element.value).toBe("1440");
+  expect(invoke).toHaveBeenCalledWith("screen_start", { link: peer.link, edge: 1440 });
   expect(view.findAll("figure")).toHaveLength(2);
   await click(view, "停止观看");
   expect(view.get("figure").text()).toContain("手机");
