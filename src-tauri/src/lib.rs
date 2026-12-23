@@ -6,6 +6,8 @@ mod auth_storage;
 mod baidu_auth;
 mod browser;
 mod browser_download;
+mod bt_engine;
+mod bt;
 mod config_backup;
 mod cast;
 #[cfg(desktop)]
@@ -45,6 +47,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("drive", drive::protocol)
         .manage(baidu_auth::AuthSession::default())
         .manage(browser::BrowserDownloads::default())
+        .manage(bt::Downloads::default())
         .manage(update::Updater::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
@@ -54,6 +57,7 @@ pub fn run() {
             system_log::write_system_log,
             system_log::read_system_log,
             baidu_auth::baidu_auth_status,
+            bt::bt_tasks,
             browser::open_browser,
             browser::browser_bookmarks,
             browser::bookmark_title,

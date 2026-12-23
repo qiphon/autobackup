@@ -11,6 +11,7 @@ fun main() {
         "http://127.0.0.1:1420", "http://[::1]:1420/", "https://localhost:1420")) {
         check(browserQrAddress(value) == null) { "Unexpected QR navigation for $value" }
     }
+    check(directDownloadName("https://example.org/linux.torrent?x=1") == "linux.torrent")
     val apk = "https://ext-stats.chost.dev/dl/v0.55.0/codexhost-0.55.0-android.apk"
     check(directDownloadName(apk) == "codexhost-0.55.0-android.apk")
     check(directDownloadName("https://example.org/a%20b.APK?key=123#x") == "a b.APK")

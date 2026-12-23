@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+librqbit = { version = "=8.1.1", default-features = false, features = ["rust-tls", "disable-upload"] }
 ring = "0.17"
 baidu-netdisk = { path = "../crates/baidu-netdisk" }
 backup-storage = { path = "../crates/backup-storage" }

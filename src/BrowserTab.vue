@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TorrentDownloads from "./TorrentDownloads.vue";
+const torrents = ref<InstanceType<typeof TorrentDownloads>>();
 import { invoke } from "./diagnostics";
 import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { defaults, savedPreferences, storePreferences } from "./browserPreferences";
@@ -183,6 +185,10 @@ async function openFolder() {
 
 async function open(resume = false) {
   if (opening.value || uaError.value || !address.value.trim()) return;
+  if (/^magnet:\?/i.test(address.value.trim())) {
+    torrents.value?.prepare(address.value.trim());
+    return;
+  }
   opening.value = true;
   error.value = "";
   try {
@@ -208,6 +214,10 @@ async function openWindow() {
 }
 
 function showTools(url: string) {
+  if (/^magnet:\?/i.test(url)) {
+    torrents.value?.prepare(url);
+    return;
+  }
   currentPage.value = address.value = url;
   loadBookmarks();
   void refresh();
@@ -337,6 +347,8 @@ defineExpose({ openWindow, showTools });
             <button type="button" class="secondary cancel-download" :disabled="pendingActions.has(download.id)"
               @click="changeDownload(download.id)">{{ pendingActions.has(download.id) ? "中断中…" : "中断下载" }}</button>
           </template>
+          <button v-if="download.status === 'saved' && /\.torrent$/i.test(download.name)" type="button" class="secondary"
+            @click="torrents?.prepare('', download.id, download.name)">创建 BT 任务</button>
           <small v-if="download.detail">{{ download.detail }}</small>
           <button v-if="download.status === 'failed' || download.status === 'cancelled'"
             type="button" class="secondary retry-download" :disabled="pendingActions.has(download.id)"
@@ -344,6 +356,7 @@ defineExpose({ openWindow, showTools });
         </li>
       </ul>
     </section>
+    <TorrentDownloads ref="torrents" />
   </main>
 </template>
 

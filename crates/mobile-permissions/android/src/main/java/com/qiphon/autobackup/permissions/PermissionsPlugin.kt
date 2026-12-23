@@ -446,6 +446,14 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val url = request.url.toString()
+                    if (request.isForMainFrame && url.startsWith("magnet:?", ignoreCase = true)) {
+                        args.downloads.send(JSObject().apply {
+                            put("tools", "open")
+                            put("url", url)
+                        })
+                        dialog.dismiss()
+                        return true
+                    }
                     val name = directDownloadName(url, request.isForMainFrame, request.method)
                     if (name != null) {
                         menu.confirmDownload(url, name)

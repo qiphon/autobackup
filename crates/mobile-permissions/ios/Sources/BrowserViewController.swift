@@ -222,6 +222,14 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let scheme = action.request.url?.scheme
+        if scheme?.lowercased() == "magnet", action.targetFrame?.isMainFrame != false,
+           let link = action.request.url?.absoluteString {
+            decisionHandler(.cancel)
+            dismiss(animated: true) {
+                try? self.downloads.send(["tools": "open", "url": link])
+            }
+            return
+        }
         guard scheme == "http" || scheme == "https" else {
             decisionHandler(.cancel)
             return

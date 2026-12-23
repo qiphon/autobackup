@@ -22,5 +22,5 @@ internal fun directDownloadName(address: String, mainFrame: Boolean = true, meth
     val name = URI("https://download.invalid/$segment").path.removePrefix("/")
     if (name.isBlank() || name.any { it == '/' || it == '\\' || it.isISOControl() }) return null
     return name.takeIf { it.substringAfterLast('.', "").lowercase() in
-        setOf("apk", "apks", "xapk", "aab", "zip", "7z", "rar", "gz", "xz", "dmg", "msi", "exe", "deb", "rpm") }
+        setOf("torrent", "apk", "apks", "xapk", "aab", "zip", "7z", "rar", "gz", "xz", "dmg", "msi", "exe", "deb", "rpm") }
 }

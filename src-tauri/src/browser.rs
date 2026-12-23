@@ -22,6 +22,8 @@ pub struct Download {
     received: u64,
     total: Option<u64>,
     #[serde(skip)]
+    seed: Option<Arc<tempfile::NamedTempFile>>,
+    #[serde(skip)]
     request: Option<Arc<DownloadRequest>>,
     #[serde(skip)]
     cancel: tokio::sync::watch::Sender<bool>,
@@ -53,6 +55,14 @@ pub fn cancel_browser_download(downloads: State<'_, BrowserDownloads>, id: Strin
         task.status = "cancelled";
     }
     Ok(())
+}
+
+pub(crate) fn seed(app: &AppHandle, id: &str) -> Result<Vec<u8>, String> {
+    let downloads = app.state::<BrowserDownloads>();
+    let file = downloads.records.lock().map_err(|_| "无法读取记录。")?.iter()
+        .find(|d| d.id == id && d.status == "saved").and_then(|d| d.seed.clone())
+        .ok_or("种子不可用或超过 4 MiB，请手动导入。")?;
+    std::fs::read(file.path()).map_err(|_| "读取种子失败。".into())
 }
 
 #[cfg(mobile)]
@@ -139,6 +149,7 @@ fn queue_download(
                 received: 0,
                 total: None,
                 cancel,
+                seed: None,
                 request: Some(request.clone()),
             },
         );
@@ -232,7 +243,8 @@ fn start_transfer(
             if let Some(item) = items.iter_mut().find(|item| item.id == id) {
                 if item.status == "cancelled" { return; }
                 match result {
-                    Ok((name, location)) => {
+                    Ok((name, location, seed)) => {
+                        item.seed = seed;
                         item.name = name;
                         item.status = "saved";
                         item.request = None;
@@ -254,7 +266,7 @@ async fn save_download(
     report: impl Fn(u64, Option<u64>) + Sync + Send + 'static,
     signal: tokio::sync::watch::Receiver<bool>,
     begin_save: impl FnOnce() -> Result<(), &'static str> + Send + 'static,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, Option<Arc<tempfile::NamedTempFile>>), String> {
     #[cfg(mobile)]
     let directory = app.path().app_cache_dir();
     #[cfg(not(mobile))]
@@ -265,8 +277,15 @@ async fn save_download(
         let DownloadRequest { url, name, cookie, user_agent } = (*request).clone();
         let (file, name) = download(url, name, cookie, user_agent, &directory, &report, signal)?;
         begin_save()?;
+        let seed = (name.to_ascii_lowercase().ends_with(".torrent")
+            && file.as_file().metadata().is_ok_and(|m| m.len() <= 4 * 1024 * 1024))
+            .then(|| {
+                let temp = tempfile::NamedTempFile::new_in(&directory).ok()?;
+                std::fs::copy(file.path(), temp.path()).ok()?;
+                Some(Arc::new(temp))
+            }).flatten();
         #[cfg(mobile)]
-        return Ok((file, name));
+        return Ok((file, name, seed));
         #[cfg(not(mobile))]
         {
             let mut file = file;
@@ -278,7 +297,7 @@ async fn save_download(
                 };
                 let path = directory.join(&candidate);
                 match file.persist_noclobber(&path) {
-                    Ok(_) => return Ok((candidate, path.display().to_string())),
+                    Ok(_) => return Ok((candidate, path.display().to_string(), seed)),
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         file = error.file
                     }
@@ -297,7 +316,7 @@ async fn save_download(
             location: String,
             name: Option<String>,
         }
-        let (file, name) = staged;
+        let (file, name, seed) = staged;
         let saved: Saved = tauri_plugin_autobackup_permissions::handle(app)
             .run_mobile_plugin_async(
                 "saveBrowserDownload",
@@ -305,7 +324,7 @@ async fn save_download(
             )
             .await
             .map_err(|_| "无法保存到系统下载目录。")?;
-        Ok((saved.name.unwrap_or(name), saved.location))
+        Ok((saved.name.unwrap_or(name), saved.location, seed))
     }
     #[cfg(not(mobile))]
     Ok(staged)
@@ -318,7 +337,7 @@ pub(crate) fn valid_dot(color: &str, size: u8) -> bool {
 
 fn show_tools(app: &AppHandle, url: &Url) {
     use tauri::Emitter;
-    if !allowed_url(url) { return; }
+    if !allowed_url(url) && url.scheme() != "magnet" { return; }
     let _ = app.emit_to("main", "browser-tools", url.as_str());
     #[cfg(not(mobile))]
     if let Some(main) = app.get_webview_window("main") {
@@ -444,6 +463,12 @@ pub async fn open_browser(
                 }
             })
             .on_navigation(move |url| {
+                if url.scheme() == "magnet" {
+                    let app = owner.clone();
+                    let link = url.clone();
+                    tauri::async_runtime::spawn(async move { show_tools(&app, &link); });
+                    return false;
+                }
                 if url.as_str() == "https://tools.autobackup.invalid/" {
                     let handle = owner.clone();
                     let id = label.clone();
@@ -465,7 +490,16 @@ pub async fn open_browser(
                 }
                 allowed_url(url)
             })
-            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_new_window({
+                let main = app.clone();
+                move |url, _| {
+                    if url.scheme() == "magnet" {
+                        let handle = main.clone();
+                        tauri::async_runtime::spawn(async move { show_tools(&handle, &url); });
+                    }
+                    NewWindowResponse::Deny
+                }
+            })
             .on_download(move |webview, event| {
                 let user_agent = user_agent.clone();
                 if let DownloadEvent::Requested { url, destination } = event {
@@ -618,6 +652,7 @@ mod retry_tests {
             detail: "network error".into(),
             received: 42,
             total: Some(100),
+            seed: None,
             request: Some(Arc::new(DownloadRequest {
                 url: Url::parse("https://example.org/a.zip?token=private").unwrap(),
                 name: Some("a.zip".into()),
