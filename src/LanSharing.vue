@@ -2,6 +2,7 @@
 import { QrcodeSvg } from "qrcode.vue";
 import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
 import { manualEndpoint, parsePairCode } from "./lanPairing";
+import BrowserFiles from "./BrowserFiles.vue";
 import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
@@ -320,6 +321,7 @@ onUnmounted(() => clearInterval(timer));
         <p>用电脑浏览器打开上方链接，点击页面顶部的「投屏到 AutoBackup」。如下载了投屏页，请打开它并选择画面。收到画面后点击「观看投屏」。</p>
         <p>浏览器访问码 <code>{{ snapshot.browser_code }}</code></p>
         <small>仅限可信内网，HTTP 未加密。持码者可查看最近 100 条消息和文件。关闭共享后访问码失效，已接收文件保留。</small>
+        <BrowserFiles :key="snapshot.browser_code" :code="snapshot.browser_code!" :disabled="busy" @published="refresh().catch(() => {})" />
         <button type="button" :disabled="busy" @click="browserRoom(false)">打开网页收发文件</button>
         <div class="room-feed">
           <p v-for="(entry, i) in snapshot.browser_entries?.slice().reverse()" :key="i">

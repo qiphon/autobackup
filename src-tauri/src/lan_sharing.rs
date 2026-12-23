@@ -408,3 +408,46 @@ pub async fn browser_cast_frame(window: tauri::WebviewWindow, stop: bool) -> Res
     if window.label() != "main" { return Err("仅主界面可接收浏览器投屏".into()); }
     Ok(shared(window.app_handle()).await?.room.read_cast(stop).await)
 }
+
+#[tauri::command]
+pub async fn browser_file_start(
+    window: tauri::WebviewWindow, code: String, name: String, size: u64,
+) -> Result<String, String> {
+    if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
+    let app = window.app_handle();
+    let sharing = shared(app).await?;
+    if sharing.room.code != code { return Err("共享已重启，请重新选择文件。".into()); }
+    let cache = app.path().app_cache_dir().map_err(|_| "无法打开缓存目录。")?;
+    sharing.room.begin_file(&cache.join("room-files"), &name, size).await
+}
+
+#[tauri::command]
+pub async fn browser_file_chunk(
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
+    let headers = request.headers();
+    let id = headers.get("x-file-id").and_then(|v| v.to_str().ok()).ok_or("缺少文件标识。")?;
+    let offset = headers.get("x-file-offset").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok()).ok_or("缺少分片位置。")?;
+    let decoded;
+    let bytes: &[u8] = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(values)) if values.len() <= 1024 * 1024 => {
+            // Some WebViews use the JSON postMessage fallback for binary IPC.
+            decoded = values.iter().map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect::<Option<Vec<_>>>().ok_or("文件分片无效。")?;
+            &decoded
+        }
+        _ => return Err("不支持的文件分片。".into()),
+    };
+    shared(window.app_handle()).await?.room.append_file(id, offset, bytes).await
+}
+
+#[tauri::command]
+pub async fn browser_file_finish(
+    window: tauri::WebviewWindow, id: String, cancel: bool,
+) -> Result<(), String> {
+    if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
+    shared(window.app_handle()).await?.room.finish_file(&id, cancel).await
+}

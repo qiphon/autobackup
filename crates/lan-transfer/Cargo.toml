@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+tempfile = "3"
 if-addrs = "0.15"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }

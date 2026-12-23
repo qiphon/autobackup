@@ -289,3 +289,56 @@ async fn direct_pairing_needs_a_fresh_local_decision() {
         assert_eq!(receiver.connections().await.len(), usize::from(accept));
     }
 }
+
+#[tokio::test]
+async fn app_files_are_atomic_downloadable_only_in_the_current_room_and_temporary() {
+    let fixture = Fixture::new();
+    let (session, _) = fixture.device(3).await;
+    let sharing = session.sharing.as_ref().unwrap();
+    let room = &sharing.room;
+    let cache = fixture.0.join("outgoing");
+    let base = format!("http://{}", sharing.browser_address());
+    let http = reqwest::Client::builder().no_proxy()
+        .local_address(std::net::IpAddr::V4(Ipv4Addr::new(127, 77, 3, 2)))
+        .timeout(Duration::from_secs(5)).build().unwrap();
+    let download = |id: &str, code: &str| http.post(format!("{base}/room/download/{id}"))
+        .header("origin", &base).header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("code={code}"));
+    assert!(room.begin_file(&cache, "../bad", 0).await.is_err());
+    assert!(room.begin_file(&cache, "big", MAX_BYTES + 1).await.is_err());
+    let id = room.begin_file(&cache, "cancel.txt", 1).await.unwrap();
+    room.finish_file(&id, true).await.unwrap();
+    assert!(room.list().await.is_empty());
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    let id = room.begin_file(&cache, "partial.txt", 3).await.unwrap();
+    room.append_file(&id, 0, b"a").await.unwrap();
+    assert!(room.finish_file(&id, false).await.is_err());
+    assert!(room.list().await.is_empty());
+
+    let id = room.begin_file(&cache, "中文 1.txt", 5).await.unwrap();
+    assert!(room.append_file(&id, 1, b"wrong").await.is_err());
+    assert!(room.append_file(&id, 0, b"oversized").await.is_err());
+    room.append_file(&id, 0, b"he").await.unwrap();
+    assert_eq!(download(&id, &room.code).send().await.unwrap().status(), 404);
+    room.append_file(&id, 2, b"llo").await.unwrap();
+    room.finish_file(&id, false).await.unwrap();
+    let events = http.get(format!("{base}/room/events")).header("x-room-code", &room.code)
+        .send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    assert_eq!(events[0]["file"]["id"], id);
+    assert_eq!(events[0]["file"]["bytes"], 5);
+    assert!(events[0].get("local").is_none());
+    assert_eq!(download(&id, "wrong").send().await.unwrap().status(), 401);
+    for _ in 0..2 {
+        let res = download(&id, &room.code).send().await.unwrap();
+        assert!(res.headers()["content-disposition"].to_str().unwrap().contains("%20"));
+        assert_eq!(res.text().await.unwrap(), "hello");
+    }
+    let empty = room.begin_file(&cache, "empty", 0).await.unwrap();
+    room.finish_file(&empty, false).await.unwrap();
+    assert_eq!(download(&empty, &room.code).send().await.unwrap().status(), 200);
+    for _ in 0..100 {
+        room.add("host".into(), "message".into(), None).await.unwrap();
+    }
+    assert_eq!(download(&id, &room.code).send().await.unwrap().status(), 404);
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+}

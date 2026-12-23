@@ -68,6 +68,7 @@ test('QR session survives refresh, receives files and clears on leave or expiry'
  const form=session.download();
  assert.equal(form.action,'/room/download/abc');
  assert.equal(form.method,'post');
+ assert.equal(form.target,'_self');
  assert.equal(form.children[0].value,code);
  session.nodes['#leave'].onclick();
  assert.deepEqual((await open('')).requests,[]);

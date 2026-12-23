@@ -8,6 +8,8 @@ pub struct Entry {
     sender: String,
     text: String,
     file: Option<Record>,
+    #[serde(skip)]
+    local: Option<Arc<tempfile::TempPath>>,
 }
 
 struct Cast {
@@ -23,7 +25,15 @@ impl Cast {
     }
 }
 
+struct Outgoing {
+    record: Record,
+    written: u64,
+    file: fs::File,
+    path: tempfile::TempPath,
+}
+
 pub struct Room {
+    outgoing: Mutex<Option<Outgoing>>,
     cast: Mutex<Option<Cast>>,
     pub code: String,
     entries: Mutex<VecDeque<Entry>>,
@@ -34,6 +44,7 @@ impl Default for Room {
         Self {
             code: Uuid::new_v4().simple().to_string()[..12].to_owned(),
             entries: Mutex::default(),
+            outgoing: Mutex::default(),
             cast: Mutex::default(),
         }
     }
@@ -60,11 +71,66 @@ impl Room {
         if text.trim().is_empty() || text.len() > 4096 {
             return Err((StatusCode::BAD_REQUEST, "消息不能为空或超过 4096 字节"));
         }
+        self.publish(Entry { sender, text, file, local: None }).await;
+        Ok(())
+    }
+
+    async fn publish(&self, entry: Entry) {
         let mut entries = self.entries.lock().await;
         if entries.len() >= 100 {
             entries.pop_front();
         }
-        entries.push_back(Entry { sender, text, file });
+        entries.push_back(entry);
+    }
+
+    // App files are temporary room offers, never part of the received-file archive.
+    pub async fn begin_file(&self, cache: &Path, name: &str, bytes: u64) -> Result<String, String> {
+        let name = safe_name(name).ok_or("文件名无效。")?;
+        if bytes > MAX_BYTES {
+            return Err("单个文件不能超过 10 GiB。".into());
+        }
+        fs::create_dir_all(cache).await.map_err(|_| "无法创建共享缓存。")?;
+        let (file, path) = tempfile::NamedTempFile::new_in(cache)
+            .map_err(|_| "无法创建临时文件。")?.into_parts();
+        let id = Uuid::new_v4().simple().to_string();
+        *self.outgoing.lock().await = Some(Outgoing {
+            record: Record { id: id.clone(), name, bytes, received_at: 0 },
+            written: 0,
+            file: fs::File::from_std(file),
+            path,
+        });
+        Ok(id)
+    }
+
+    pub async fn append_file(&self, id: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        let mut slot = self.outgoing.lock().await;
+        let item = slot.as_mut().filter(|item| item.record.id == id).ok_or("共享已失效。")?;
+        if offset != item.written || data.is_empty() || data.len() > 1024 * 1024
+            || data.len() as u64 > item.record.bytes - item.written {
+            return Err("文件分片无效，请重新发送。".into());
+        }
+        if item.file.write_all(data).await.is_err() {
+            slot.take();
+            return Err("写入失败，请检查剩余空间。".into());
+        }
+        item.written += data.len() as u64;
+        Ok(())
+    }
+
+    pub async fn finish_file(&self, id: &str, cancel: bool) -> Result<(), String> {
+        let mut slot = self.outgoing.lock().await;
+        let mut item = slot.take_if(|item| item.record.id == id).ok_or("共享已失效。")?;
+        if cancel { return Ok(()); }
+        if item.written != item.record.bytes { return Err("文件不完整，请重新发送。".into()); }
+        item.file.flush().await.map_err(|_| "写入文件失败。")?;
+        drop(item.file);
+        item.record.received_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.publish(Entry {
+            sender: "AutoBackup".into(),
+            text: item.record.name.clone(),
+            file: Some(item.record),
+            local: Some(Arc::new(item.path)),
+        }).await;
         Ok(())
     }
 }
@@ -94,7 +160,7 @@ pub(super) async fn page(State(r): State<Receiver>, ConnectInfo(src): ConnectInf
     room(&r, src, &h)?;
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
-        (header::REFERRER_POLICY, "no-referrer"),
+        (header::REFERRER_POLICY, "same-origin"),
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src blob:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
     ], Html(include_str!("room.html"))).into_response())
 }
@@ -130,9 +196,13 @@ pub(super) async fn download_file(State(r): State<Receiver>, ConnectInfo(src): C
     if ticket.code != s.room.code {
         return Err((StatusCode::UNAUTHORIZED, "访问码已失效"));
     }
-    let record = s.room.list().await.into_iter().filter_map(|e| e.file)
-        .find(|f| f.id == id).ok_or((StatusCode::NOT_FOUND, "文件已失效"))?;
-    let file = fs::File::open(r.directory.join(id).join("data")).await.map_err(write_failed)?;
+    let (record, local) = s.room.list().await.into_iter()
+        .filter_map(|e| Some((e.file?, e.local)))
+        .find(|(f, _)| f.id == id).ok_or((StatusCode::NOT_FOUND, "文件已失效"))?;
+    let file = match local {
+        Some(path) => fs::File::open(&*path).await,
+        None => fs::File::open(r.directory.join(id).join("data")).await,
+    }.map_err(write_failed)?;
     let name = url::form_urlencoded::byte_serialize(record.name.as_bytes()).collect::<String>().replace('+', "%20");
     Ok(([
         (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
