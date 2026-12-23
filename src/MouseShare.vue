@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { MousePointer2, Laptop, RotateCcw } from "@lucide/vue";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 
 import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
@@ -108,10 +108,20 @@ const error = ref("");
 let generation = 0;
 let timer: ReturnType<typeof setTimeout>;
 let buttons = 0;
-let wheel = 0;
+let wheel = 0, horizontal = 0;
+function scroll(event: WheelEvent) {
+  // Accumulate trackpad fractions instead of turning each tiny delta into a line.
+  const lines = (delta: number) => event.deltaMode === 0
+    ? Math.max(-1, Math.min(1, delta / 40))
+    : delta * (event.deltaMode === 1 ? 1 : 8);
+  const limit = (n: number) => Math.max(-8, Math.min(8, n));
+  horizontal = limit(horizontal + lines(event.deltaX));
+  wheel = limit(wheel + lines(event.deltaY));
+}
+
 let changes: number[] = [];
 
-const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, focusInput, composed} =
+const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, composed} =
   useSharedInput(selected, platform, stop);
 
 function stop(message = "") {
@@ -121,7 +131,7 @@ function stop(message = "") {
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
   mode.value = "idle";
   error.value = message;
-  buttons = wheel = 0;
+  buttons = wheel = horizontal = 0;
   changes = [];
 }
 function escape(event: KeyboardEvent) {
@@ -131,10 +141,23 @@ function escape(event: KeyboardEvent) {
     stop();
   }
 }
+function captureKey(event: KeyboardEvent) {
+  if (mode.value !== "control" || !keyboard.value || document.hidden) return;
+  // A click or webview activation can leave focus on the document. Never
+  // forward keys from other fields, dialogs or the local settings page.
+  const target = event.target;
+  if (target === window || target === document || target === document.body ||
+      target === document.documentElement || target === input.value) forwardKey(event);
+}
+const input = ref<HTMLTextAreaElement>();
+function restoreFocus() {
+  if (mode.value === "control" && keyboard.value) input.value?.focus({preventScroll:true});
+}
 function blur() {
   if (mode.value === "control") stop();
 }
 function button(event: MouseEvent) {
+  restoreFocus();
   if (changes.length >= 32) return stop("网络延迟过高，已停止控制。");
   changes.push(event.buttons & 7);
 }
@@ -170,12 +193,15 @@ function arm() {
   error.value = "";
   let ready = false;
   let source: Display;
+  let overshoot = 0;
   let x = 0, y = 0, challenge = "";
   const position = (mode: string, target?: number[]) => invoke<Sample>("mouse_position", { mode, target: target ?? null });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
   async function send() {
-    const packet = { x, y, buttons, wheel, ...(strokes.length ? {stroke:strokes.shift()} : {}) };
-    wheel = 0;
+    const packet = { x, y, buttons, wheel: Math.trunc(wheel) || 0, horizontal: Math.trunc(horizontal) || 0,
+      ...(strokes.length && !changes.length ? {stroke:strokes.shift()} : {}) };
+    wheel -= packet.wheel;
+    horizontal -= packet.horizontal;
     challenge = await invoke<string>("mouse_send", { ...options, link, challenge, packet });
   }
   async function tick() {
@@ -188,6 +214,7 @@ function arm() {
         if (edge?.interior) ready = true;
         if (ready && edge?.hit) {
           source = edge.display;
+          overshoot = 0;
           challenge = await invoke<string>("mouse_send", { ...options, link, challenge: "", packet: null });
           if (id !== generation) return;
           const entry = forward ? 512 : 65023;
@@ -196,14 +223,25 @@ function arm() {
           await position("enter");
           if (id !== generation) return;
           mode.value = "control";
+          await nextTick();
+          if (id !== generation) return;
+          restoreFocus();
           await send();
         }
       } else {
         const delta = await position("move");
         if (id !== generation) return;
+        const axis = vertical ? y : x;
+        const remaining = (forward ? axis : 65535 - axis) * (vertical ? source[3] : source[2]) / 65535;
         x = clamp(x + delta.x * 65535 / source[2]);
         y = clamp(y + delta.y * 65535 / source[3]);
-        const back = (vertical ? y : x) === (forward ? 0 : 65535);
+        const atExit = (vertical ? y : x) === (forward ? 0 : 65535);
+        const outward = (vertical ? delta.y : delta.x) * (forward ? -1 : 1);
+        // Only count motion beyond the edge. Keep ordinary drags remote,
+        // but release the button on a deliberate long pull back.
+        if (!atExit || changes.length || outward < 0) overshoot = 0;
+        else overshoot += Math.max(0, outward - remaining);
+        const back = overshoot >= (buttons ? 64 : 6) * source[4];
         if (back) strokes.length = 0;
         buttons = back ? 0 : changes.shift() ?? buttons;
         await send();
@@ -214,7 +252,7 @@ function arm() {
           strokes.length = 0;
           mode.value = "armed";
           ready = false;
-          buttons = wheel = 0;
+          buttons = wheel = horizontal = 0;
           changes = [];
         }
       }
@@ -232,12 +270,16 @@ watch(() => props.peers, peers => {
 }, { immediate: true });
 onMounted(async () => {
   window.addEventListener("keydown", escape, true);
+  window.addEventListener("keydown", captureKey, true);
+  window.addEventListener("focus", restoreFocus);
   window.addEventListener("blur", blur);
   try { platform.value = await invoke<string>("screen_platform"); } catch { /* unsupported */ }
 });
 onUnmounted(() => {
   stop();
   window.removeEventListener("keydown", escape, true);
+  window.removeEventListener("keydown", captureKey, true);
+  window.removeEventListener("focus", restoreFocus);
   window.removeEventListener("blur", blur);
 });
 </script>
@@ -279,8 +321,8 @@ onUnmounted(() => {
     </template>
     <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
       @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
-      @wheel.prevent="wheel = Math.max(-8, Math.min(8, wheel + Math.sign($event.deltaY)))">
-      <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" :ref="focusInput" @keydown="forwardKey"
+      @wheel.prevent="scroll">
+      <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
         autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @paste.prevent />
       正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : "" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
     </div>

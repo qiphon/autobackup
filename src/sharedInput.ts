@@ -61,12 +61,14 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     e.stopImmediatePropagation();
     enqueue(e.key, e);
   }
-  function focusInput(el: unknown) {
-    if (el instanceof HTMLTextAreaElement) el.focus({preventScroll:true});
+  function insertText(event: InputEvent) {
+    if (event.isComposing || event.inputType !== "insertText" || !event.data) return;
+    event.preventDefault();
+    for (const key of event.data) enqueue(key);
   }
   function composed(event: CompositionEvent) {
     for (const key of event.data || "") enqueue(key);
     (event.target as HTMLTextAreaElement).value = "";
   }
-  return {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, focusInput, composed};
+  return {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, composed};
 }

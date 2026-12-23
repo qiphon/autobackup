@@ -183,3 +183,66 @@ it("shows clipboard failure and disables sync on worker exit",async () => {
   expect(view.get("[role=alert]").text()).toContain("剪贴板同步已停止");
   expect(view.get("input").element.checked).toBe(false);
 });
+
+it("handles focus falling back to the page but never forwards another field's keys", async () => {
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  const event = key => new KeyboardEvent("keydown", {key,bubbles:true,cancelable:true});
+  const field = document.createElement("input");
+  document.body.appendChild(field);
+  field.dispatchEvent(event("p"));
+  field.remove();
+  const key = event("k");
+  document.body.dispatchEvent(key);
+  expect(key.defaultPrevented).toBe(true);
+  await tick(24);
+  expect(calls("mouse_send").flatMap(a=>a.packet?.stroke?.key ?? [])).toEqual(["k"]);
+  window.dispatchEvent(new Event("blur"));
+  const local = event("a");
+  document.body.dispatchEvent(local);
+  expect(local.defaultPrevented).toBe(false);
+});
+
+it("supports text inserted without a printable keydown", async () => {
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  const input = view.get(".ime").element;
+  input.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertText",data:"字",cancelable:true}));
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.stroke.key).toBe("字");
+});
+
+it("accumulates two-axis trackpad deltas without amplifying tiny movements", async () => {
+  await enter();
+  const wheel = () => view.get(".capture").trigger("wheel",{deltaMode:0,deltaX:-10,deltaY:20});
+  await wheel();
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet).toMatchObject({horizontal:0,wheel:0});
+  await wheel(); await wheel(); await wheel();
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet).toMatchObject({horizontal:-1,wheel:2});
+});
+
+it("does not bounce back at the first edge pixel, then returns on a continued push", async () => {
+  await enter();
+  delta.x = -16;
+  await tick(12);
+  expect(view.find(".capture").exists()).toBe(true);
+  delta.x = -7;
+  await tick(12);
+  expect(calls("mouse_position").at(-1).mode).toBe("return");
+});
+
+it("keeps short drags on the remote side and allows release at the boundary", async () => {
+  await enter();
+  await view.get(".capture").trigger("mousedown",{buttons:1});
+  await tick(12);
+  delta.x = -30;
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.buttons).toBe(1);
+  await view.get(".capture").trigger("mouseup",{buttons:0});
+  delta.x = 0;
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.buttons).toBe(0);
+  expect(view.find(".capture").exists()).toBe(true);
+});

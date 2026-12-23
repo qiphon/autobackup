@@ -20,6 +20,8 @@ pub struct Packet {
     y: u16,
     buttons: u8,
     wheel: i8,
+    #[serde(default)]
+    horizontal: i8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stroke: Option<input::Stroke>,
 }
@@ -42,7 +44,7 @@ fn main_only(window: &WebviewWindow) -> Result<(), String> {
 
 const BUTTONS: [(u8, Button); 3] = [(1, Button::Left), (2, Button::Right), (4, Button::Middle)];
 
-fn apply(mouse: &mut impl Mouse, held: &mut u8, packet: Packet) -> enigo::InputResult<()> {
+fn apply(mouse: &mut impl Mouse, held: &mut u8, packet: &Packet) -> enigo::InputResult<()> {
     let (w, h) = mouse.main_display()?;
     let pixel = |v: u16, size: i32| (i64::from(v) * i64::from(size - 1) / 65535) as i32;
     mouse.move_mouse(pixel(packet.x, w), pixel(packet.y, h), Coordinate::Abs)?;
@@ -58,6 +60,9 @@ fn apply(mouse: &mut impl Mouse, held: &mut u8, packet: Packet) -> enigo::InputR
             )?;
             *held ^= bit;
         }
+    }
+    if packet.horizontal != 0 {
+        mouse.scroll(i32::from(packet.horizontal.clamp(-8, 8)), Axis::Horizontal)?;
     }
     if packet.wheel != 0 {
         mouse.scroll(i32::from(packet.wheel.clamp(-8, 8)), Axis::Vertical)?;
@@ -110,13 +115,13 @@ pub async fn mouse_allow(
                     if nonce != expected {
                         break;
                     }
+                    if apply(&mut mouse, &mut held, &packet).is_err() {
+                        break;
+                    }
                     if let Some(stroke) = &packet.stroke {
                         if !keyboard || input::type_key(&mut mouse, stroke).is_err() {
                             break;
                         }
-                    }
-                    if apply(&mut mouse, &mut held, packet).is_err() {
-                        break;
                     }
                     last = Instant::now();
                 }
@@ -271,7 +276,10 @@ pub async fn mouse_position(
     }
     if mode == "enter" {
         window.unminimize().map_err(fail)?;
+        window.show().map_err(fail)?;
         window.set_focus().map_err(fail)?;
+        // The native window and its webview have separate keyboard focus.
+        window.as_ref().set_focus().map_err(fail)?;
     } else if !window.is_focused().map_err(fail)? {
         return Err("窗口已失去焦点".into());
     }
@@ -302,6 +310,7 @@ mod tests {
         pos: (i32, i32),
         presses: Vec<Direction>,
         scroll: i32,
+        horizontal: i32,
     }
     impl Mouse for MockMouse {
         fn main_display(&self) -> enigo::InputResult<(i32, i32)> {
@@ -318,8 +327,11 @@ mod tests {
             self.presses.push(d);
             Ok(())
         }
-        fn scroll(&mut self, n: i32, _: Axis) -> enigo::InputResult<()> {
-            self.scroll += n;
+        fn scroll(&mut self, n: i32, axis: Axis) -> enigo::InputResult<()> {
+            match axis {
+                Axis::Horizontal => self.horizontal += n,
+                Axis::Vertical => self.scroll += n,
+            }
             Ok(())
         }
     }
@@ -332,11 +344,12 @@ mod tests {
             apply(
                 &mut m,
                 &mut held,
-                Packet {
+                &Packet {
                     x: 65535,
                     y: 0,
                     buttons,
                     wheel: 1,
+                    horizontal: -2,
                     stroke: None,
                 },
             )
@@ -345,6 +358,7 @@ mod tests {
         assert_eq!(m.pos, (1919, 0));
         assert_eq!(m.presses, [Direction::Press, Direction::Release]);
         assert_eq!(m.scroll, 3);
+        assert_eq!(m.horizontal, -6);
         assert_eq!(held, 0);
     }
 
