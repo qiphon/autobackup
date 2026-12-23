@@ -164,6 +164,7 @@ pub struct Sharing {
     peers: Mutex<HashMap<String, Peer>>,
     screen: Mutex<Screen>,
     pointer: Mutex<Option<Pointer>>,
+    clips: Mutex<Option<Pointer>>,
     attempts: Mutex<(Instant, u32)>,
     clipboard: Mutex<Option<String>>,
 }
@@ -193,6 +194,7 @@ impl Sharing {
             peers: Mutex::default(),
             screen: Mutex::default(),
             pointer: Mutex::default(),
+            clips: Mutex::default(),
             attempts: Mutex::new((Instant::now(), 0)),
             clipboard: Mutex::default(),
         }
@@ -691,6 +693,7 @@ pub(crate) async fn leave(
 }
 
 struct Pointer {
+    keyboard: bool,
     link: String,
     challenge: String,
     tx: tokio::sync::mpsc::Sender<(String, Bytes)>,
@@ -701,8 +704,21 @@ impl Sharing {
         &self,
         link: String,
     ) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+        self.allow_input(link, false).await
+    }
+
+    pub async fn allow_input(&self, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+        Self::subscribe(&self.pointer, link, keyboard).await
+    }
+
+    pub async fn allow_clips(&self, link: String) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+        Self::subscribe(&self.clips, link, false).await
+    }
+
+    async fn subscribe(slot: &Mutex<Option<Pointer>>, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        *self.pointer.lock().await = Some(Pointer {
+        *slot.lock().await = Some(Pointer {
+            keyboard,
             link,
             challenge: uuid::Uuid::new_v4().to_string(),
             tx,
@@ -717,13 +733,41 @@ pub(crate) async fn pointer(
     Path(token): Path<String>,
     body: Bytes,
 ) -> Result<String, HttpError> {
+    deliver(receiver, source, token, body, Channel::Mouse).await
+}
+
+pub(crate) async fn keyboard(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<String, HttpError> {
+    deliver(receiver, source, token, body, Channel::Keyboard).await
+}
+
+pub(crate) async fn clips(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<String, HttpError> {
+    deliver(receiver, source, token, body, Channel::Clipboard).await
+}
+
+enum Channel { Mouse, Keyboard, Clipboard }
+
+async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: Bytes, channel: Channel) -> Result<String, HttpError> {
     crate::authorize_data(&receiver, &token).await?;
     let denied = (StatusCode::FORBIDDEN, "未允许鼠标共享");
     let sharing = receiver.sharing.as_ref().ok_or(denied)?;
     let link = sharing.granted_link(&token).await?;
-    let mut slot = sharing.pointer.lock().await;
+    let mut slot = match channel {
+        Channel::Clipboard => sharing.clips.lock().await,
+        _ => sharing.pointer.lock().await,
+    };
     let session = slot.as_mut().ok_or(denied)?;
-    if session.link != link
+    if (matches!(channel, Channel::Keyboard) && !session.keyboard)
+        || session.link != link
         || session.tx.is_closed()
         || !matches!(invite_url(&link).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
     {
@@ -966,6 +1010,19 @@ mod tests {
         assert_eq!(inbox.recv().await.unwrap().0, challenge);
         drop(inbox);
         assert!(send(source, Bytes::new()).await.is_err());
+        let keys = || keyboard(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::new());
+        let clip = || clips(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::new());
+        let _mouse = sharing.allow_pointer(link.clone()).await;
+        assert!(keys().await.is_err());
+        assert!(clip().await.is_err());
+        let _keys = sharing.allow_input(link.clone(), true).await;
+        assert!(keys().await.is_ok());
+        assert!(clip().await.is_err());
+        let clips_rx = sharing.allow_clips(link.clone()).await;
+        assert_ne!(keys().await.unwrap(), clip().await.unwrap());
+        drop(clips_rx);
+        assert!(clip().await.is_err());
+        assert!(keys().await.is_ok());
         sharing.publish_screen(link, vec![1, 2, 3]).await;
         let read = |ip| {
             screen(

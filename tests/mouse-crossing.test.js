@@ -54,7 +54,7 @@ beforeEach(async () => {
     if (cmd === "screen_platform") return "macos";
     if (cmd === "mouse_position") return args.mode === "edge" ? point : delta;
     if (cmd === "mouse_send") return args.packet ? "next-token" : handshake();
-    if (cmd === "mouse_lease") return allowed && !args.stop;
+    if (cmd === "mouse_lease" || cmd === "clip_lease") return allowed && !args.stop;
   });
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
@@ -133,4 +133,53 @@ it("renews consent only while the receiver remains available",async () => {
   await tick(1000);
   expect(calls("mouse_lease").map(a=>a.stop)).toEqual([false,false,true]);
   expect(view.get('[role="alert"]').text()).toContain("辅助功能权限");
+});
+
+it("keeps keyboard local in mouse-only mode", async () => {
+  await enter();
+  expect(view.find(".ime").exists()).toBe(false);
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"a"}));
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.stroke).toBeUndefined();
+});
+it("forwards shortcuts, navigation and committed IME text only in control mode", async () => {
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  expect(calls("mouse_send")[0].keyboard).toBe(true);
+  const input = view.get(".ime");
+  await input.trigger("keydown",{key:"c",metaKey:true});
+  await input.trigger("keydown",{key:"ArrowLeft",shiftKey:true});
+  await input.trigger("keydown",{key:"z",isComposing:true});
+  input.element.dispatchEvent(new CompositionEvent("compositionend",{data:"中文"}));
+  await tick(48);
+  const keys = calls("mouse_send").slice(2).map(a=>a.packet.stroke);
+  expect(keys.map(s=>s.key)).toEqual(["c","ArrowLeft","中","文"]);
+  expect(keys[0].primary).toBe(true);
+  expect(keys[1].shift).toBe(true);
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  await tick(24);
+  expect(view.find(".ime").exists()).toBe(false);
+  expect(view.findAll("input")[1].element.checked).toBe(false);
+});
+it("passes keyboard permission only on explicit opt-in",async () => {
+  await view.findAll("input")[1].setValue(true);
+  await click("允许对方");
+  expect(calls("mouse_allow")).toEqual([{link:peers[0].link,keyboard:true}]);
+});
+it("revokes clipboard sync when selecting a different peer",async () => {
+  expect(calls("clip_start")).toEqual([]);
+  await view.get("input").setValue(true);
+  await flushPromises();
+  expect(calls("clip_start")).toEqual([{link:peers[0].link}]);
+  await click("second");
+  await tick(1000);
+  expect(calls("clip_lease")).toEqual([{stop:false},{stop:true}]);
+  expect(view.get("input").element.checked).toBe(false);
+});
+it("shows clipboard failure and disables sync on worker exit",async () => {
+  allowed = false;
+  await view.get("input").setValue(true);
+  await flushPromises();
+  expect(view.get("[role=alert]").text()).toContain("剪贴板同步已停止");
+  expect(view.get("input").element.checked).toBe(false);
 });

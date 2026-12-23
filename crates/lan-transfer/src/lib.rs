@@ -149,6 +149,14 @@ fn receiver_routes(receiver: Receiver) -> Router {
         )
         .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
         .route(
+            "/{token}/keyboard",
+            post(sharing::keyboard).layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/{token}/clips",
+            post(sharing::clips).layer(DefaultBodyLimit::max(65536 + 64)),
+        )
+        .route(
             "/{token}/pointer",
             post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
         )

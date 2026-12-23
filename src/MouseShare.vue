@@ -5,6 +5,8 @@ import { invoke } from "./diagnostics";
 
 import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
 
+import { useSharedInput } from "./sharedInput";
+
 type Peer = { name: string; link: string };
 const props = defineProps<{ peers: Peer[] }>();
 const platform = ref("");
@@ -109,8 +111,12 @@ let buttons = 0;
 let wheel = 0;
 let changes: number[] = [];
 
+const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, focusInput, composed} =
+  useSharedInput(selected, platform, stop);
+
 function stop(message = "") {
   generation++;
+  reset();
   clearTimeout(timer);
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
   mode.value = "idle";
@@ -119,7 +125,7 @@ function stop(message = "") {
   changes = [];
 }
 function escape(event: KeyboardEvent) {
-  if (event.key === "Escape" && mode.value !== "idle") {
+  if (event.key === "Escape" && (mode.value !== "idle" || clips.value)) {
     event.preventDefault();
     event.stopImmediatePropagation();
     stop();
@@ -141,7 +147,7 @@ async function allow() {
   mode.value = "receive";
   error.value = "";
   try {
-    await invoke("mouse_allow", { link: selected.value });
+    await invoke("mouse_allow", { link: selected.value, ...(keyboard.value ? { keyboard: true } : {}) });
     async function renew() {
       if (generation !== id) return;
       try {
@@ -157,6 +163,7 @@ function arm() {
   if (!peer.value || mode.value !== "idle") return;
   const id = ++generation;
   const link = selected.value;
+  const options = keyboard.value ? { keyboard: true } : {};
   const vertical = side.value === "top" || side.value === "bottom";
   const forward = side.value === "right" || side.value === "bottom";
   mode.value = "armed";
@@ -167,9 +174,9 @@ function arm() {
   const position = (mode: string, target?: number[]) => invoke<Sample>("mouse_position", { mode, target: target ?? null });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
   async function send() {
-    const packet = { x, y, buttons, wheel };
+    const packet = { x, y, buttons, wheel, ...(strokes.length ? {stroke:strokes.shift()} : {}) };
     wheel = 0;
-    challenge = await invoke<string>("mouse_send", { link, challenge, packet });
+    challenge = await invoke<string>("mouse_send", { ...options, link, challenge, packet });
   }
   async function tick() {
     try {
@@ -181,7 +188,7 @@ function arm() {
         if (edge?.interior) ready = true;
         if (ready && edge?.hit) {
           source = edge.display;
-          challenge = await invoke<string>("mouse_send", { link, challenge: "", packet: null });
+          challenge = await invoke<string>("mouse_send", { ...options, link, challenge: "", packet: null });
           if (id !== generation) return;
           const entry = forward ? 512 : 65023;
           x = vertical ? edge.offset : entry;
@@ -197,12 +204,14 @@ function arm() {
         x = clamp(x + delta.x * 65535 / source[2]);
         y = clamp(y + delta.y * 65535 / source[3]);
         const back = (vertical ? y : x) === (forward ? 0 : 65535);
+        if (back) strokes.length = 0;
         buttons = back ? 0 : changes.shift() ?? buttons;
         await send();
         if (id !== generation) return;
         if (back) {
           await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
           if (id !== generation) return;
+          strokes.length = 0;
           mode.value = "armed";
           ready = false;
           buttons = wheel = 0;
@@ -235,6 +244,9 @@ onUnmounted(() => {
 <template>
   <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享">
     <h3><MousePointer2 :size="18"/>鼠标共享</h3>
+    <label class="sharing-option"><input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />双向同步文字剪贴板</label>
+    <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
+    <p v-if="clipError" role="alert">{{ clipError }}</p>
     <template v-if="mode === 'idle'">
       <div class="layout">
         <header><strong>多设备布局</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
@@ -252,8 +264,10 @@ onUnmounted(() => {
       <label>已配对设备
         <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
       </label>
+      <label class="sharing-option"><input type="checkbox" v-model="keyboard" />跨屏共享键盘</label>
+      <small>双方勾选后，控制端跨屏时输入的按键会发送给对方。按 Esc 退出。</small>
       <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
-      <button :disabled="!peer" @click="allow">允许对方控制本机鼠标</button>
+      <button :disabled="!peer" @click="allow">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
       <div class="row">
         <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
           <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
@@ -266,16 +280,22 @@ onUnmounted(() => {
     <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
       @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
       @wheel.prevent="wheel = Math.max(-8, Math.min(8, wheel + Math.sign($event.deltaY)))">
-      正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+      <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" :ref="focusInput" @keydown="forwardKey"
+        autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @paste.prevent />
+      正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : "" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
     </div>
     <template v-else>
       <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到本机屏幕' + names[side] + '侧外边缘控制 ' + peer?.name }}</p>
+      <small v-if="keyboard">键盘共享已开启</small>
       <button @click="stop()">停止共享鼠标（Esc）</button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>
 </template>
 <style scoped>
+.sharing-option { display:flex; align-items:center; gap:8px; }
+.sharing-option input { width:18px; height:18px; min-height:0; }
+.ime { position:absolute; width:1px; height:1px; min-height:0; opacity:0; pointer-events:none; }
 section { display: grid; gap: 10px; padding-block: 14px; min-width: 0; }
 .row, h3 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 1 1 120px; }

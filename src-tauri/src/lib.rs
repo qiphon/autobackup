@@ -12,6 +12,8 @@ mod config_backup;
 mod cast;
 #[cfg(desktop)]
 mod pointer;
+#[cfg(desktop)]
+mod clip_sync;
 mod drive;
 mod file_backup;
 mod lan;
@@ -38,7 +40,7 @@ fn supports_mac_folder_backup() -> bool {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.manage(cast::Viewer::default()).manage(pointer::Receiver::default());
+    let builder = builder.manage(cast::Viewer::default()).manage(pointer::Receiver::default()).manage(clip_sync::Session::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_autobackup_permissions::init());
     builder
@@ -133,6 +135,10 @@ pub fn run() {
             cast::open_cast_window,
             #[cfg(desktop)]
             cast::cast_window_peers,
+            #[cfg(desktop)]
+            clip_sync::clip_start,
+            #[cfg(desktop)]
+            clip_sync::clip_lease,
             #[cfg(desktop)]
             pointer::mouse_allow,
             #[cfg(desktop)]

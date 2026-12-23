@@ -1,3 +1,4 @@
+mod input;
 use crate::{
     cast::{cipher, open, seal},
     lan_sharing::shared,
@@ -19,6 +20,8 @@ pub struct Packet {
     y: u16,
     buttons: u8,
     wheel: i8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stroke: Option<input::Stroke>,
 }
 
 fn pointer_cipher(secret: &[u8; 32]) -> ring::aead::LessSafeKey {
@@ -67,11 +70,13 @@ pub async fn mouse_allow(
     window: WebviewWindow,
     state: State<'_, Receiver>,
     link: String,
+    keyboard: Option<bool>,
 ) -> Result<(), String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
-    let mut inbox = sharing.allow_pointer(link).await;
+    let keyboard = keyboard.unwrap_or(false);
+    let mut inbox = sharing.allow_input(link, keyboard).await;
     let (tx, lease) = mpsc::channel();
     *state.0.lock().map_err(|_| "鼠标服务不可用")? = Some(tx);
     // Keep the native input handle on one thread. The UI must renew its lease.
@@ -102,7 +107,15 @@ pub async fn mouse_allow(
                     else {
                         break;
                     };
-                    if nonce != expected || apply(&mut mouse, &mut held, packet).is_err() {
+                    if nonce != expected {
+                        break;
+                    }
+                    if let Some(stroke) = &packet.stroke {
+                        if !keyboard || input::type_key(&mut mouse, stroke).is_err() {
+                            break;
+                        }
+                    }
+                    if apply(&mut mouse, &mut held, packet).is_err() {
                         break;
                     }
                     last = Instant::now();
@@ -141,13 +154,19 @@ pub async fn mouse_send(
     link: String,
     challenge: String,
     packet: Option<Packet>,
+    keyboard: Option<bool>,
 ) -> Result<String, String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
+    let endpoint = if keyboard.unwrap_or(false) {
+        "keyboard"
+    } else {
+        "pointer"
+    };
     let mut request = sharing
         .client()?
-        .post(format!("{link}/pointer"))
+        .post(format!("{link}/{endpoint}"))
         .timeout(Duration::from_millis(450));
     if let Some(packet) = packet {
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
@@ -157,7 +176,9 @@ pub async fn mouse_send(
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|_| "请确认对方已允许本机控制鼠标，且网络畅通。")?;
+        .map_err(
+            |_| "请确认双方已连接，对方已允许鼠标控制。如需键盘，请双方升级并勾选键盘共享。",
+        )?;
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "鼠标连接中断")? {
         if data.len() + chunk.len() > 36 {
@@ -316,6 +337,7 @@ mod tests {
                     y: 0,
                     buttons,
                     wheel: 1,
+                    stroke: None,
                 },
             )
             .unwrap();
