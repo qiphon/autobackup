@@ -21,7 +21,13 @@ it.each(["left","right","top","bottom"])("crosses the %s edge, preserves clicks,
   const packets = [];
   invoke.mockImplementation(async (cmd, args) => {
     if (cmd === "screen_platform") return "macos";
-    if (cmd === "mouse_position") return vertical ? [...positions.shift().reverse(),800,1000] : [...positions.shift(),1000,800];
+    if (cmd === "mouse_position") {
+      if (args.mode === "return") return;
+      const [along, across] = positions.shift();
+      return vertical
+        ? { x: across, y: along, displays: [[0,0,800,1000,1]] }
+        : { x: along, y: across, displays: [[0,0,1000,800,1]] };
+    }
     if (cmd === "mouse_send") {
       if (args.packet) packets.push(args.packet);
       return "challenge";
@@ -37,9 +43,10 @@ it.each(["left","right","top","bottom"])("crosses the %s edge, preserves clicks,
   await capture.trigger("mouseup",{buttons:0});
   await capture.trigger("wheel",{deltaY:90});
   await vi.advanceTimersByTimeAsync(36);
-  expect(packets.map(p=>p.buttons)).toEqual([1,0,0]);
-  expect(packets[0].wheel).toBe(1);
-  expect(vertical ? packets[2].y : packets[2].x).toBe(sign < 0 ? 65535 : 0);
+  expect(packets.map(p=>p.buttons)).toEqual([0,1,0,0]);
+  expect(packets[0].wheel).toBe(0);
+  expect(packets[1].wheel).toBe(1);
+  expect(vertical ? packets[3].y : packets[3].x).toBe(sign < 0 ? 65535 : 0);
   expect(wrapper.find(".capture").exists()).toBe(false);
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
   await flushPromises();

@@ -3,6 +3,8 @@ import { MousePointer2, Laptop, RotateCcw } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 
+import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
+
 type Peer = { name: string; link: string };
 const props = defineProps<{ peers: Peer[] }>();
 const platform = ref("");
@@ -160,40 +162,50 @@ function arm() {
   mode.value = "armed";
   error.value = "";
   let ready = false;
+  let source: Display;
   let x = 0, y = 0, challenge = "";
-  const position = (mode: string) => invoke<number[]>("mouse_position", { mode });
+  const position = (mode: string, target?: number[]) => invoke<Sample>("mouse_position", { mode, target: target ?? null });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
+  async function send() {
+    const packet = { x, y, buttons, wheel };
+    wheel = 0;
+    challenge = await invoke<string>("mouse_send", { link, challenge, packet });
+  }
   async function tick() {
     try {
+      if (generation !== id) return;
       if (mode.value === "armed") {
-        const [px, py, w, h] = await position("edge");
+        const sample = await position("edge");
         if (id !== generation) return;
-        const [along, span, across, limit] = vertical ? [py,h,px,w] : [px,w,py,h];
-        const distance = forward ? span - 1 - along : along;
-        if (distance > 8) ready = true;
-        if (ready && distance >= 0 && distance <= 1 && across >= 0 && across < limit) {
+        const edge = crossing(sample, vertical, forward);
+        if (edge?.interior) ready = true;
+        if (ready && edge?.hit) {
+          source = edge.display;
           challenge = await invoke<string>("mouse_send", { link, challenge: "", packet: null });
           if (id !== generation) return;
-          const entry = forward ? 256 : 65279;
-          x = vertical ? clamp(px * 65535 / w) : entry;
-          y = vertical ? entry : clamp(py * 65535 / h);
-          mode.value = "control";
+          const entry = forward ? 512 : 65023;
+          x = vertical ? edge.offset : entry;
+          y = vertical ? entry : edge.offset;
           await position("enter");
+          if (id !== generation) return;
+          mode.value = "control";
+          await send();
         }
       } else {
-        const [dx, dy, w, h] = await position("move");
+        const delta = await position("move");
         if (id !== generation) return;
-        x = clamp(x + dx * 65535 / w);
-        y = clamp(y + dy * 65535 / h);
+        x = clamp(x + delta.x * 65535 / source[2]);
+        y = clamp(y + delta.y * 65535 / source[3]);
         const back = (vertical ? y : x) === (forward ? 0 : 65535);
         buttons = back ? 0 : changes.shift() ?? buttons;
-        const packet = { x, y, buttons, wheel };
-        wheel = 0;
-        challenge = await invoke<string>("mouse_send", { link, challenge, packet });
+        await send();
         if (id !== generation) return;
         if (back) {
+          await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
+          if (id !== generation) return;
           mode.value = "armed";
           ready = false;
+          buttons = wheel = 0;
           changes = [];
         }
       }
@@ -257,7 +269,7 @@ onUnmounted(() => {
       正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
     </div>
     <template v-else>
-      <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到主屏幕' + names[side] + '边缘控制 ' + peer?.name }}</p>
+      <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到本机屏幕' + names[side] + '侧外边缘控制 ' + peer?.name }}</p>
       <button @click="stop()">停止共享鼠标（Esc）</button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>

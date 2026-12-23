@@ -170,38 +170,106 @@ pub async fn mouse_send(
     Ok(nonce)
 }
 
+#[derive(Serialize)]
+pub struct Sample {
+    x: f64,
+    y: f64,
+    displays: Vec<[f64; 5]>,
+}
+
+// On macOS Tao reports the global cursor at the primary scale, but a
+// monitor's bounds and a window's origin at their own backing scales.
+fn ratio(primary: f64, local: f64) -> f64 {
+    if cfg!(target_os = "macos") {
+        primary / local
+    } else {
+        1.0
+    }
+}
+
+fn window_offset(global: f64, origin: i32, scale: f64) -> i32 {
+    (global / scale - origin as f64).round() as i32
+}
+
+fn movement(global: f64, origin: i32, center: i32, scale: f64) -> f64 {
+    global - (origin as f64 + center as f64) * scale
+}
+
+#[cfg(test)]
+mod coordinates {
+    use super::*;
+
+    #[test]
+    fn mixed_scale_warp_has_no_phantom_motion() {
+        for k in [0.5, 1.0, 1.5, 2.0] {
+            let center = -1200.0 * k;
+            assert_eq!(movement(center, -1600, 400, k), 0.0);
+            assert_eq!(movement(center + 10.0, -1600, 400, k), 10.0);
+            assert_eq!(window_offset(center, -1600, k), 400);
+        }
+    }
+
+    #[test]
+    fn return_can_land_outside_the_capture_window() {
+        assert_eq!(window_offset(-128.0, 100, 2.0), -164);
+        assert_eq!(window_offset(1903.0, -500, 1.0), 2403);
+    }
+}
+
 #[tauri::command]
-pub async fn mouse_position(window: WebviewWindow, mode: String) -> Result<[f64; 4], String> {
+pub async fn mouse_position(
+    window: WebviewWindow,
+    mode: String,
+    target: Option<[f64; 2]>,
+) -> Result<Sample, String> {
     main_only(&window)?;
     let fail = |_| "无法读取或移动鼠标，请检查系统权限。".to_string();
-    let monitor = window
+    let scale = window
         .primary_monitor()
         .map_err(fail)?
-        .ok_or("没有主屏幕")?;
+        .ok_or("没有主屏幕")?
+        .scale_factor();
     let p = window.cursor_position().map_err(fail)?;
-    let w = monitor.size().width as f64;
-    let h = monitor.size().height as f64;
-    let x = p.x - monitor.position().x as f64;
-    let y = p.y - monitor.position().y as f64;
+    let mut sample = Sample {
+        x: p.x,
+        y: p.y,
+        displays: Vec::new(),
+    };
     if mode == "edge" {
-        return Ok([x, y, w, h]);
+        for monitor in window.available_monitors().map_err(fail)? {
+            let k = ratio(scale, monitor.scale_factor());
+            sample.displays.push([
+                monitor.position().x as f64 * k,
+                monitor.position().y as f64 * k,
+                monitor.size().width as f64 * k,
+                monitor.size().height as f64 * k,
+                monitor.scale_factor() * k,
+            ]);
+        }
+        return Ok(sample);
     }
-    let origin = window.inner_position().map_err(fail)?;
-    let size = window.inner_size().map_err(fail)?;
-    let center = PhysicalPosition::new((size.width / 2) as i32, (size.height / 2) as i32);
     if mode == "enter" {
         window.unminimize().map_err(fail)?;
         window.set_focus().map_err(fail)?;
     } else if !window.is_focused().map_err(fail)? {
         return Err("窗口已失去焦点".into());
     }
-    window.set_cursor_position(center).map_err(fail)?;
-    Ok([
-        p.x - origin.x as f64 - center.x as f64,
-        p.y - origin.y as f64 - center.y as f64,
-        w,
-        h,
-    ])
+    let k = ratio(scale, window.scale_factor().map_err(fail)?);
+    let origin = window.inner_position().map_err(fail)?;
+    let size = window.inner_size().map_err(fail)?;
+    let center = PhysicalPosition::new((size.width / 2) as i32, (size.height / 2) as i32);
+    let destination = match mode.as_str() {
+        "enter" | "move" => center,
+        "return" => {
+            let [x, y] = target.ok_or("缺少返回位置")?;
+            PhysicalPosition::new(window_offset(x, origin.x, k), window_offset(y, origin.y, k))
+        }
+        _ => return Err("鼠标操作无效".into()),
+    };
+    window.set_cursor_position(destination).map_err(fail)?;
+    sample.x = movement(p.x, origin.x, center.x, k);
+    sample.y = movement(p.y, origin.y, center.y, k);
+    Ok(sample)
 }
 
 #[cfg(test)]
