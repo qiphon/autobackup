@@ -239,6 +239,7 @@ async function refreshStatus() {
 
 }
 
+const backupView = ref<InstanceType<typeof FileBackup>>();
 const driveView = ref<InstanceType<typeof Drive>>();
 const exitDialog = ref<HTMLDialogElement>();
 const confirmingExit = ref(false);
@@ -253,7 +254,7 @@ async function requestExit() {
 function back(event: Event) {
   if (confirmingExit.value) confirmingExit.value = false;
   else if (settingsOpen.value) settingsOpen.value = false;
-  else if (!driveView.value?.back()) return;
+  else if (!(page.value === "backup" ? backupView.value?.back() : driveView.value?.back())) return;
   event.preventDefault();
 }
 async function confirmExit() {
@@ -350,7 +351,7 @@ onUnmounted(() => {
       :sync-status="backupRunning ? '正在备份配置…' : backupError || (backupPath ? '已备份到百度网盘。' : '')" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
-        <FileBackup v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
+        <FileBackup ref="backupView" v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
         <div v-else class="welcome">
           <div class="file-stack" aria-hidden="true">
             <span><Image :size="28" /></span>

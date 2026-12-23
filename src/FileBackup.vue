@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Drive from "./Drive.vue";
+import { isPhoto } from "./photo";
 import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
 import { Folder, FileText } from "@lucide/vue";
@@ -10,6 +12,9 @@ const emit = defineEmits<{ working: [busy:boolean] }>();
 type Source = { index: number; name: string; storedName?: string };
 type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
+const gallery = ref<{directory:string; files:Backup[]; id:string}>();
+const galleryView = ref<InstanceType<typeof Drive>>();
+defineExpose({ back: () => galleryView.value?.back() ?? false });
 type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
@@ -279,7 +284,8 @@ function download(file: Backup) {
 </script>
 
 <template>
-  <section class="file-backup" aria-labelledby="file-backup-heading" :aria-busy="Boolean(active)">
+  <Drive v-if="gallery" ref="galleryView" :gallery="gallery" @dismiss="gallery = undefined" />
+  <section :inert="!!gallery" class="file-backup" aria-labelledby="file-backup-heading" :aria-busy="Boolean(active)">
     <h2 id="file-backup-heading">文件备份与下载</h2>
     <template v-if="android">
       <button type="button" class="secondary" :disabled="!!active" @click="single">上传单个文件</button>
@@ -399,6 +405,8 @@ function download(file: Backup) {
           </div>
           <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
             :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
+          <button v-if="isPhoto(file.name)" type="button" class="secondary" :disabled="!!active"
+            :aria-label="`预览 ${file.name}`" @click="gallery = {directory:'/apps/' + folder.trim(), files:visibleFiles, id:file.id}">预览</button>
         </li>
       </ul>
     </section>
