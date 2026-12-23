@@ -12,6 +12,13 @@ fun main() {
         check(browserQrAddress(value) == null) { "Unexpected QR navigation for $value" }
     }
     check(directDownloadName("https://example.org/linux.torrent?x=1") == "linux.torrent")
+    val release = "https://github.com/qiphon/autobackup/releases/"
+    check(directDownloadName(release + "download/v1/SHA256SUMS") == "SHA256SUMS")
+    check(directDownloadName(release + "latest/download/AutoBackup.AppImage?x=1") == "AutoBackup.AppImage")
+    check(directDownloadName(release + "tag/v1") == null)
+    check(directDownloadName(release + "download/v1/foo", false) == null)
+    check(directDownloadName(release + "download/v1/foo", true, "POST") == null)
+    check(directDownloadName(release.replace("github.com", "github.com.invalid") + "download/v1/foo") == null)
     val apk = "https://ext-stats.chost.dev/dl/v0.55.0/codexhost-0.55.0-android.apk"
     check(directDownloadName(apk) == "codexhost-0.55.0-android.apk")
     check(directDownloadName("https://example.org/a%20b.APK?key=123#x") == "a b.APK")

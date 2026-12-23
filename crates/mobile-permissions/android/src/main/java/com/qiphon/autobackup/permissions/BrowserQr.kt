@@ -18,9 +18,14 @@ internal fun browserQrAddress(contents: String?): String? {
 internal fun directDownloadName(address: String, mainFrame: Boolean = true, method: String = "GET"): String? {
     if (!mainFrame || !method.equals("GET", ignoreCase = true)) return null
     val url = browserQrAddress(address) ?: return null
-    val segment = URI(url).rawPath.substringAfterLast('/')
+    val uri = URI(url)
+    val segment = uri.rawPath.substringAfterLast('/')
     val name = URI("https://download.invalid/$segment").path.removePrefix("/")
     if (name.isBlank() || name.any { it == '/' || it == '\\' || it.isISOControl() }) return null
+    // Keep the stable Release URL for retry, including assets without an extension.
+    if (uri.host.equals("github.com", ignoreCase = true) && uri.scheme == "https" &&
+        Regex("""/[^/]+/[^/]+/releases/(?:download/[^/]+|latest/download)/[^/]+""").matches(uri.rawPath) &&
+        name !in setOf(".", "..")) return name
     return name.takeIf { it.substringAfterLast('.', "").lowercase() in
         setOf("torrent", "apk", "apks", "xapk", "aab", "zip", "7z", "rar", "gz", "xz", "dmg", "msi", "exe", "deb", "rpm") }
 }

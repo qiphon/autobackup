@@ -63,6 +63,27 @@ fn progress_counts_written_bytes_across_parts() {
 const WORKERS: u64 = 4;
 const RANGE_THRESHOLD: u64 = 2;
 
+fn github_asset(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+}
+
+fn release_link(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("github.com")
+        && matches!(
+            url.path_segments()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [_, _, "releases", "download", _, _] | [_, _, "releases", "latest", "download", _]
+        )
+}
+
 pub(crate) fn allowed_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some_and(|host| {
@@ -164,28 +185,39 @@ impl Transfer {
         total: Option<u64>,
         limit: Option<u64>,
         report: &Report<'_>,
-    ) -> Option<u64> {
+    ) -> io::Result<Option<u64>> {
         self.wait(async {
             let mut written = 0u64;
-            while let Some(chunk) = response.chunk().await.ok()? {
-                written = written.checked_add(chunk.len() as u64)?;
+            loop {
+                let chunk = match response.chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => return Ok(Some(written)),
+                    Err(_) => return Ok(None),
+                };
+                written = written.saturating_add(chunk.len() as u64);
                 if *self.signal.borrow() || limit.is_some_and(|max| written > max) {
-                    return None;
+                    return Ok(None);
                 }
-                output.write_all(&chunk).ok()?;
+                output.write_all(&chunk)?;
                 report(chunk.len() as u64, total);
             }
-            Some(written)
-        })?
+        })
+        .unwrap_or(Ok(None))
     }
 
-    fn get(&self) -> reqwest::RequestBuilder {
+    fn get(&self, target: &Url) -> reqwest::RequestBuilder {
         let mut request = self
             .client
-            .get(self.url.clone())
+            .get(target.clone())
             .header(ACCEPT_ENCODING, "identity");
-        if let Some(cookie) = &self.cookie {
+        // A resolved asset URL is a signed CDN request, not a GitHub session.
+        if target == &self.url
+            && let Some(cookie) = &self.cookie
+        {
             request = request.header(COOKIE, cookie);
+        }
+        if release_link(target) {
+            request = request.header(reqwest::header::CACHE_CONTROL, "no-cache");
         }
         if let Some(user_agent) = &self.user_agent {
             request = request.header(USER_AGENT, user_agent);
@@ -195,6 +227,7 @@ impl Transfer {
 
     fn parallel(
         &self,
+        source: &Url,
         length: u64,
         etag: &str,
         target: &mut File,
@@ -207,10 +240,12 @@ impl Transfer {
                 .map(|(start, end)| {
                     scope.spawn(move || {
                         let request = self
-                            .get()
+                            .get(source)
                             .header(RANGE, format!("bytes={start}-{end}"))
                             .header(IF_RANGE, etag);
-                        let response = self.wait(request.send())?.ok()?;
+                        // send() creates Tokio timers immediately. These scoped OS
+                        // threads only have a reactor inside wait's block_on.
+                        let response = self.wait(async { request.send().await })?.ok()?;
                         let expected = format!("bytes {start}-{end}/{length}");
                         if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
                             || response.headers().get(CONTENT_RANGE)?.to_str().ok()? != expected
@@ -220,9 +255,15 @@ impl Transfer {
                         }
                         let part_size = end - start + 1;
                         let mut part = tempfile::tempfile_in(directory).ok()?;
-                        let size = self.copy_response(
-                            response, &mut part, Some(length), Some(part_size), report,
-                        )?;
+                        let size = self
+                            .copy_response(
+                                response,
+                                &mut part,
+                                Some(length),
+                                Some(part_size),
+                                report,
+                            )
+                            .ok()??;
                         if size != part_size {
                             return None;
                         }
@@ -231,10 +272,11 @@ impl Transfer {
                     })
                 })
                 .collect();
-            workers
+            let joined = workers
                 .into_iter()
                 .map(|worker| worker.join().ok().flatten())
-                .collect::<Option<Vec<_>>>()
+                .collect::<Vec<_>>();
+            joined.into_iter().collect::<Option<Vec<_>>>()
         })?;
         for mut part in parts {
             copy_counted(&mut part, target, None, &|_, _| {}, &self.signal).ok()?;
@@ -243,19 +285,8 @@ impl Transfer {
     }
 }
 
-pub(crate) fn download(
-    url: Url,
-    suggested: Option<String>,
-    cookie: Option<String>,
-    user_agent: Option<String>,
-    directory: &Path,
-    report: &Report<'_>,
-    signal: tokio::sync::watch::Receiver<bool>,
-) -> Result<(tempfile::NamedTempFile, String), &'static str> {
-    if !allowed_url(&url) {
-        return Err("仅支持有效的 HTTP 或 HTTPS 下载链接。");
-    }
-    let client = Client::builder()
+fn fresh_client() -> Result<Client, &'static str> {
+    Client::builder()
         .referer(false)
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(3600))
@@ -274,8 +305,23 @@ pub(crate) fn download(
             }
         }))
         .build()
-        .map_err(|_| "无法启动下载。")?;
-    let transfer = Transfer {
+        .map_err(|_| "无法启动下载。")
+}
+
+pub(crate) fn download(
+    url: Url,
+    suggested: Option<String>,
+    cookie: Option<String>,
+    user_agent: Option<String>,
+    directory: &Path,
+    report: &Report<'_>,
+    signal: tokio::sync::watch::Receiver<bool>,
+) -> Result<(tempfile::NamedTempFile, String), &'static str> {
+    if !allowed_url(&url) {
+        return Err("仅支持有效的 HTTP 或 HTTPS 下载链接。");
+    }
+    let client = fresh_client()?;
+    let mut transfer = Transfer {
         client,
         url,
         cookie,
@@ -283,16 +329,67 @@ pub(crate) fn download(
         runtime: tokio::runtime::Handle::current(),
         signal,
     };
-    // Retry a dropped GET once before reading any body. Both attempts remain cancellable.
-    let send = || transfer.wait(transfer.get().send()).ok_or("下载已中断。");
-    let response = match send()? {
-        Err(e) if (e.is_connect() || e.is_request()) && !e.is_timeout() && !e.is_redirect() => {
-            send()?
+    // Retry from the durable link, never from a previous attempt's signed redirect.
+    // A new connection and a single stream also work on networks that reject ranges.
+    for attempt in 0..3 {
+        if attempt != 0 {
+            report(0, None);
+            transfer
+                .wait(async { tokio::time::sleep(Duration::from_millis(350 * attempt)).await })
+                .ok_or("下载已中断。")?;
+            transfer.client = fresh_client()?;
         }
-        result => result,
+        let response = match transfer
+            .wait(async { transfer.get(&transfer.url).send().await })
+            .ok_or("下载已中断。")?
+        {
+            Ok(r) => r,
+            Err(e) if e.is_redirect() => return Err("下载链接跳转异常。"),
+            Err(e) if attempt < 2 && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                continue;
+            }
+            Err(e) if e.is_timeout() => return Err("连接下载服务器超时，请检查网络。"),
+            Err(_) => return Err("无法连接下载服务器，请检查网络或 VPN 分流。"),
+        };
+        let status = response.status().as_u16();
+        if attempt < 2
+            && (matches!(status, 408 | 500 | 502 | 503 | 504)
+                || (matches!(status, 403 | 618)
+                    && release_link(&transfer.url)
+                    && github_asset(response.url())))
+        {
+            continue;
+        }
+        match status {
+            401 | 403 | 618 => return Err("下载权限不足或链接已过期，请返回原页面重新下载。"),
+            404 => return Err("找不到下载文件，请确认文件仍存在且有访问权限。"),
+            429 => return Err("服务器限制了下载频率，请稍后重试。"),
+            _ => {}
+        }
+        match save_response(
+            &transfer,
+            response,
+            suggested.clone(),
+            directory,
+            report,
+            attempt == 0,
+        )? {
+            Some(saved) => return Ok(saved),
+            None if *transfer.signal.borrow() => return Err("下载已中断。"),
+            None => continue,
+        }
     }
-    .and_then(Response::error_for_status)
-    .map_err(|_| "服务器拒绝下载或网络连接失败。")?;
+    Err("文件传输中断或不完整，请检查网络后重试。")
+}
+
+fn save_response(
+    transfer: &Transfer,
+    response: Response,
+    suggested: Option<String>,
+    directory: &Path,
+    report: &Report<'_>,
+    allow_parallel: bool,
+) -> Result<Option<(tempfile::NamedTempFile, String)>, &'static str> {
     if response.status() != reqwest::StatusCode::OK {
         return Err("服务器没有返回完整文件。");
     }
@@ -325,7 +422,9 @@ pub(crate) fn download(
                 })
         })
         .unwrap_or_default();
-    if name.to_ascii_lowercase().ends_with(".apk")
+    if (name.to_ascii_lowercase().ends_with(".apk")
+        || release_link(&transfer.url)
+        || github_asset(&transfer.url))
         && response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -333,41 +432,216 @@ pub(crate) fn download(
             .and_then(|value| value.split(';').next())
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
     {
-        return Err("下载链接返回了网页，请确认登录状态或重新获取安装包链接。");
+        return Err("下载链接返回了网页，请确认登录状态或重新获取文件链接。");
     }
     let mut file =
         tempfile::NamedTempFile::new_in(directory).map_err(|_| "无法创建下载临时文件。")?;
     let length = response.content_length();
     report(0, length);
-    if let (Some(length), Some(etag)) = (
-        length.filter(|length| *length >= RANGE_THRESHOLD),
-        strong_etag(&response),
-    ) {
+    let response = if allow_parallel
+        && let (Some(length), Some(etag)) = (
+            length.filter(|length| *length >= RANGE_THRESHOLD),
+            strong_etag(&response),
+        ) {
+        let asset = github_asset(response.url());
+        let source = if asset {
+            response.url().clone()
+        } else {
+            transfer.url.clone()
+        };
+        // Don't keep a fifth idle CDN stream open while the workers are busy.
+        let original = if asset {
+            drop(response);
+            None
+        } else {
+            Some(response)
+        };
         if transfer
-            .parallel(length, &etag, file.as_file_mut(), directory, report)
+            .parallel(
+                &source,
+                length,
+                &etag,
+                file.as_file_mut(),
+                directory,
+                report,
+            )
             .is_some()
         {
-            return Ok((file, filename(&name)));
+            return Ok(Some((file, filename(&name))));
         }
         report(0, Some(length)); // Discard partial ranges before restarting.
         file.as_file_mut()
             .set_len(0)
             .and_then(|_| file.rewind())
             .map_err(|_| "无法重置下载文件。")?;
-    }
+        let Some(response) = original else {
+            return Ok(None);
+        };
+        response
+    } else {
+        response
+    };
     let actual = transfer
         .copy_response(response, file.as_file_mut(), length, length, report)
-        .ok_or("文件下载中断或磁盘空间不足。")?;
-    if length.is_some_and(|length| length != actual) {
-        return Err("下载文件不完整。");
+        .map_err(|_| "无法写入下载文件，请检查剩余存储空间。")?;
+    if actual.is_none() || (length.is_some() && length != actual) {
+        return Ok(None);
     }
     file.flush().map_err(|_| "无法保存下载文件。")?;
-    Ok((file, filename(&name)))
+    Ok(Some((file, filename(&name))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_workers_use_signed_url_without_forwarding_login() {
+        let url = Url::parse("https://github.com/org/repo/releases/download/v1/test.apk").unwrap();
+        let cdn =
+            Url::parse("https://release-assets.githubusercontent.com/file?sig=a%2Bb").unwrap();
+        assert!(release_link(&url));
+        assert!(github_asset(&cdn));
+        assert!(release_link(
+            &Url::parse("https://github.com/org/repo/releases/latest/download/app").unwrap()
+        ));
+        assert!(!release_link(
+            &Url::parse("https://github.com/org/repo/releases/tag/v1").unwrap()
+        ));
+        assert!(!github_asset(
+            &Url::parse("https://release-assets.githubusercontent.com.example.org/file").unwrap()
+        ));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let transfer = Transfer {
+            client: fresh_client().unwrap(),
+            url,
+            cookie: Some("session=test".into()),
+            user_agent: None,
+            runtime: runtime.handle().clone(),
+            signal: tokio::sync::watch::channel(false).1,
+        };
+        let original = transfer.get(&transfer.url).build().unwrap();
+        assert!(original.headers().contains_key(COOKIE));
+        assert_eq!(
+            original.headers()[reqwest::header::CACHE_CONTROL],
+            "no-cache"
+        );
+        let worker = transfer.get(&cdn).build().unwrap();
+        assert_eq!(worker.url(), &cdn);
+        assert!(!worker.headers().contains_key(COOKIE));
+    }
+
+    #[test]
+    fn interrupted_body_refreshes_redirect_and_discards_partial_bytes() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/asset.apk",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, reply) in [
+                (
+                    "/asset.apk",
+                    "302 Found\r\nLocation: /first\r\nContent-Length: 0\r\n\r\n",
+                ),
+                ("/first", "200 OK\r\nContent-Length: 8\r\n\r\nold"),
+                (
+                    "/asset.apk",
+                    "302 Found\r\nLocation: /fresh\r\nContent-Length: 0\r\n\r\n",
+                ),
+                ("/fresh", "200 OK\r\nContent-Length: 8\r\n\r\ncomplete"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert!(lines.next().unwrap().starts_with(&format!("GET {path} ")));
+                for header in lines.take_while(|line| !line.is_empty()) {
+                    assert!(!header.to_ascii_lowercase().starts_with("range:"));
+                }
+                write!(stream, "HTTP/1.1 {reply}").unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (_sender, signal) = tokio::sync::watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _) = download(
+            url,
+            Some("app.apk".into()),
+            None,
+            None,
+            dir.path(),
+            &|_, _| {},
+            signal,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(file.path()).unwrap(), b"complete");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn scoped_workers_send_ranges_inside_runtime_and_merge_in_order() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/asset.apk",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                assert!(headers.contains("if-range: \"v1\""));
+                let range = headers
+                    .lines()
+                    .find_map(|h| h.strip_prefix("range: bytes="))
+                    .unwrap();
+                let body = match range {
+                    "0-1" => "ab",
+                    "2-3" => "cd",
+                    "4-5" => "ef",
+                    "6-7" => "gh",
+                    _ => panic!("unexpected range"),
+                };
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {range}/8\r\nETag: \"v1\"\r\nContent-Length: 2\r\n\r\n{body}").unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_sender, signal) = tokio::sync::watch::channel(false);
+        let transfer = Transfer {
+            client: fresh_client().unwrap(),
+            url,
+            cookie: None,
+            user_agent: None,
+            runtime: runtime.handle().clone(),
+            signal,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = tempfile::tempfile_in(dir.path()).unwrap();
+        transfer
+            .parallel(
+                &transfer.url,
+                8,
+                "\"v1\"",
+                &mut output,
+                dir.path(),
+                &|_, _| {},
+            )
+            .unwrap();
+        server.join().unwrap();
+        output.rewind().unwrap();
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abcdefgh");
+    }
 
     #[test]
     fn range_boundaries_cover_the_file_once() {
