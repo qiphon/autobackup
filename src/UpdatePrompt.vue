@@ -100,8 +100,17 @@ onUnmounted(() => {
 
 const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
-const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean }>();
+const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean; actionsChannel?: boolean }>();
 const checking = ref(false);
+const channelKey = "autobackup.android.update-channel";
+const channel = ref(localStorage.getItem(channelKey) === "actions" ? "actions" : "release");
+function changeChannel(event: Event) {
+  const selected = (event.target as HTMLSelectElement).value;
+  if (checking.value || downloading.value || resetting.value || finishing.value) return;
+  channel.value = selected;
+  localStorage.setItem(channelKey, selected);
+  void check();
+}
 const dismissed = ref(false);
 
 watch(() => props.expanded, async expanded => {
@@ -138,7 +147,9 @@ async function check() {
   update.value = undefined;
   message.value = "正在检查更新…";
   try {
-    update.value = await invoke<Update | undefined>("check_update");
+    update.value = channel.value === "actions"
+      ? await invoke<Update | undefined>("check_update", { actions: true })
+      : await invoke<Update | undefined>("check_update");
     resetNeeded.value = false;
     checkFailed.value = false;
     dismissed.value = false;
@@ -197,6 +208,17 @@ async function install() {
       <strong>设置 · 软件更新</strong>
       <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
       <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
+      <template v-if="info?.actionsChannel && info.supported">
+        <label for="android-update-channel">升级通道</label>
+        <select id="android-update-channel" :value="channel"
+          :disabled="checking || downloading || resetting || finishing" @change="changeChannel">
+          <option value="release">Release（默认）</option>
+          <option value="actions">Actions（最新构建）</option>
+        </select>
+        <small>{{ channel === "actions"
+          ? "通过 nightly.link 下载当前分支的完整构建包，其他平台可能尚未通过测试。"
+          : "从 GitHub Release 下载已发布的安装包，支持增量复用。" }}</small>
+      </template>
       <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
     </template>
     <template v-if="update">
@@ -208,7 +230,7 @@ async function install() {
         <small v-if="active != null || rate">
           {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
           · {{ active == null ? '系统下载' : active + ' 路并发' }}
-          · 复用率 {{ (100 * reused / update.size).toFixed(1) }}%
+          <template v-if="!update.tag.startsWith('Actions #')">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
         </small>
         <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
         <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>

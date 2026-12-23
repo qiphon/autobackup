@@ -1905,3 +1905,55 @@ it("小圆点限制大小、颜色和自定义 UA，兼容只保存 UA 的旧版
     expect(() => validatePreferences({...prefs,...change})).toThrow();
   }
 });
+
+it("Android 默认 Release，切换 Actions 后重新检查并记住选项", async () => {
+  responses.update_info = { version: "1", supported: true, actionsChannel: true };
+  responses.check_update = args => args?.actions
+    ? {tag:"Actions #42",build:"42",size:200} : {tag:"v1.2",build:"41",size:100};
+  const show = async () => {
+    const view = mount(Update, {props:{expanded:true}});
+    await flushPromises();
+    return view;
+  };
+  const selector = "#android-update-channel";
+  const first = await show();
+  expect(first.get(selector).element.value).toBe("release");
+  expect(first.text()).toContain("v1.2");
+  await first.get(selector).setValue("actions");
+  await flushPromises();
+  expect(first.text()).toContain("Actions #42");
+  expect(first.text()).not.toContain("v1.2");
+  first.unmount();
+  const second = await show();
+  expect(second.get(selector).element.value).toBe("actions");
+  expect(second.text()).toContain("Actions #42");
+  await second.get(selector).setValue("release");
+  await flushPromises();
+  expect(second.text()).toContain("v1.2");
+  expect(second.text()).not.toContain("Actions #42");
+  responses.install_update = "queued";
+  await click(second, "下载并升级");
+  expect(second.get(selector).element.disabled).toBe(true);
+});
+
+it("桌面更新设置不显示 Android 升级通道", async () => {
+  responses.update_info = { version:"1", supported:true };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.find("#android-update-channel").exists()).toBe(false);
+});
+
+it("Actions 检查失败时清除旧版提示，不能误装 Release", async () => {
+  responses.update_info = {version:"1",supported:true,actionsChannel:true};
+  responses.check_update = args => {
+    if (args?.actions) throw "Actions 请求限流";
+    return {tag:"v1.2",build:"41",size:100};
+  };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  await view.get("#android-update-channel").setValue("actions");
+  await flushPromises();
+  expect(view.text()).toContain("Actions 请求限流");
+  expect(view.text()).not.toContain("下载并升级");
+  expect(view.get("#android-update-channel").element.value).toBe("actions");
+});

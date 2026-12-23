@@ -8,6 +8,9 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+#[cfg(any(target_os = "android", test))]
+mod actions;
+
 const REPOSITORY: &str = "https://github.com/qiphon/autobackup";
 const API: &str = "https://api.github.com/repos/qiphon/autobackup/releases?per_page=5";
 
@@ -35,6 +38,8 @@ pub struct Update {
     name: String,
     #[serde(skip)]
     digest: String,
+    #[serde(skip)]
+    artifact: Option<u64>,
 }
 
 #[derive(Default)]
@@ -105,6 +110,7 @@ fn latest(releases: Vec<Release>, package: &str, installed: u64) -> Option<Updat
                     size: asset.size,
                     name: asset.name,
                     digest,
+                    artifact: None,
                 },
             ))
         })
@@ -224,13 +230,48 @@ pub fn update_info(app: AppHandle) -> serde_json::Value {
     serde_json::json!({
         "version": app.package_info().version.to_string(),
         "number": option_env!("GITHUB_RUN_NUMBER"),
+        "actionsChannel": cfg!(target_os = "android"),
         "canReset": cfg!(target_os = "android"),
         "supported": package().is_some()
     })
 }
 
+#[cfg(target_os = "android")]
+fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<Update>, String> {
+    const ROOT: &str = "https://api.github.com/repos/qiphon/autobackup/actions";
+    let branch = match (
+        option_env!("GITHUB_REF_TYPE"),
+        option_env!("GITHUB_REF_NAME"),
+    ) {
+        (Some("branch"), Some(name)) => name,
+        _ => "feat/multi-cloud-storage",
+    };
+    let name = package
+        .strip_suffix(".apk")
+        .ok_or("当前平台不支持 Actions 升级")?;
+    let mut url = url::Url::parse(&format!("{ROOT}/workflows/ci.yml/runs"))
+        .map_err(|_| "无法生成 Actions 地址")?;
+    url.query_pairs_mut()
+        .append_pair("branch", branch)
+        .append_pair("per_page", "30")
+        .append_pair("exclude_pull_requests", "true");
+    let runs = metadata(http, url.as_str())?;
+    let assets = metadata(http, &format!("{ROOT}/artifacts?name={name}&per_page=100"))?;
+    Ok(
+        actions::select(&runs, &assets, branch, name, installed)?.map(|a| Update {
+            tag: format!("Actions #{}", a.number),
+            build: a.build.to_string(),
+            name: format!("{name}.zip"),
+            size: a.size,
+            digest: a.digest,
+            artifact: Some(a.id),
+        }),
+    )
+}
+
 #[tauri::command]
 pub async fn check_update(
+    actions: Option<bool>,
     app: AppHandle,
     state: tauri::State<'_, Updater>,
 ) -> Result<serde_json::Value, String> {
@@ -242,7 +283,7 @@ pub async fn check_update(
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = app;
+    let _ = (app, actions);
     #[cfg(target_os = "android")]
     if option_env!("AUTOBACKUP_SIGNER").is_none() {
         return Err(
@@ -253,11 +294,16 @@ pub async fn check_update(
         return Ok(serde_json::Value::Null);
     };
     let mut pending = state.0.lock().await;
+    *pending = None;
     let installed = option_env!("GITHUB_RUN_ID")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let update = tauri::async_runtime::spawn_blocking(move || {
         let http = client(12)?;
+        #[cfg(target_os = "android")]
+        if actions == Some(true) {
+            return check_actions(&http, package, installed);
+        }
         let primary = metadata(&http, API).and_then(|data| {
             serde_json::from_slice::<Vec<Release>>(&data)
                 .map_err(|_| "返回的更新数据格式异常".to_string())
@@ -403,13 +449,25 @@ pub async fn install_update(
         .ok_or("请重新检查更新。")?;
     #[cfg(target_os = "android")]
     {
-        let url = format!(
-            "{REPOSITORY}/releases/download/{}/{}",
-            update.tag, update.name
-        );
+        let url = match update.artifact {
+            Some(id) => {
+                format!("https://nightly.link/qiphon/autobackup/actions/artifacts/{id}.zip")
+            }
+            None => format!(
+                "{REPOSITORY}/releases/download/{}/{}",
+                update.tag, update.name
+            ),
+        };
         let mirror = option_env!("AUTOBACKUP_UPDATE_MIRROR")
-            .filter(|base| base.starts_with("https://"))
-            .map(|base| format!("{}/{}/{}", base.trim_end_matches('/'), update.tag, update.name))
+            .filter(|base| update.artifact.is_none() && base.starts_with("https://"))
+            .map(|base| {
+                format!(
+                    "{}/{}/{}",
+                    base.trim_end_matches('/'),
+                    update.tag,
+                    update.name
+                )
+            })
             .unwrap_or_default();
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
@@ -469,7 +527,12 @@ pub async fn install_update(
 fn install_macos(path: PathBuf) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|_| "无法定位当前应用。")?;
     let result = std::process::Command::new("/bin/bash")
-        .args(["--noprofile", "--norc", "-c", include_str!("macos-update.sh")])
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            include_str!("macos-update.sh"),
+        ])
         .arg("autobackup-update")
         .arg(path)
         .arg(exe)
