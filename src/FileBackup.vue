@@ -15,7 +15,7 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
 const android = ref(false);
-type Schedule = { mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
+type Schedule = { allowMobile?: boolean; mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
 const manualUpload = ref(Number(localStorage.getItem("backup.lastUpload") || 0));
 function timestamp(value?: number) {
@@ -36,8 +36,10 @@ async function configure(mode?: string) {
       schedule.value = result;
       if (mode !== undefined) {
         scheduleError.value = "";
-        pendingMode.value = null;
-        localStorage.removeItem("autobackup.pending-mode");
+        if (mode !== "allowMobile" && mode !== "wifiOnly") {
+          pendingMode.value = null;
+          localStorage.removeItem("autobackup.pending-mode");
+        }
       }
     }
   } catch (e) {
@@ -45,6 +47,11 @@ async function configure(mode?: string) {
   } finally {
     if (id === request) changing.value = false;
   }
+}
+async function changeNetwork(event: Event) {
+  const input = event.target as HTMLInputElement;
+  await configure(input.checked ? "allowMobile" : "wifiOnly");
+  input.checked = !!schedule.value.allowMobile;
 }
 void invoke<boolean>("supports_file_backup").then(value => {
   if (!mounted || !value) return;
@@ -321,7 +328,13 @@ function download(file: Backup) {
         </fieldset>
         <button v-if="schedule.treeName" type="button" class="secondary" :disabled="changing"
           @click="configure('pickFolder')">更换文件夹 · {{ schedule.treeName }}</button>
-        <small>包含子目录中的文档、音频、压缩包等所有类型。联网后自动上传，可能使用移动流量。同名文件只上传一次。</small>
+        <small>包含子目录中的文档、音频、压缩包等所有类型。同名文件只上传一次。</small>
+        <label class="all">
+          <input type="checkbox" role="switch" :checked="!!schedule.allowMobile" :disabled="changing"
+            @change="changeNetwork" />
+          允许使用移动网络自动上传
+        </label>
+        <small>{{ schedule.allowMobile ? "自动备份可能消耗移动流量。" : "仅在 Wi-Fi 下自动备份，手动上传不受限制。" }}</small>
         <button v-if="pendingMode && scheduleError" class="secondary" type="button"
           :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
         <div class="sync-times">

@@ -4,6 +4,9 @@ import android.Manifest.permission
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.content.pm.PackageManager
@@ -53,7 +56,26 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
         private const val NOW = "album-now"
         private val running = AtomicBoolean(false)
         private fun prefs(c: Context) = c.getSharedPreferences("album-sync", Context.MODE_PRIVATE)
-        private val network = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        private fun settings(c: Context) = c.getSharedPreferences("album-network", Context.MODE_PRIVATE)
+        private fun mobile(c: Context) = settings(c).getBoolean("allowMobile", false)
+
+        private fun network(c: Context): Constraints {
+            val builder = Constraints.Builder()
+            if (!mobile(c) && Build.VERSION.SDK_INT >= 28) {
+                val wifi = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                builder.setRequiredNetworkRequest(wifi, NetworkType.CONNECTED)
+            } else builder.setRequiredNetworkType(NetworkType.CONNECTED)
+            return builder.build()
+        }
+
+        private fun schedule(c: Context) {
+            hourly(c)
+            WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE,
+                OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network(c)).build())
+        }
 
         private fun allowed(c: Context, mode: String): Boolean {
             val permissions = if (Build.VERSION.SDK_INT < 33) listOf(permission.READ_EXTERNAL_STORAGE)
@@ -67,7 +89,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
 
         private fun hourly(c: Context) {
             val work = PeriodicWorkRequest.Builder(AlbumWorker::class.java, 1, TimeUnit.HOURS)
-                .setConstraints(network).setInitialDelay(1, TimeUnit.HOURS).build()
+                .setConstraints(network(c)).setInitialDelay(1, TimeUnit.HOURS).build()
             WorkManager.getInstance(c).enqueueUniquePeriodicWork(PERIODIC,
                 ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, work)
             prefs(c).edit().putBoolean("hourly", true).apply()
@@ -89,13 +111,22 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
 
         fun configure(c: Context, args: AlbumOptions, picked: Uri? = null): JSObject {
             val p = prefs(c)
+            val networkChange = args.mode == "allowMobile" || args.mode == "wifiOnly"
+            if (networkChange) {
+                check(settings(c).edit().putBoolean("allowMobile", args.mode == "allowMobile").commit())
+                if (p.contains("generation")) {
+                    p.edit().putString("generation", UUID.randomUUID().toString())
+                        .putString("message", if (mobile(c)) "等待联网后扫描。" else "等待 Wi-Fi 后扫描。").apply()
+                    schedule(c)
+                }
+            }
             val previous = p.getString("tree", null)
             val tree = when (args.mode) {
                 "pickFolder" -> requireNotNull(picked).toString()
                 "removeFolder", "off" -> null
                 else -> previous
             }
-            val mode = when (args.mode) {
+            val mode = if (networkChange) null else when (args.mode) {
                 "pickFolder", "removeFolder" -> p.getString("mode", "off") ?: "off"
                 "mediaOff" -> "off"
                 else -> args.mode
@@ -110,14 +141,13 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 }
                 p.edit().putString("tree", tree).putString("mode", mode).putString("folder", args.folder)
                     .putString("generation", UUID.randomUUID().toString())
-                    .putString("message", "已开启，等待联网后扫描。").commit()
+                    .putString("message", if (mobile(c)) "已开启，等待联网后扫描。" else "已开启，等待 Wi-Fi 后扫描。").commit()
                 if (previous != tree) release(c, previous)
-                hourly(c)
-                WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network).build())
+                schedule(c)
             }
             if (mode == null && p.contains("generation") && !p.getBoolean("hourly", false)) hourly(c)
             return JSObject().apply {
+                put("allowMobile", mobile(c))
                 put("lastCheck", p.getLong("lastCheck", 0L))
                 put("lastUpload", p.getLong("lastUpload", 0L))
                 p.getString("tree", null)?.let {
@@ -135,12 +165,28 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
     private val generation = p.getString("generation", null)
     private val folder = p.getString("folder", null)
     private fun valid() = !isStopped && generation != null && generation == p.getString("generation", null)
+    private fun online(): Boolean = runCatching {
+        val manager = applicationContext.getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork ?: return false) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && uploadNetworkAllowed(
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+            mobile(applicationContext)
+        )
+    }.getOrDefault(false)
+
+    private fun waiting(): Result {
+        report(if (mobile(applicationContext)) "等待 Wi-Fi 或移动网络。" else "等待 Wi-Fi，已暂停自动上传。")
+        return Result.retry()
+    }
+
     private fun report(text: String) {
         if (valid()) p.edit().putString("message", text).apply()
     }
 
     private fun call(op: String, setup: JSONObject.() -> Unit): JSONObject {
         check(valid())
+        if (op != "name") check(online())
         val request = JSONObject().put("op", op).put("folder", folder).apply(setup)
         return JSONObject(transfer(request.toString()))
     }
@@ -148,6 +194,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
     override fun doWork(): Result {
         if (!valid() || !running.compareAndSet(false, true)) return Result.retry()
         try {
+            if (!online()) return waiting()
             val c = applicationContext
             val mode = p.getString("mode", "off") ?: return Result.success()
             val tree = p.getString("tree", null)?.let { Uri.parse(it) }
@@ -219,6 +266,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 }
             }
             if (token == null && targets.isEmpty()) {
+                if (!online()) return waiting()
                 report("请检查网络及云盘授权。")
                 return Result.retry()
             }
@@ -320,7 +368,11 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             }
             if (!valid()) return Result.success()
             if (media || mode == "off") p.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
-            for ((uri, name, version) in pending) upload(uri, name, version)
+            for ((uri, name, version) in pending) {
+                if (!online()) return waiting()
+                upload(uri, name, version)
+            }
+            if (!online()) return waiting()
             if (!valid()) return Result.success()
             for (target in targets) {
                 val id = target.getString("id")
@@ -330,6 +382,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             report("上次自动备份 · 上传 $saved · 跳过 $skipped · 失败 $failed$warning")
             return if (failed > 0 && runAttemptCount < 2) Result.retry() else Result.success()
         } catch (_: Exception) {
+            if (!online()) return waiting()
             report("后台备份中断，请检查网络、存储和授权。系统将重试。")
             return Result.retry()
         } catch (_: LinkageError) {
