@@ -218,6 +218,7 @@ final class PermissionsPlugin: Plugin {
                    self.pausedViewport == args.desktopViewport {
                     browser = paused
                 } else {
+                    self.pausedBrowser?.clearSession()
                     browser = BrowserViewController(address: args.url, downloads: args.downloads,
                                                     userAgent: args.userAgent, desktopViewport: args.desktopViewport,
                                                     githubArtifacts: args.githubArtifacts, videoDefaults: args.videoDefaults)

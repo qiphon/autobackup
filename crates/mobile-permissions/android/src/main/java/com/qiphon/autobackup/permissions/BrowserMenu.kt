@@ -217,7 +217,21 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         }
     }
 
+    private var loading = false
+    private var summary = ""
+    fun setLoading(active: Boolean) {
+        if (loading == active) return
+        loading = active
+        button.foreground = if (active) LoadingRing(button) else null
+        describe()
+    }
+    private fun describe() {
+        button.contentDescription = listOf("浏览器操作", if (loading) "网页加载中" else "", summary)
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
     fun close() {
+        setLoading(false)
         scanner?.unregister()
         panel?.dismiss()
     }
@@ -225,7 +239,8 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
     fun update(data: ProgressArgs) {
         button.text = data.badge.ifEmpty { "•••" }
         button.textSize = if (data.badge.isEmpty()) 17f else 13f
-        button.contentDescription = "浏览器操作 " + data.summary
+        summary = data.summary
+        describe()
         status.text = listOf(data.summary, data.notice).filter { it.isNotEmpty() }.joinToString("\n")
         if (data.notice.isNotEmpty()) Toast.makeText(host, data.notice, Toast.LENGTH_SHORT).show()
     }
@@ -485,4 +500,24 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         sheet.show()
         sheet.window?.setLayout(-1, -2)
     }
+}
+
+// Draw over the existing button, leaving both its touch target and download badge intact.
+private class LoadingRing(private val control: Button) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
+        strokeCap = android.graphics.Paint.Cap.ROUND
+    }
+    override fun draw(canvas: android.graphics.Canvas) {
+        val pad = bounds.width() * .075f
+        paint.strokeWidth = pad * .6f
+        paint.color = control.currentTextColor
+        canvas.drawArc(pad, pad, bounds.width() - pad, bounds.height() - pad,
+            (android.os.SystemClock.uptimeMillis() % 900) * .4f, 245f, false, paint)
+        control.postInvalidateOnAnimation()
+    }
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+    override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
+    @Deprecated("Deprecated in Android")
+    override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }

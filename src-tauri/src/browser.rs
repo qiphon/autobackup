@@ -5,6 +5,9 @@ use tauri::{AppHandle, Manager, State};
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(not(mobile))]
+mod dot;
+
 #[derive(Clone)]
 struct DownloadRequest {
     url: Url,
@@ -36,6 +39,23 @@ pub struct BrowserDownloads {
     records: Arc<Mutex<Vec<Download>>>,
     #[cfg(mobile)]
     channel: std::sync::OnceLock<tauri::ipc::Channel<serde_json::Value>>,
+}
+
+fn forget_retry_cookies(items: &mut [Download]) {
+    for task in items {
+        if let Some(request) = task.request.as_mut() {
+            // Don't interrupt a download already holding its own request.
+            Arc::make_mut(request).cookie = None;
+        }
+    }
+}
+
+fn browser_closed(app: &AppHandle) {
+    use tauri::Emitter;
+    if let Ok(mut tasks) = app.state::<BrowserDownloads>().records.lock() {
+        forget_retry_cookies(&mut tasks);
+    }
+    let _ = app.emit_to("main", "browser-closed", ());
 }
 
 #[tauri::command]
@@ -396,8 +416,7 @@ pub async fn open_browser(
                     && let Ok(url) = Url::parse(&request.url)
                 {
                     if request.tools.as_deref() == Some("closed") {
-                        use tauri::Emitter;
-                        let _ = handle.emit_to("main", "browser-closed", ());
+                        browser_closed(&handle);
                         return Ok(());
                     }
                     if request.tools.as_deref() == Some("open") {
@@ -460,14 +479,32 @@ pub async fn open_browser(
         if let Some(agent) = &user_agent {
             builder = builder.user_agent(agent);
         }
-        builder
+        let position_file = app.path().app_config_dir().map_err(|_| "无法读取浏览器配置。")?
+            .join("browser-dot.json");
+        let saved_position = position_file.clone();
+        let token = Uuid::new_v4().to_string();
+        #[cfg(target_os = "windows")]
+        {
+            // Keep even older WebView2 runtimes separate from the main app.
+            let root = app.path().app_cache_dir().map_err(|_| "无法创建浏览器缓存。")?;
+            builder = builder.data_directory(root.join(&label));
+        }
+        let browser = builder
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
             .initialization_script_for_all_frames(include_str!("browser-video.js"))
             .initialization_script(include_str!("browser_exit.js")
+                .replace("__DOT_POSITION__", &dot::position(&position_file))
+                .replace("__DOT_SESSION__", &token)
                 .replace("__DOT_COLOR__", color).replace("__DOT_SIZE__", &size.to_string()))
             .on_page_load(move |window, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    let _ = window.eval("window.dispatchEvent(new Event('autobackup-loading'))");
+                    return;
+                }
+                let position = dot::position(&saved_position);
+                let _ = window.eval(format!("window.dispatchEvent(new CustomEvent('autobackup-loaded',{{detail:{position}}}))"));
                 if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                     && payload.url().host_str() == Some("github.com") {
                     let _ = window.eval(include_str!("github-artifacts.js"));
@@ -528,6 +565,12 @@ pub async fn open_browser(
             .on_new_window({
                 let main = app.clone();
                 move |url, _| {
+                    if url.host_str() == Some("position.autobackup.invalid") {
+                        if dot::save(&position_file, &token, &url).is_err() {
+                            eprintln!("无法保存浏览器悬浮按钮位置。");
+                        }
+                        return NewWindowResponse::Deny;
+                    }
                     if url.scheme() == "magnet" {
                         let handle = main.clone();
                         tauri::async_runtime::spawn(async move { show_tools(&handle, &url); });
@@ -564,6 +607,17 @@ pub async fn open_browser(
             })
             .build()
             .map_err(|_| "无法创建浏览器窗口。")?;
+        let owner = app.clone();
+        let browser_label = browser.label().to_owned();
+        browser.on_window_event(move |event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
+                if let Some(view) = owner.get_webview_window(&browser_label) {
+                    let _ = view.clear_all_browsing_data();
+                }
+            }
+            tauri::WindowEvent::Destroyed => browser_closed(&owner),
+            _ => {}
+        });
     }
     Ok(())
 }
@@ -696,6 +750,17 @@ mod retry_tests {
             })),
             cancel: tokio::sync::watch::channel(true).0,
         }
+    }
+
+    #[test]
+    fn closing_the_browser_forgets_retry_cookies_without_cancelling_downloads() {
+        let mut tasks = [failed()];
+        let active = tasks[0].request.clone().unwrap();
+        forget_retry_cookies(&mut tasks);
+        let (_, retry, _) = prepare_retry(&mut tasks, "old").unwrap();
+        assert!(retry.cookie.is_none());
+        assert!(active.cookie.is_some());
+        assert_eq!(active.url, retry.url);
     }
 
     #[test]
