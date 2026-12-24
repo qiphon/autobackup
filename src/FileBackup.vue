@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Drive from "./Drive.vue";
+import DriveThumbnail from "./DriveThumbnail.vue";
 import { isPhoto } from "./photo";
 import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
@@ -398,7 +399,8 @@ function download(file: Backup) {
       <small v-if="hasMore">仅统计已加载的文件，加载更多可查看其他备份。</small>
       <ul class="backup-files" v-show="category">
         <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
-          <FileText :size="21" aria-hidden="true" />
+          <DriveThumbnail v-if="isPhoto(file.name)" :directory="'/apps/' + folder.trim()" :id="file.id" />
+          <FileText v-else :size="21" aria-hidden="true" />
           <div class="cloud-info">
             <span class="file-name" :title="file.name">{{ file.name }}</span>
             <small>{{ size(file.size) }}</small>

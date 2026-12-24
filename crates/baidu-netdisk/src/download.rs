@@ -9,6 +9,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thumbnail_is_scoped_to_the_requested_file_and_baidu() {
+        let item = serde_json::json!({"fs_id":9,"path":"/相册/a.jpg","isdir":0,"thumbs":{
+            "url1":"https://baidu.com.invalid/image",
+            "url2":"http://thumbnail0.baidupcs.com/thumbnail/file?size=small"
+        }});
+        assert_eq!(
+            thumbnail_url(&item, "/相册", 9).unwrap().as_str(),
+            "https://thumbnail0.baidupcs.com/thumbnail/file?size=small"
+        );
+        assert!(thumbnail_url(&item, "/相册", 10).is_none());
+        assert!(thumbnail_url(&item, "/", 9).is_none());
+        let mut bad = item.clone();
+        bad["isdir"] = 1.into();
+        assert!(thumbnail_url(&bad, "/相册", 9).is_none());
+        bad["isdir"] = 0.into();
+        bad["thumbs"]["url2"] = "https://untrusted.invalid/a".into();
+        assert!(thumbnail_url(&bad, "/相册", 9).is_none());
+    }
+
+    #[test]
+    fn missing_thumbnail_does_not_download_the_original() {
+        let mut server = mockito::Server::new();
+        let mut client = BaiduClient::new().unwrap();
+        client.netdisk = Url::parse(&server.url()).unwrap();
+        let meta = server.mock("GET","/rest/2.0/xpan/multimedia")
+            .match_query(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::UrlEncoded("method".into(),"filemetas".into()),
+                mockito::Matcher::UrlEncoded("thumb".into(),"1".into()),
+                mockito::Matcher::UrlEncoded("fsids".into(),"[9]".into()),
+            ]))
+            .with_body(r#"{"errno":0,"list":[{"fs_id":9,"path":"/a.jpg","isdir":0,"dlink":"https://d.pcs.baidu.com/file"}]}"#)
+            .create();
+        assert!(matches!(
+            client.thumbnail("token", "/", 9),
+            Err(Error::Protocol("missing thumbnail"))
+        ));
+        meta.assert();
+    }
+
+    #[test]
     fn delete_checks_identity_and_item_result() {
         let mut server = mockito::Server::new();
         let mut client = BaiduClient::new().unwrap();
@@ -190,6 +230,22 @@ fn permitted(url: &Url) -> bool {
         })
 }
 
+fn thumbnail_url(item: &serde_json::Value, directory: &str, id: u64) -> Option<Url> {
+    if item["fs_id"].as_u64()? != id
+        || item["isdir"].as_u64()? != 0
+        || !within_directory(item["path"].as_str()?, directory)
+    {
+        return None;
+    }
+    ["url1", "url2", "url3", "url0"].iter().find_map(|key| {
+        let mut url = Url::parse(item["thumbs"][*key].as_str()?).ok()?;
+        if url.scheme() == "http" {
+            url.set_scheme("https").ok()?;
+        }
+        permitted(&url).then_some(url)
+    })
+}
+
 fn within_directory(path: &str, directory: &str) -> bool {
     path.strip_prefix(directory.trim_end_matches('/'))
         .and_then(|suffix| suffix.strip_prefix('/'))
@@ -329,6 +385,64 @@ impl BaiduClient {
             }),
             None => Err(Error::Protocol("delete")),
         }
+    }
+
+    pub fn thumbnail(&self, token: &str, directory: &str, id: u64) -> Result<Vec<u8>, Error> {
+        use std::io::Read;
+        const LIMIT: u64 = 512 * 1024;
+        let timeout = std::time::Duration::from_secs(12);
+        validate_directory(directory)?;
+        let metadata = netdisk_response(
+            self.http
+                .get(endpoint(&self.netdisk, "/rest/2.0/xpan/multimedia")?)
+                .timeout(timeout)
+                .query(&[
+                    ("method", "filemetas"),
+                    ("access_token", token),
+                    ("fsids", &format!("[{id}]")),
+                    ("thumb", "1"),
+                ]),
+            "filemetas",
+        )?;
+        let mut url = thumbnail_url(&metadata["list"][0], directory, id)
+            .ok_or(Error::Protocol("missing thumbnail"))?;
+        // Only follow the signed thumbnail URL. Never give the WebView a token or fetch the original.
+        for _ in 0..4 {
+            let response = send(
+                self.http
+                    .get(url.clone())
+                    .timeout(timeout)
+                    .header("User-Agent", "pan.baidu.com")
+                    .header("Referer", "https://pan.baidu.com/"),
+            )?;
+            if response.status().is_redirection() {
+                url = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| url.join(v).ok())
+                    .filter(permitted)
+                    .ok_or(Error::Protocol("thumbnail redirect"))?;
+                continue;
+            }
+            if !response.status().is_success()
+                || response.content_length().is_some_and(|n| n > LIMIT)
+            {
+                return Err(Error::Protocol("thumbnail response"));
+            }
+            let mut bytes = Vec::new();
+            response.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIMIT
+                || !(bytes.starts_with(b"\xff\xd8\xff")
+                    || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    || bytes.starts_with(b"GIF8")
+                    || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")))
+            {
+                return Err(Error::Protocol("invalid thumbnail"));
+            }
+            return Ok(bytes);
+        }
+        Err(Error::Protocol("too many thumbnail redirects"))
     }
 
     pub fn drive_source(

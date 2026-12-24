@@ -4,6 +4,7 @@ import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
 import { isPhoto } from "./photo";
 import PhotoPreview from "./PhotoPreview.vue";
+import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
@@ -107,6 +108,10 @@ function kind(file: Entry) {
 }
 const photos = computed(() => items.value.filter(file => kind(file) === "photo"));
 const photoIndex = computed(() => photos.value.findIndex(file => file.id === currentFile.value?.id));
+const nearbyPhotos = computed(() => {
+  const start = Math.max(0, Math.min(photoIndex.value - 2, photos.value.length - 5));
+  return photos.value.slice(start, start + 5);
+});
 function stepPhoto(delta: number) {
   if (photoIndex.value < 0) return;
   const target = photos.value[photoIndex.value + delta];
@@ -376,7 +381,8 @@ onUnmounted(() => { disposed = true; close(); });
       </button>
       <article v-for="file in items" :key="file.id">
         <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
-          <component :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
+          <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
+          <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
           <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
             {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
         </button>
@@ -416,6 +422,13 @@ onUnmounted(() => { disposed = true; close(); });
       </template>
       <button v-if="cache?.start && !preview" class="primary" @click="cache.start()">边缓存边播放</button>
       <small v-if="cache && preview && !nativePlaying">后台缓存 {{ size(cache.done) }} / {{ size(cache.total) }}</small>
+      <div v-if="photoIndex >= 0 && photos.length > 1" class="photo-strip" role="group" aria-label="图片缩略图">
+        <button v-for="photo in nearbyPhotos" :key="photo.id" type="button" :aria-label="photo.name"
+          :aria-current="currentFile.id === photo.id ? 'true' : undefined"
+          @click="currentFile?.id !== photo.id && open(photo)">
+          <DriveThumbnail :directory="directory" :id="photo.id" />
+        </button>
+      </div>
       <nav v-if="photoIndex >= 0 && photos.length > 1" class="photo-nav" aria-label="切换图片">
         <button :disabled="photoIndex === 0" @click="stepPhoto(-1)">上一张</button>
         <span aria-live="polite">{{ photoIndex + 1 }} / {{ photos.length }}</span>
@@ -471,6 +484,12 @@ small { display: block; font-weight: 400; margin-top: 4px; }
 }
 audio { width: 100%; margin-block: auto; }
 .gallery { align-self: flex-start; }
+.photo-strip { display: flex; justify-content: center; gap: 6px; }
+.photo-strip button { flex: none; padding: 1px; border: 2px solid transparent; background: transparent; }
+.photo-strip button[aria-current] { border-color: var(--primary); }
+@media (max-height: 500px), (max-width: 320px) {
+  .photo-strip .thumbnail { width: 34px; height: 34px; }
+}
 .photo-nav { display: flex; justify-content: space-between; gap: 6px; align-items: center; flex-wrap: wrap; }
 video { width: 100%; object-fit: contain; min-height: 0; flex: 1; background: #09090b; border-radius: var(--radius); }
 footer { justify-content: space-between; flex-wrap: wrap; margin-top: auto; }

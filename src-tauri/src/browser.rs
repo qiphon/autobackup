@@ -417,6 +417,7 @@ pub async fn open_browser(
                     "dotColor": color, "dotSize": size, "resume": resume,
                     "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
                     "githubArtifacts": include_str!("github-artifacts.js"),
+                    "remoteNavigation": include_str!("browser-remote.js"),
                     "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
                 }),
             )

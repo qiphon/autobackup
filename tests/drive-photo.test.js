@@ -9,6 +9,31 @@ vi.mock("../src/diagnostics", () => ({
   invoke: vi.fn(), record: vi.fn(), convertFileSrc: ticket => "drive://localhost/" + ticket
 }));
 enableAutoUnmount(afterEach);
+it("列表与预览共用缩略图，跳过文件夹和视频，缺图时仍可切换原图",async()=>{
+  invoke.mockReset().mockImplementation(async (key,args) => {
+    if (key === "drive_list") return {items:["a.JPG","video.mp4","folder.png","b.webp"].map((name,i) =>
+      ({name,id:String(i+1),folder:i===2,size:100})), more:false};
+    if (key === "drive_thumbnail") {
+      if (args.id === "4") throw new Error("无缩略图");
+      return new Uint8Array([255,216,255,217]).buffer;
+    }
+    if (key === "drive_preview") return {ticket:args.id,url:"http://127.0.0.1:9999/"+args.id};
+  });
+  const v = mount(Drive);
+  await vi.waitFor(() => expect(v.findAll(".entry .thumbnail img")).toHaveLength(1));
+  expect(v.findAll(".entry .thumbnail")).toHaveLength(2);
+  expect(invoke).not.toHaveBeenCalledWith("drive_preview",expect.anything());
+  await v.get(".gallery").trigger("click");
+  await flushPromises();
+  expect(v.get(".photo-strip img").attributes("src")).toMatch(/^data:image\/jpeg;base64,/);
+  expect(invoke.mock.calls.filter(([cmd])=>cmd==="drive_thumbnail")).toHaveLength(2);
+  await v.get('.photo-strip [aria-label="b.webp"]').trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("drive_preview",{directory:"/",id:"4"});
+  expect(v.get('.photo-strip [aria-current]').attributes("aria-label")).toBe("b.webp");
+  await v.get(".entry .thumbnail img").trigger("error");
+  expect(v.find(".entry .thumbnail img").exists()).toBe(false);
+});
 async function render() {
   invoke.mockReset().mockImplementation(async (key,args) => {
     if (key === "drive_list") return {items:["a.JPG","video.mp4","folder.png","b.webp "].map((name,i) =>

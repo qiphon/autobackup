@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
 import android.widget.*
@@ -161,6 +162,34 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             setOnClickListener { show() }
         }
     }
+    private var remote = false
+    private fun menuKey(code: Int) = code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_MENU
+
+    fun enableRemote() {
+        remote = true
+        button.isFocusable = false
+        browser.setOnKeyListener { _, code, event ->
+            if (menuKey(code)) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) show()
+                return@setOnKeyListener true
+            }
+            if (panel != null || confirming || event.isCtrlPressed || event.isAltPressed) return@setOnKeyListener false
+            val script = args.remoteNavigation ?: return@setOnKeyListener false
+            val step = when (code) {
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> -1
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> 1
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_BUTTON_A -> 0
+                else -> return@setOnKeyListener false
+            }
+            if (event.action == KeyEvent.ACTION_DOWN && (step != 0 || event.repeatCount == 0)) {
+                web.requestFocus()
+                web.evaluateJavascript("$script($step)", null)
+            }
+            true
+        }
+    }
+
     private val scanner = (host as? ActivityResultRegistryOwner)?.activityResultRegistry
         ?.register("browser-qr-" + java.util.UUID.randomUUID(), ScanContract()) { result ->
             if (!browser.isShowing || result.contents == null) return@register
@@ -434,7 +463,18 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         body.addView(action("退出浏览器", true) { sheet.dismiss(); browser.dismiss() },
             LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(12) })
         sheet.setContentView(ScrollView(host).apply { addView(body) })
-        sheet.setOnDismissListener { body.removeView(status); panel = null }
+        if (remote) {
+            sheet.setOnKeyListener { _, code, event ->
+                if (!menuKey(code)) return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) sheet.dismiss()
+                true
+            }
+        }
+        sheet.setOnDismissListener {
+            body.removeView(status)
+            panel = null
+            if (remote && browser.isShowing) web.requestFocus()
+        }
         sheet.setCanceledOnTouchOutside(true)
         sheet.window?.apply {
             setGravity(Gravity.BOTTOM)

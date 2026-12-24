@@ -32,6 +32,24 @@ pub async fn drive_list(
 }
 
 #[tauri::command]
+pub async fn drive_thumbnail(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    directory: String,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        BaiduClient::new()?.thumbnail(&tokens.access_token, &directory, id)
+    })
+    .await
+    .map_err(|_| "读取缩略图中断")?
+    .map(tauri::ipc::Response::new)
+    .map_err(|_| "缩略图暂不可用".to_owned())
+}
+
+#[tauri::command]
 pub async fn drive_delete(
     app: AppHandle,
     auth: State<'_, AuthSession>,

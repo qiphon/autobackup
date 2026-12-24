@@ -86,6 +86,7 @@ class BrowserArgs {
     var resume: Boolean = false
     var desktopViewport: String? = null
     var githubArtifacts: String? = null
+    var remoteNavigation: String? = null
     var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
@@ -101,12 +102,15 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private var driveVideo: DriveVideoDialog? = null
 
+    private fun isTelevision(): Boolean {
+        val mode = host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
+        return mode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            host.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+
     @Command
     fun televisionMode(invoke: Invoke) {
-        val mode = host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
-        val tv = mode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            host.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-        invoke.resolve(JSObject().apply { put("tv", tv) })
+        invoke.resolve(JSObject().apply { put("tv", isTelevision()) })
     }
 
     @Command
@@ -503,6 +507,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             frame.addView(web)
             browserMenu = menu
             menu.attach(addFloatingExit(frame, dialog, "浏览器操作", true))
+            if (isTelevision()) menu.enableRemote()
             dialog.setContentView(frame)
             dialog.setOnDismissListener {
                 if (browserMenu === menu) browserMenu = null
