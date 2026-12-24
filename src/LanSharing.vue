@@ -7,6 +7,7 @@ import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
 import LanChat from "./LanChat.vue";
+import { copyLanText } from "./lanClipboard";
 import { invoke } from "./diagnostics";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
@@ -233,7 +234,7 @@ function send() {
 
 async function copyReceived() {
   try {
-    await navigator.clipboard.writeText(snapshot.value?.clipboard ?? "");
+    await copyLanText(snapshot.value?.clipboard ?? "");
     notice.value = "已复制到本机剪贴板。";
   } catch {
     notice.value = "可选中文字后使用系统菜单复制。";

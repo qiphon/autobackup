@@ -101,6 +101,14 @@ button:disabled, fieldset:disabled { opacity: .52; cursor: not-allowed; }
   button:is([data-variant=primary],.primary,.primary-action,[aria-pressed=true]):enabled:hover { background: var(--primary); filter: brightness(.91); }
 }
 button:enabled:active { filter: brightness(.91); }
+.tv .app-shell :focus {
+  outline: 4px solid var(--ring);
+  outline-offset: 2px;
+  scroll-margin: 12px;
+}
+@media (max-width: 720px) {
+  .tv .app-shell .app-navigation { position: static; margin-bottom: 16px; }
+}
 :focus-visible, .field:focus-within, .filter:focus-within, .import:focus-within {
   outline: 2px solid var(--ring); outline-offset: 2px;
 }

@@ -75,6 +75,11 @@ class BaiduAuthArgs {
 }
 
 @InvokeArg
+class LanCopyArgs {
+    lateinit var text: String
+}
+
+@InvokeArg
 class BrowserArgs {
     var dotColor: String = "#105442"
     var dotSize: Int = 58
@@ -95,6 +100,28 @@ class BrowserArgs {
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private var driveVideo: DriveVideoDialog? = null
+
+    @Command
+    fun televisionMode(invoke: Invoke) {
+        val mode = host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
+        val tv = mode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            host.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        invoke.resolve(JSObject().apply { put("tv", tv) })
+    }
+
+    @Command
+    fun copyLanText(invoke: Invoke) {
+        val text = invoke.parseArgs(LanCopyArgs::class.java).text
+        host.runOnUiThread {
+            try {
+                val clipboard = host.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("AutoBackup", text))
+                invoke.resolve(JSObject())
+            } catch (_: RuntimeException) {
+                invoke.reject("系统剪贴板不可用")
+            }
+        }
+    }
 
     @Command
     fun playDriveVideo(invoke: Invoke) {

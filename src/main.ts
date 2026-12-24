@@ -1,4 +1,5 @@
-import { record } from "./diagnostics";
+import { invoke, record } from "./diagnostics";
+import { enableTvNavigation } from "./tvNavigation";
 import "./theme.css";
 import { createApp } from "vue";
 import { onBackButtonPress } from "@tauri-apps/api/app";
@@ -17,6 +18,9 @@ if (viewer) {
 }
 
 if (!viewer && "__TAURI_INTERNALS__" in window) {
+  void invoke<boolean>("television_mode").catch(() => false).then(tv => {
+    if (tv || /Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
+  });
   const requestExit = () => window.dispatchEvent(new Event("autobackup-exit"));
   void onBackButtonPress(() => {
     if (window.dispatchEvent(new Event("autobackup-back", { cancelable: true }))) requestExit();

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ChevronDown, MessageCircle, Send } from "@lucide/vue";
+import { ChevronDown, Copy, MessageCircle, Send } from "@lucide/vue";
+import { copyLanText } from "./lanClipboard";
 import { nextTick, onMounted, onUnmounted, ref, useId } from "vue";
 import { invoke } from "./diagnostics";
 
@@ -8,6 +9,18 @@ const messages = ref<{mine: boolean; text: string}[]>([]);
 const historyId = useId();
 const expanded = ref(true);
 const unread = ref(false);
+const copyStatus = ref("");
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+async function copyMessage(text: string) {
+  clearTimeout(noticeTimer);
+  try {
+    await copyLanText(text);
+    copyStatus.value = "已复制到本机剪贴板。";
+  } catch {
+    copyStatus.value = "复制失败，请检查系统剪贴板是否可用。";
+  }
+  noticeTimer = setTimeout(() => { copyStatus.value = ""; }, 3000);
+}
 let loaded = false;
 async function toggleHistory() {
   expanded.value = !expanded.value;
@@ -30,7 +43,7 @@ async function refresh(force = false) {
     if (id !== revision) return;
     offline.value = false;
     const el = log.value;
-    const follow = force || !el || el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+    const follow = force || !el || (!el.contains(document.activeElement) && el.scrollHeight - el.scrollTop - el.clientHeight < 32);
     if (loaded && !expanded.value && !unread.value) {
       // The server rolls the history at 100, so the length alone isn't enough.
       const incoming = (list: typeof items) => list.filter(m => !m.mine).map(m => m.text);
@@ -62,7 +75,7 @@ onMounted(() => {
   void refresh();
   timer = setInterval(() => { if (!document.hidden && !sending.value) void refresh(); }, 1200);
 });
-onUnmounted(() => { revision++; clearInterval(timer); });
+onUnmounted(() => { revision++; clearInterval(timer); clearTimeout(noticeTimer); });
 </script>
 <template>
   <section aria-label="局域网消息">
@@ -77,13 +90,16 @@ onUnmounted(() => { revision++; clearInterval(timer); });
       </button>
     </h3>
     <div :id="historyId" v-show="expanded" class="history">
-      <div ref="log" role="log" aria-label="聊天记录" tabindex="0">
+      <div ref="log" role="log" aria-label="聊天记录" :tabindex="messages.length ? -1 : 0">
         <p v-if="!messages.length && !offline" class="empty">{{ loaded ? "暂无消息" : "正在加载…" }}</p>
         <div v-for="(item,i) in messages" :key="i" class="bubble" :class="{mine:item.mine}">
-          <span class="sender">{{ item.mine ? "我" : name }}：</span>{{ item.text }}
+          <span class="content"><span class="sender">{{ item.mine ? "我" : name }}：</span>{{ item.text }}</span>
+          <button type="button" class="copy" :aria-label="'复制第 ' + (i+1) + ' 条消息'" @click="copyMessage(item.text)">
+            <Copy :size="16" aria-hidden="true" />复制
+          </button>
         </div>
       </div>
-      <small>仅保留本次连接最近 100 条消息。双方需使用支持聊天的版本。</small>
+      <small role="status">{{ copyStatus || "仅保留本次连接最近 100 条消息。双方需使用支持聊天的版本。" }}</small>
     </div>
     <form @submit.prevent="send">
       <textarea v-model="draft" aria-label="消息内容" rows="2" placeholder="输入消息" :disabled="sending"
@@ -138,6 +154,9 @@ section {
 }
 .empty { text-align: center; padding: 12px; }
 .bubble {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   justify-self: start;
   max-width: 86%;
   padding: 9px 13px;
@@ -146,6 +165,8 @@ section {
   overflow-wrap: anywhere;
   background: var(--muted);
 }
+.content { min-width: 0; user-select: text; }
+.copy { flex: none; min-height: 40px; padding: 6px 9px; font-size: 13px; }
 .mine {
   justify-self: end;
   border-radius: 14px 14px 4px 14px;

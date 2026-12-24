@@ -27,6 +27,31 @@ mod log_store;
 mod system_log;
 
 #[tauri::command]
+async fn television_mode(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        let result: serde_json::Value = lan_sharing::native(&app, "televisionMode", ()).await?;
+        Ok(result["tv"].as_bool().unwrap_or(false))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn copy_lan_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    if text.is_empty() || text.len() > 65536 {
+        return Err("文字长度无效".into());
+    }
+    let _: serde_json::Value = lan_sharing::native(&app, "copyLanText", serde_json::json!({ "text": text }))
+        .await.map_err(|_| "系统剪贴板不可用")?;
+    Ok(())
+}
+
+#[tauri::command]
 fn supports_file_backup() -> bool {
     cfg!(target_os = "android")
 }
@@ -84,6 +109,9 @@ pub fn run() {
             config_backup::read_cloud_config,
             config_backup::restore_cloud_name,
             supports_file_backup,
+            television_mode,
+            #[cfg(target_os = "android")]
+            copy_lan_text,
             supports_mac_folder_backup,
             #[cfg(target_os = "macos")]
             mac_folder::mac_folder_backup,
