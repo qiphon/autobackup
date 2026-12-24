@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
 import LanSharing from "./LanSharing.vue";
+import LanNavigation from "./LanNavigation.vue";
 import { Clipboard, Download, Radio, Send } from "@lucide/vue";
 import { onMounted, onUnmounted, ref } from "vue";
 
@@ -81,7 +82,7 @@ onUnmounted(() => clearInterval(timer));
 </script>
 
 <template>
-  <main class="transfer">
+  <LanNavigation>
     <header>
       <h1>局域网互传</h1>
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
@@ -90,7 +91,7 @@ onUnmounted(() => clearInterval(timer));
     <LanSharing :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
 
     <div class="transfer-grid">
-      <section aria-labelledby="receive-heading">
+      <section data-lan-section="接收文件" aria-labelledby="receive-heading">
         <Radio :size="23" aria-hidden="true" />
         <h2 id="receive-heading">接收文件</h2>
         <p v-if="!invitation">开启后，把临时链接发给同一网络里的设备。</p>
@@ -108,7 +109,7 @@ onUnmounted(() => clearInterval(timer));
           @click="action(async () => { invitation = await invoke<string>('lan_start'); })">开启接收</button>
       </section>
 
-      <section aria-labelledby="send-heading">
+      <section data-lan-section="发送文件" aria-labelledby="send-heading">
         <Send :size="23" aria-hidden="true" />
         <h2 id="send-heading">发送文件</h2>
         <p>粘贴接收设备的链接，在浏览器选择要发送的文件。</p>
@@ -122,7 +123,7 @@ onUnmounted(() => clearInterval(timer));
 
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-    <section class="history" aria-labelledby="history-heading">
+    <section data-lan-section="传输记录" class="history" aria-labelledby="history-heading">
       <h2 id="history-heading">传输记录</h2>
       <p v-if="!records.length">成功接收的文件会显示在这里。</p>
       <ul v-else>
@@ -138,11 +139,11 @@ onUnmounted(() => clearInterval(timer));
         </li>
       </ul>
     </section>
-  </main>
+  </LanNavigation>
 </template>
 
 <style scoped>
-.history strong, .transfer > [role=status] { overflow-wrap: anywhere; }
+.history strong, [role=status] { overflow-wrap: anywhere; }
 header p, section p { margin-top: 6px; }
 .transfer-grid { display: grid; gap: 16px; grid-template-columns: repeat(2,minmax(0,1fr)); }
 .transfer-grid section, form { display: flex; flex-direction: column; gap: 10px; }

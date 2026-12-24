@@ -78,9 +78,9 @@ onMounted(() => {
 onUnmounted(() => { revision++; clearInterval(timer); clearTimeout(noticeTimer); });
 </script>
 <template>
-  <section aria-label="局域网消息">
+  <section aria-label="局域网消息" data-lan-section="聊天记录">
     <h3>
-      <button type="button" class="toggle" :aria-expanded="expanded" :aria-controls="historyId"
+      <button type="button" class="toggle" data-expand-chat :aria-expanded="expanded" :aria-controls="historyId"
         @click="toggleHistory">
         <MessageCircle :size="18" aria-hidden="true" />
         <span class="peer" :title="name">{{ name }}</span>

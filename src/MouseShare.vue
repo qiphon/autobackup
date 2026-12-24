@@ -297,7 +297,7 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享">
+  <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享" data-lan-section="键鼠共享">
     <h3><MousePointer2 :size="18"/>鼠标共享</h3>
     <WindowsAdmin v-if="platform === 'windows'" />
     <label class="sharing-option"><input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />双向同步文字剪贴板</label>

@@ -253,7 +253,7 @@ onUnmounted(() => clearInterval(timer));
 </script>
 
 <template>
-  <section class="sharing" aria-labelledby="nearby-heading">
+  <section class="sharing" data-lan-section="共享设置" aria-labelledby="nearby-heading">
     <header class="sharing-head">
       <h2 id="nearby-heading">附近设备与共享</h2>
       <span role="status">{{ snapshot?.enabled ? "共享开启" : "共享关闭" }}</span>
@@ -289,7 +289,7 @@ onUnmounted(() => clearInterval(timer));
     </div>
     <p v-if="waitingFor" role="status">等待 {{ waitingFor }} 确认，请对方打开局域网互传页面（45 秒内有效）。</p>
     <template v-if="snapshot?.known?.length">
-      <h3>曾连接的设备</h3>
+      <h3 data-lan-section="曾连接的设备">曾连接的设备</h3>
       <small>共享开启时，下次启动会自动查找。可请求对方确认，也可使用配对码。</small>
       <ul class="history">
         <li v-for="item in snapshot.known" :key="item.ip + '/' + item.name">
@@ -311,7 +311,7 @@ onUnmounted(() => clearInterval(timer));
         <strong>本机地址</strong><code>{{ snapshot.address }}</code>
       </div>
       <BrowserCast v-if="snapshot.browser_cast" :key="snapshot.browser_cast" :source="snapshot.browser_cast" />
-      <details v-if="browserUrl" class="browser-room">
+      <details v-if="browserUrl" class="browser-room" data-lan-section="浏览器互传">
         <summary>浏览器互传与投屏 · {{ snapshot.browser_entries?.length || 0 }} 条记录</summary>
         <div class="qr">
           <QrcodeSvg :value="browserUrl" :size="212" :margin="4" role="img" aria-label="浏览器互传二维码" />
@@ -335,7 +335,7 @@ onUnmounted(() => clearInterval(timer));
         </form>
       </details>
       <small>只需一端发起连接，输入另一端显示的配对码。成功后自动换码，请勿公开。</small>
-      <output class="pair-code" aria-label="本机配对码">{{ snapshot.pin }}</output>
+      <output class="pair-code" data-lan-section="设备配对" aria-label="本机配对码">{{ snapshot.pin }}</output>
       <div class="controls connect-actions">
         <button v-if="snapshot.address" type="button" :aria-expanded="qrVisible" @click="qrVisible = !qrVisible">
           <QrCode :size="17" aria-hidden="true"/>{{ qrVisible ? "收起二维码" : "出示二维码" }}
@@ -352,7 +352,7 @@ onUnmounted(() => clearInterval(timer));
           role="img" aria-label="本机一次性配对二维码" />
         <small>请在另一台手机的「局域网互传」中扫码连接。</small>
       </div>
-      <h3>附近设备</h3>
+      <h3 data-lan-section="附近设备">附近设备</h3>
       <p v-if="!snapshot.devices.length">跨网段请扫码或手动输入对方地址和端口。两端需开启共享，且网段间允许双向访问。</p>
       <ul v-else>
         <li v-for="entry in snapshot.devices" :key="`${entry.ip}:${entry.port}`">
@@ -378,7 +378,7 @@ onUnmounted(() => clearInterval(timer));
         </div>
       </form>
       <p v-if="problem && (manual || device)" class="error" role="alert">{{ problem }}</p>
-      <h3>已连接</h3>
+      <h3 data-lan-section="已连接">已连接</h3>
       <p v-if="!snapshot.connections.length">完成配对后可以双向共享。</p>
       <ul v-else>
         <li v-for="connection in snapshot.connections" :key="connection.link">
@@ -396,7 +396,7 @@ onUnmounted(() => clearInterval(timer));
       <LanChat v-if="peer" :key="peer.link" :link="peer.link" :name="peer.name" />
       <MouseShare v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
-      <div v-if="peer" class="paired">
+      <div v-if="peer" class="paired" data-lan-section="文件与文字">
         <h3>发送给 {{ peer.name }}</h3>
         <div class="controls">
           <button type="button" :disabled="busy" @click="files(true)">共享图片</button>
@@ -408,7 +408,7 @@ onUnmounted(() => clearInterval(timer));
           <button class="primary" :disabled="busy">发送文字</button>
         </form>
       </div>
-      <div v-if="snapshot.clipboard !== null" class="paired">
+      <div v-if="snapshot.clipboard !== null" class="paired" data-lan-section="剪贴板">
         <h3>收到的剪贴板文字</h3>
         <textarea :value="snapshot.clipboard" readonly rows="3" aria-label="收到的剪贴板文字"></textarea>
         <button type="button" @click="copyReceived">复制到剪贴板</button>

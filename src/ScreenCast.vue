@@ -225,7 +225,7 @@ onUnmounted(() => {
     :style="{ '--columns': Math.max(1, Math.ceil(Math.sqrt(frames.length))) }">
     <img v-for="[link, view] in frames" :key="link" :src="view.image" :alt="view.name + ' 的屏幕'" />
   </div>
-  <section v-else class="casting" aria-label="局域网投屏">
+  <section v-else class="casting" aria-label="局域网投屏" data-lan-section="屏幕投送">
     <h3><ScreenShare :size="18" /> 屏幕投送</h3>
     <label>发送画质（长边上限）
       <select v-model.number="quality" :disabled="pending || (!!sending && ['android', 'ios'].includes(platform))">
