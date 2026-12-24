@@ -57,7 +57,8 @@ it("requires explicit permission and revokes on disconnect", async () => {
   invoke.mockResolvedValueOnce("windows").mockResolvedValue(true);
   wrapper = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(invoke.mock.calls).toEqual([["screen_platform"], ["windows_admin_status"]]);
+  expect(wrapper.text()).toContain("当前以管理员身份运行");
   await wrapper.get("section > button").trigger("click");
   expect(invoke).toHaveBeenCalledWith("mouse_allow",{link:"paired"});
   await wrapper.setProps({peers:[]});

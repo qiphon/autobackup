@@ -6,6 +6,7 @@ import { invoke } from "./diagnostics";
 import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
 
 import { useSharedInput } from "./sharedInput";
+import WindowsAdmin from "./WindowsAdmin.vue";
 
 type Peer = { name: string; link: string };
 const props = defineProps<{ peers: Peer[] }>();
@@ -286,6 +287,7 @@ onUnmounted(() => {
 <template>
   <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享">
     <h3><MousePointer2 :size="18"/>鼠标共享</h3>
+    <WindowsAdmin v-if="platform === 'windows'" />
     <label class="sharing-option"><input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />双向同步文字剪贴板</label>
     <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
     <p v-if="clipError" role="alert">{{ clipError }}</p>

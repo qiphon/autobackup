@@ -25,6 +25,28 @@ mod permissions;
 mod update;
 mod log_store;
 mod system_log;
+#[cfg(windows)]
+mod windows_admin;
+
+#[tauri::command]
+fn windows_admin_status() -> Option<bool> {
+    #[cfg(windows)]
+    return Some(windows_admin::is_admin());
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn restart_as_admin(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅允许从主窗口重启。".into());
+    }
+    let owner = window.hwnd().map_err(|_| "无法获取主窗口。")?;
+    windows_admin::restart(owner.0)?;
+    app.exit(0);
+    Ok(())
+}
 
 #[tauri::command]
 async fn television_mode(app: tauri::AppHandle) -> Result<bool, String> {
@@ -89,6 +111,9 @@ pub fn run() {
         .manage(cast::Cast::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
+            windows_admin_status,
+            #[cfg(windows)]
+            restart_as_admin,
             system_log::write_system_log,
             system_log::read_system_log,
             baidu_auth::baidu_auth_status,

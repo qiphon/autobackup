@@ -6,6 +6,7 @@ import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
 import TvStartup from "./TvStartup.vue";
+import WindowsAdmin from "./WindowsAdmin.vue";
 import Drive from "./Drive.vue";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
@@ -473,6 +474,7 @@ onUnmounted(() => {
       </section>
     </main>
     <TvStartup v-if="settingsOpen" />
+    <WindowsAdmin v-if="settingsOpen" class="card home-settings" />
     <section v-if="settingsOpen" class="card home-settings" aria-labelledby="home-title">
       <h2 id="home-title">浏览器首页</h2>
       <form class="auth-form" @submit.prevent="saveHome(homeDraft)">
