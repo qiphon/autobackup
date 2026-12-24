@@ -21,10 +21,14 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private let downloads: Channel
     private let web: WKWebView
 
-    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?) {
+    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?, githubArtifacts: String?) {
         self.address = address
         self.downloads = downloads
         let config = WKWebViewConfiguration()
+        if let script = githubArtifacts {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         if let script = desktopViewport {
             config.defaultWebpagePreferences.preferredContentMode = .desktop
             config.ignoresViewportScaleLimits = true
@@ -231,6 +235,14 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             return
         }
         guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel)
+            return
+        }
+        if scheme == "https", action.targetFrame?.isMainFrame == true,
+           action.navigationType == .linkActivated, action.request.httpMethod == "GET",
+           let url = action.request.url, url.host == "github.com" || url.host == "nightly.link",
+           url.fragment?.hasPrefix("ab-sha256=") == true {
+            enqueue(url, name: nil)
             decisionHandler(.cancel)
             return
         }

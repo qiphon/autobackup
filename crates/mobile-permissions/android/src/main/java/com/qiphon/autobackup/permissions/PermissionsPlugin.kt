@@ -80,6 +80,7 @@ class BrowserArgs {
     var dotSize: Int = 58
     var resume: Boolean = false
     var desktopViewport: String? = null
+    var githubArtifacts: String? = null
     var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
@@ -442,6 +443,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             web.webViewClient = object : WebViewClient() {
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     fallback?.let { view.evaluateJavascript(it, null) }
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (url.startsWith("https://github.com/")) {
+                        args.githubArtifacts?.let { view.evaluateJavascript(it, null) }
+                    }
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {

@@ -63,6 +63,77 @@ fn progress_counts_written_bytes_across_parts() {
 const WORKERS: u64 = 4;
 const RANGE_THRESHOLD: u64 = 2;
 
+pub(crate) fn action_archive(url: &Url) -> bool {
+    if url.scheme() != "https" || url.port().is_some() || !allowed_url(url) {
+        return false;
+    }
+    let numeric = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
+    let parts = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    match (url.host_str(), parts.as_slice()) {
+        (Some("github.com"), [_, _, "actions", "runs", run, "artifacts", id]) => {
+            numeric(run) && numeric(id)
+        }
+        (Some("nightly.link"), [_, _, "actions", "artifacts", zip]) => {
+            zip.strip_suffix(".zip").is_some_and(numeric)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn archive_name(url: &Url) -> Option<String> {
+    if !action_archive(url) {
+        return None;
+    }
+    let (_, name) = url
+        .fragment()?
+        .strip_prefix("ab-sha256=")?
+        .split_once("&name=")?;
+    let decoded = percent_encoding::percent_decode_str(name)
+        .decode_utf8()
+        .ok()?;
+    decoded.ends_with(".zip").then(|| filename(&decoded))
+}
+
+fn verify_archive(
+    file: &mut File,
+    digest: Option<&str>,
+    signal: &tokio::sync::watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    use sha2::{Digest, Sha256};
+    let error = "无法读取 Actions 产物。";
+    file.rewind().map_err(|_| error)?;
+    let mut buffer = [0; 65536];
+    let mut hash = Sha256::new();
+    let mut first = true;
+    loop {
+        if *signal.borrow() {
+            return Err("下载已中断。");
+        }
+        let n = file.read(&mut buffer).map_err(|_| error)?;
+        if first
+            && !buffer[..n].starts_with(b"PK\x03\x04")
+            && !buffer[..n].starts_with(b"PK\x05\x06")
+        {
+            return Err("未收到 Actions ZIP 文件，请检查登录状态或产物是否已过期。");
+        }
+        first = false;
+        if n == 0 || digest.is_none() {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    if let Some(expected) = digest
+        && !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected)
+    {
+        return Err("Actions 产物 SHA-256 校验失败，请重新下载。");
+    }
+    file.rewind().map_err(|_| error)
+}
+
 fn github_asset(url: &Url) -> bool {
     url.scheme() == "https"
         && matches!(
@@ -216,7 +287,7 @@ impl Transfer {
         {
             request = request.header(COOKIE, cookie);
         }
-        if release_link(target) {
+        if release_link(target) || action_archive(target) {
             request = request.header(reqwest::header::CACHE_CONTROL, "no-cache");
         }
         if let Some(user_agent) = &self.user_agent {
@@ -320,6 +391,18 @@ pub(crate) fn download(
     if !allowed_url(&url) {
         return Err("仅支持有效的 HTTP 或 HTTPS 下载链接。");
     }
+    let archive = action_archive(&url);
+    let mut url = url;
+    let digest = if archive {
+        let hash = url
+            .fragment()
+            .and_then(|v| v.strip_prefix("ab-sha256="))
+            .map(|value| value.split('&').next().unwrap_or_default().to_owned());
+        url.set_fragment(None);
+        hash
+    } else {
+        None
+    };
     let client = fresh_client()?;
     let mut transfer = Transfer {
         client,
@@ -355,8 +438,8 @@ pub(crate) fn download(
         if attempt < 2
             && (matches!(status, 408 | 500 | 502 | 503 | 504)
                 || (matches!(status, 403 | 618)
-                    && release_link(&transfer.url)
-                    && github_asset(response.url())))
+                    && ((release_link(&transfer.url) && github_asset(response.url()))
+                        || (archive && response.url().host_str() != transfer.url.host_str()))))
         {
             continue;
         }
@@ -374,7 +457,12 @@ pub(crate) fn download(
             report,
             attempt == 0,
         )? {
-            Some(saved) => return Ok(saved),
+            Some((mut file, name)) => {
+                if archive {
+                    verify_archive(file.as_file_mut(), digest.as_deref(), &transfer.signal)?;
+                }
+                return Ok((file, name));
+            }
             None if *transfer.signal.borrow() => return Err("下载已中断。"),
             None => continue,
         }
@@ -443,7 +531,7 @@ fn save_response(
             length.filter(|length| *length >= RANGE_THRESHOLD),
             strong_etag(&response),
         ) {
-        let asset = github_asset(response.url());
+        let asset = github_asset(response.url()) || action_archive(&transfer.url);
         let source = if asset {
             response.url().clone()
         } else {
@@ -494,6 +582,40 @@ fn save_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actions_archive_identity_and_validation() {
+        use sha2::{Digest, Sha256};
+        let bytes = b"PK\x03\x04example";
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        for base in [
+            "https://github.com/o/r/actions/runs/10/artifacts/22",
+            "https://nightly.link/o/r/actions/artifacts/22.zip",
+        ] {
+            let url =
+                Url::parse(&format!("{base}#ab-sha256={hash}&name=Android%20debug.zip")).unwrap();
+            assert_eq!(archive_name(&url).as_deref(), Some("Android debug.zip"));
+        }
+        for base in [
+            "https://github.com.invalid/o/r/actions/runs/10/artifacts/22",
+            "https://github.com/o/r/actions/runs/10",
+            "https://nightly.link/o/r/actions/artifacts/no.zip",
+        ] {
+            assert!(!action_archive(&Url::parse(base).unwrap()));
+        }
+        let (stop, signal) = tokio::sync::watch::channel(false);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        verify_archive(&mut file, Some(&hash), &signal).unwrap();
+        assert!(verify_archive(&mut file, Some(&"a".repeat(64)), &signal).is_err());
+        file.rewind().unwrap();
+        file.write_all(b"<html>login").unwrap();
+        assert!(verify_archive(&mut file, None, &signal).is_err());
+        stop.send(true).unwrap();
+        assert_eq!(
+            verify_archive(&mut file, None, &signal),
+            Err("下载已中断。")
+        );
+    }
 
     #[test]
     fn release_workers_use_signed_url_without_forwarding_login() {

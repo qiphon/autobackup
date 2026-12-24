@@ -13,6 +13,16 @@ fun main() {
     }
     check(directDownloadName("https://example.org/linux.torrent?x=1") == "linux.torrent")
     val release = "https://github.com/qiphon/autobackup/releases/"
+    val artifact = "https://github.com/qiphon/autobackup/actions/runs/123/artifacts/456"
+    val mirror = "https://nightly.link/qiphon/autobackup/actions/artifacts/456.zip"
+    val fragment = "#ab-sha256=" + "a".repeat(64) + "&name=Android%20debug.zip"
+    check(directDownloadName(artifact) == "artifact-456.zip")
+    check(directDownloadName(artifact + fragment) == "Android debug.zip")
+    check(directDownloadName(mirror + fragment) == "Android debug.zip")
+    check(directDownloadName(artifact + fragment + "%2Ffoo.zip") == "artifact-456.zip")
+    check(directDownloadName(artifact, false) == null)
+    check(directDownloadName(artifact, true, "POST") == null)
+    check(directDownloadName(artifact.replace("github.com", "github.com.invalid")) == null)
     check(directDownloadName(release + "download/v1/SHA256SUMS") == "SHA256SUMS")
     check(directDownloadName(release + "latest/download/AutoBackup.AppImage?x=1") == "AutoBackup.AppImage")
     check(directDownloadName(release + "tag/v1") == null)

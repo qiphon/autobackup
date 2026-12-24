@@ -21,6 +21,7 @@ private struct BrowserArgs: Decodable {
     let dotSize: Int
     let resume: Bool
     let desktopViewport: String?
+    let githubArtifacts: String?
     let userAgent: String?
     let url: URL
     let downloads: Channel
@@ -217,7 +218,8 @@ final class PermissionsPlugin: Plugin {
                     browser = paused
                 } else {
                     browser = BrowserViewController(address: args.url, downloads: args.downloads,
-                                                    userAgent: args.userAgent, desktopViewport: args.desktopViewport)
+                                                    userAgent: args.userAgent, desktopViewport: args.desktopViewport,
+                                                    githubArtifacts: args.githubArtifacts)
                 }
                 self.pausedBrowser = nil
                 browser.dotColor = args.dotColor

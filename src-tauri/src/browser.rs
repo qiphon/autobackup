@@ -122,6 +122,7 @@ fn queue_download(
     user_agent: Option<String>,
 ) {
     let records = Arc::clone(&app.state::<BrowserDownloads>().records);
+    let name = crate::browser_download::archive_name(&url).or(name);
     let request = Arc::new(DownloadRequest { url: url.clone(), name: name.clone(), cookie, user_agent });
     let (cancel, signal) = tokio::sync::watch::channel(false);
     let id = Uuid::new_v4().to_string();
@@ -415,6 +416,7 @@ pub async fn open_browser(
                 serde_json::json!({
                     "dotColor": color, "dotSize": size, "resume": resume,
                     "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
+                    "githubArtifacts": include_str!("github-artifacts.js"),
                     "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
                 }),
             )
@@ -446,6 +448,7 @@ pub async fn open_browser(
             return Ok(());
         }
         let owner = app.clone();
+        let archive_agent = user_agent.clone();
         let mut builder = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::External(url));
         if let Some(agent) = &user_agent {
             builder = builder.user_agent(agent);
@@ -458,11 +461,35 @@ pub async fn open_browser(
                 .replace("__DOT_COLOR__", color).replace("__DOT_SIZE__", &size.to_string()))
             .on_page_load(move |window, payload| {
                 if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && payload.url().host_str() == Some("github.com") {
+                    let _ = window.eval(include_str!("github-artifacts.js"));
+                }
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                     && let Ok(script) = dot_script.lock() {
                     let _ = window.eval(script.as_str());
                 }
             })
             .on_navigation(move |url| {
+                if crate::browser_download::archive_name(url).is_some() {
+                    let app = owner.clone();
+                    let id = label.clone();
+                    let target = url.clone();
+                    let agent = archive_agent.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let Some(browser) = app.get_webview_window(&id) else { return };
+                        if !browser.url().is_ok_and(|page| page.scheme() == "https" && page.host_str() == Some("github.com")) {
+                            return;
+                        }
+                        let cookie = if target.host_str() == Some("github.com") {
+                            browser.cookies_for_url(target.clone()).ok().map(|cookies| {
+                                cookies.iter().map(|c| format!("{}={}", c.name(), c.value()))
+                                    .collect::<Vec<_>>().join("; ")
+                            }).filter(|value| !value.is_empty())
+                        } else { None };
+                        queue_download(app, target, None, cookie, agent);
+                    });
+                    return false;
+                }
                 if url.scheme() == "magnet" {
                     let app = owner.clone();
                     let link = url.clone();

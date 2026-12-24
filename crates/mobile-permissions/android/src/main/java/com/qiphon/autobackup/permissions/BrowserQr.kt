@@ -19,6 +19,17 @@ internal fun directDownloadName(address: String, mainFrame: Boolean = true, meth
     if (!mainFrame || !method.equals("GET", ignoreCase = true)) return null
     val url = browserQrAddress(address) ?: return null
     val uri = URI(url)
+    if (uri.scheme == "https" && uri.port in setOf(-1, 443)) {
+        val direct = uri.host.equals("github.com", true) &&
+            Regex("""/[\w.-]+/[\w.-]+/actions/runs/\d+/artifacts/\d+""").matches(uri.rawPath)
+        val mirror = uri.host.equals("nightly.link", true) &&
+            Regex("""/[\w.-]+/[\w.-]+/actions/artifacts/\d+\.zip""").matches(uri.rawPath)
+        if (direct || mirror) {
+            val label = uri.fragment?.substringAfter("&name=", "")
+            if (label != null && label.endsWith(".zip") && label.none { it == '/' || it == '\\' || it.isISOControl() }) return label
+            if (direct) return "artifact-${uri.rawPath.substringAfterLast('/')}.zip"
+        }
+    }
     val segment = uri.rawPath.substringAfterLast('/')
     val name = URI("https://download.invalid/$segment").path.removePrefix("/")
     if (name.isBlank() || name.any { it == '/' || it == '\\' || it.isISOControl() }) return null
