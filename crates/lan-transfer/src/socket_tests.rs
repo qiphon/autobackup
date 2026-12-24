@@ -460,3 +460,166 @@ async fn simultaneous_uploads_have_independent_targets_and_cancellation() {
     let (path, _) = received_file(&dir, &rows[0].id).await.unwrap();
     assert_eq!(fs::read(path).await.unwrap(), b"y");
 }
+
+async fn approve_auto(
+    sender: &Arc<sharing::Sharing>,
+    receiver: &Arc<sharing::Sharing>,
+    peer: Device,
+    enable: bool,
+) -> bool {
+    let decide = async {
+        loop {
+            if let Some(invite) = receiver.invitation().await {
+                assert!(invite.auto_pair);
+                receiver.answer_with(&invite.id, true, enable).await.unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (result, answer) = tokio::join!(
+        sender.connect_preference(peer, None, true),
+        timeout(Duration::from_secs(3), decide)
+    );
+    answer.unwrap();
+    result.unwrap()
+}
+
+#[tokio::test]
+async fn automatic_pairing_requires_mutual_consent_and_renews_both_sessions_after_restart() {
+    let fixture = Fixture::new();
+    let alice = fixture.0.join("alice.json");
+    let bob = fixture.0.join("bob.json");
+    let old_link;
+    let old_key;
+    {
+        let (left, _) = fixture.device(2).await;
+        let (right, b) = fixture.device(3).await;
+        let a_side = left.sharing.as_ref().unwrap();
+        let b_side = right.sharing.as_ref().unwrap();
+        a_side.set_trust_file(alice.clone());
+        b_side.set_trust_file(bob.clone());
+        // Accepting just this connection must not enroll either device.
+        assert!(!approve_auto(a_side, b_side, b.clone(), false).await);
+        assert!(!alice.exists() && !bob.exists());
+        assert!(approve_auto(a_side, b_side, b.clone(), true).await);
+        old_link = a_side.connections().await[0].link.clone();
+        old_key = a_side.screen_key(&old_link).await.unwrap();
+        for file in [&alice, &bob] {
+            let data = std::fs::read_to_string(file).unwrap();
+            assert!(!data.contains("http://") && !data.contains(old_link.rsplit('/').next().unwrap()));
+            assert_eq!(sharing::trust::enabled(file).unwrap().len(), 1);
+        }
+    }
+
+    // Both servers restart. Move the receiver to a different address and
+    // advertise the previous name. Its name alone must never authorize it.
+    let (left, _) = fixture.device(2).await;
+    let (right, mut b) = fixture.device(4).await;
+    let a_side = left.sharing.as_ref().unwrap();
+    let b_side = right.sharing.as_ref().unwrap();
+    a_side.set_trust_file(alice.clone());
+    b.name = "设备3".into();
+    b_side.set_trust_file(fixture.0.join("untrusted.json"));
+    a_side.reconnect_saved(&[b.clone()]).await;
+    assert!(a_side.connections().await.is_empty());
+    assert!(b_side.invitation().await.is_none());
+    assert!(b_side.connections().await.is_empty());
+    drop(right);
+
+    let (trusted, mut moved) = fixture.device(4).await;
+    moved.name = "设备3".into();
+    let remote = trusted.sharing.as_ref().unwrap();
+    remote.set_trust_file(bob.clone());
+    let pin = remote.pin().await;
+    a_side.reconnect_saved(&[moved.clone()]).await;
+    assert_eq!(remote.pin().await, pin);
+    assert!(remote.invitation().await.is_none());
+    assert_eq!(remote.connections().await.len(), 1);
+    let link = a_side.connections().await[0].link.clone();
+    assert_ne!(old_link, link);
+    assert_ne!(old_key, a_side.screen_key(&link).await.unwrap());
+    assert_eq!(sharing::trust::enabled(&alice).unwrap()[0].ip, moved.ip);
+    let back = remote.connections().await[0].link.clone();
+    assert_eq!(a_side.screen_key(&link).await.unwrap(), remote.screen_key(&back).await.unwrap());
+    a_side.send_message(&link, "自动重连".into()).await.unwrap();
+    assert_eq!(remote.messages(&back).await[0].text, "自动重连");
+    a_side.reconnect_saved(&[]).await;
+    assert_eq!(a_side.connections().await[0].link, link);
+    remote.disconnect(&back).await.unwrap();
+    a_side.reconnect_saved(&[moved]).await;
+    assert!(a_side.connections().await.is_empty());
+    assert!(remote.connections().await.is_empty());
+}
+
+#[tokio::test]
+async fn revoking_either_local_grant_blocks_future_automatic_pairing() {
+    let fixture = Fixture::new();
+    let alice = fixture.0.join("a.json");
+    let bob = fixture.0.join("b.json");
+    {
+        let (left, _) = fixture.device(2).await;
+        let (right, b) = fixture.device(3).await;
+        let sender = left.sharing.as_ref().unwrap();
+        let receiver = right.sharing.as_ref().unwrap();
+        sender.set_trust_file(alice.clone());
+        receiver.set_trust_file(bob.clone());
+        assert!(approve_auto(sender, receiver, b, true).await);
+    }
+    let (left, a) = fixture.device(2).await;
+    let (right, b) = fixture.device(3).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    sender.set_trust_file(alice.clone());
+    receiver.set_trust_file(bob.clone());
+    sharing::trust::forget(&bob, &a.name, a.ip).unwrap();
+    sender.reconnect_saved(&[b.clone()]).await;
+    assert!(receiver.connections().await.is_empty());
+    assert!(receiver.invitation().await.is_none());
+    sharing::trust::forget(&alice, &b.name, b.ip).unwrap();
+    assert!(sharing::trust::enabled(&alice).unwrap().is_empty());
+    // Both peers still support the original PIN flow.
+    sender.connect(b, receiver.pin().await).await.unwrap();
+    assert!(sharing::trust::enabled(&alice).unwrap().is_empty());
+    assert!(sharing::trust::enabled(&bob).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_slow_peer_does_not_block_another_trusted_device() {
+    let fixture = Fixture::new();
+    let store = |id: u8| fixture.0.join(format!("device-{id}.json"));
+    {
+        let (left, _) = fixture.device(2).await;
+        let initiator = left.sharing.as_ref().unwrap();
+        initiator.set_trust_file(store(2));
+        for id in [3, 4] {
+            let (session, endpoint) = fixture.device(id).await;
+            let remote = session.sharing.as_ref().unwrap();
+            remote.set_trust_file(store(id));
+            assert!(approve_auto(initiator, remote, endpoint, true).await);
+        }
+    }
+    let (left, _) = fixture.device(2).await;
+    let (right, online) = fixture.device(3).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    sender.set_trust_file(store(2));
+    receiver.set_trust_file(store(3));
+    // This listener accepts TCP but never answers. It is the most recent peer.
+    let slow = TcpListener::bind(("127.77.4.4", 0)).await.unwrap();
+    let stalled = Device { name:"设备4".into(), ip:Ipv4Addr::new(127,77,4,4), port:slow.local_addr().unwrap().port() };
+    let candidates = [stalled, online];
+    let connect = sender.reconnect_saved(&candidates);
+    tokio::pin!(connect);
+    tokio::select! {
+        _ = &mut connect => panic!("slow connection unexpectedly finished"),
+        result = timeout(Duration::from_secs(2), async {
+            while sender.connections().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => result.unwrap(),
+    }
+    assert_eq!(sender.connections().await[0].name, "设备3");
+    assert!(receiver.invitation().await.is_none());
+    assert_eq!(receiver.connections().await.len(), 1);
+}

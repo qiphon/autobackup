@@ -246,8 +246,14 @@ fn window_offset(global: f64, origin: i32, scale: f64) -> i32 {
     (global / scale - origin as f64).round() as i32
 }
 
-fn movement(global: f64, origin: i32, center: i32, scale: f64) -> f64 {
-    global - (origin as f64 + center as f64) * scale
+// A warp can land on a different physical pixel than requested (notably
+// macOS fractional scaling and the conversion between Cocoa and Quartz).
+// Use two actual global samples. Never integrate the warp error as input.
+#[derive(Default)]
+pub struct CursorAnchor(Mutex<Option<[f64; 2]>>);
+
+fn movement(current: [f64; 2], anchor: [f64; 2]) -> [f64; 2] {
+    [current[0] - anchor[0], current[1] - anchor[1]]
 }
 
 #[cfg(test)]
@@ -258,9 +264,22 @@ mod coordinates {
     fn mixed_scale_warp_has_no_phantom_motion() {
         for k in [0.5, 1.0, 1.5, 2.0] {
             let center = -1200.0 * k;
-            assert_eq!(movement(center, -1600, 400, k), 0.0);
-            assert_eq!(movement(center + 10.0, -1600, 400, k), 10.0);
+            let actual = [center, center - 0.5];
+            assert_eq!(movement(actual, actual), [0.0, 0.0]);
+            assert_eq!(movement([center + 10.0, center - 0.5], actual), [10.0, 0.0]);
             assert_eq!(window_offset(center, -1600, k), 400);
+        }
+    }
+
+    #[test]
+    fn many_idle_samples_never_accumulate_warp_bias_or_swallow_one_pixel() {
+        for bias in [-22.0, -1.0, -0.5, 0.25, 1.0] {
+            let landing = [-640.0, 480.0 + bias];
+            let total: f64 = (0..1000).map(|_| movement(landing, landing)[1]).sum();
+            assert_eq!(total, 0.0);
+            for dy in [-1.0, 1.0] {
+                assert_eq!(movement([landing[0], landing[1] + dy], landing), [0.0, dy]);
+            }
         }
     }
 
@@ -274,6 +293,7 @@ mod coordinates {
 #[tauri::command]
 pub async fn mouse_position(
     window: WebviewWindow,
+    anchor: State<'_, CursorAnchor>,
     mode: String,
     target: Option<[f64; 2]>,
 ) -> Result<Sample, String> {
@@ -312,6 +332,18 @@ pub async fn mouse_position(
     } else if !window.is_focused().map_err(fail)? {
         return Err("窗口已失去焦点".into());
     }
+    let mut last = anchor.0.lock().map_err(|_| "鼠标定位不可用")?;
+    let delta = if mode == "move" {
+        let previous = (*last).ok_or("请重新进入跨屏控制")?;
+        movement([p.x, p.y], previous)
+    } else {
+        [0.0, 0.0]
+    };
+    sample.x = delta[0];
+    sample.y = delta[1];
+    if mode == "move" && delta == [0.0, 0.0] {
+        return Ok(sample);
+    }
     let k = ratio(scale, window.scale_factor().map_err(fail)?);
     let origin = window.inner_position().map_err(fail)?;
     let size = window.inner_size().map_err(fail)?;
@@ -324,9 +356,12 @@ pub async fn mouse_position(
         }
         _ => return Err("鼠标操作无效".into()),
     };
+    *last = None;
     window.set_cursor_position(destination).map_err(fail)?;
-    sample.x = movement(p.x, origin.x, center.x, k);
-    sample.y = movement(p.y, origin.y, center.y, k);
+    if mode != "return" {
+        let actual = window.cursor_position().map_err(fail)?;
+        *last = Some([actual.x, actual.y]);
+    }
     Ok(sample)
 }
 

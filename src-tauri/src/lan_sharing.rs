@@ -9,7 +9,13 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
+struct Reconnector(tokio::task::JoinHandle<()>);
+impl Drop for Reconnector {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 struct Active {
+    _reconnector: Reconnector,
     automatic: bool,
     session: Session,
     ip: std::net::Ipv4Addr,
@@ -39,6 +45,7 @@ pub struct Snapshot {
     reconnecting: Vec<String>,
     devices: Vec<Device>,
     known: Vec<known_devices::Known>,
+    auto_paired: Vec<Device>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
     error: Option<String>,
@@ -137,6 +144,7 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
     let ip = interface.ip;
     let sharing = session.sharing.as_ref().ok_or("共享未开启")?;
     let file = known_devices::path(app)?;
+    sharing.set_trust_file(known_devices::trust_path(app)?);
     sharing.on_pair(move |peer| {
         let _ = known_devices::remember(file.clone(), peer);
     });
@@ -163,7 +171,26 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
     if let Some(beacon) = &beacon {
         beacon.set_known(known_devices::saved(app)?.into_iter().map(|d| d.ip).filter(|i| *i!=ip).collect());
     }
+    let host = app.clone();
+    let reconnect = std::sync::Arc::clone(sharing);
+    let worker = tokio::spawn(async move {
+        // This belongs to the native sharing session, not the LAN page.
+        // Never hold the session lock during network requests.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        loop {
+            let devices = {
+                let state = host.state::<Nearby>();
+                let slot = state.0.lock().await;
+                let Some(active) = slot.as_ref() else { break };
+                let (devices, _) = discover(&host, active).await;
+                devices
+            };
+            reconnect.reconnect_saved(&devices).await;
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        }
+    });
     Ok(Active {
+        _reconnector: Reconnector(worker),
         automatic,
         ip,
         beacon,
@@ -194,22 +221,7 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     saved
 }
 
-#[tauri::command]
-pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
-    let name = saved_name(&app)?;
-    let known = known_devices::saved(&app)?;
-    let interfaces = network::interfaces();
-    let state = app.state::<Nearby>();
-    let lock = state.0.lock().await;
-    let Some(active) = lock.as_ref() else {
-        return Ok(Snapshot {
-            name,
-            interfaces,
-            known,
-            ..Snapshot::default()
-        });
-    };
-    let sharing = active.session.sharing.as_ref().ok_or("共享尚未开启。")?;
+async fn discover(_app: &AppHandle, active: &Active) -> (Vec<Device>, Option<String>) {
     #[cfg(not(target_os = "ios"))]
     let (devices, error) = (active.discovery.as_ref().map(|d| d.devices()).unwrap_or_default(), None);
     #[cfg(target_os = "ios")]
@@ -219,20 +231,48 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
             devices: Vec<Device>,
             error: Option<String>,
         }
-        match native::<NativeSnapshot>(&app, "discoveryStatus", ()).await {
+        match native::<NativeSnapshot>(_app, "discoveryStatus", ()).await {
             Ok(snapshot) => (snapshot.devices, snapshot.error),
             Err(error) => (vec![], Some(error)),
         }
     };
     let mut devices = devices;
     if let Some(beacon) = &active.beacon {
-        beacon.set_known(known.iter().map(|d|d.ip).filter(|ip|*ip!=active.ip).collect());
         beacon.append(&mut devices);
     }
     devices.retain(|d| autobackup_lan::lan_ip(d.ip) && d.port != 0 && valid_name(&d.name)
         && format!("{}:{}", d.ip, d.port) != active.address);
     devices.sort_by_key(|d| (d.ip, d.port));
     devices.dedup_by_key(|d| (d.ip, d.port));
+    (devices, error)
+}
+
+#[tauri::command]
+pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
+    let name = saved_name(&app)?;
+    let known = known_devices::saved(&app)?;
+    let (auto_paired, trust_error) = match autobackup_lan::sharing::trust::enabled(&known_devices::trust_path(&app)?) {
+        Ok(devices) => (devices, None),
+        Err(error) => (vec![], Some(error)),
+    };
+    let interfaces = network::interfaces();
+    let state = app.state::<Nearby>();
+    let lock = state.0.lock().await;
+    let Some(active) = lock.as_ref() else {
+        return Ok(Snapshot {
+            name,
+            interfaces,
+            known,
+            auto_paired,
+            error: trust_error,
+            ..Snapshot::default()
+        });
+    };
+    let sharing = active.session.sharing.as_ref().ok_or("共享尚未开启。")?;
+    if let Some(beacon) = &active.beacon {
+        beacon.set_known(known.iter().map(|d| d.ip).filter(|ip| *ip != active.ip).collect());
+    }
+    let (devices, error) = discover(&app, active).await;
     Ok(Snapshot {
         network_changed: !interfaces.iter().any(|i| i.ip == active.ip),
         interfaces,
@@ -245,18 +285,19 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         browser_entries: sharing.room.list().await,
         address: Some(active.address.clone()),
         known,
+        auto_paired,
         scanner: cfg!(mobile),
         reconnecting: sharing.reconnecting().await,
         devices,
-        error: error.or_else(|| active.discovery_error.clone()),
+        error: trust_error.or(error).or_else(|| active.discovery_error.clone()),
         connections: sharing.connections().await,
         clipboard: sharing.received_clipboard().await,
     })
 }
 
 #[tauri::command]
-pub async fn lan_answer_pair(app: AppHandle, id: String, accept: bool) -> Result<(), String> {
-    shared(&app).await?.answer(&id, accept).await
+pub async fn lan_answer_pair(app: AppHandle, id: String, accept: bool, auto_pair: Option<bool>) -> Result<(), String> {
+    shared(&app).await?.answer_with(&id, accept, auto_pair.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -264,7 +305,9 @@ pub async fn lan_sharing_connect(
     app: AppHandle,
     device: Device,
     pin: Option<String>,
-) -> Result<(), String> {
+    auto_pair: Option<bool>,
+) -> Result<bool, String> {
+    let auto_pair = auto_pair.unwrap_or(false) && pin.is_none();
     let pin = pin.map(|s| s.trim().to_owned());
     let sharing = shared(&app).await?;
     if network::interfaces().iter().any(|i| i.ip == device.ip) {
@@ -284,19 +327,21 @@ pub async fn lan_sharing_connect(
                 let name = saved_name(&app)?.ok_or("请先设置本机名称。")?;
                 let session = Session::share(crate::lan::directory(&app)?, interface.ip, name.clone())
                     .await.map_err(|_| "无法在目标网络开启共享。")?;
-                session.sharing.as_ref().ok_or("共享未开启")?.connect_with(device, pin).await?;
+                let alternate = session.sharing.as_ref().ok_or("共享未开启")?;
+                alternate.set_trust_file(known_devices::trust_path(&app)?);
+                let enrolled = alternate.connect_preference(device, pin, auto_pair).await?;
                 if !sharing.connections().await.is_empty() { return Err("已有新连接，请重试。".into()); }
                 if let Some(old) = slot.as_mut() { old.beacon.take(); }
                 *slot = Some(advertise(&app, session, interface, name, true).await?);
-                return Ok(());
+                return Ok(enrolled);
             }
         }
     }
-    sharing.connect_with(device, pin).await?;
+    let enrolled = sharing.connect_preference(device, pin, auto_pair).await?;
     if !std::sync::Arc::ptr_eq(&sharing, &shared(&app).await?) {
         return Err("本机共享已重启，请重新配对。".into());
     }
-    Ok(())
+    Ok(enrolled)
 }
 
 #[tauri::command]

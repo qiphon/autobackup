@@ -41,6 +41,19 @@ pub fn path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|_| "无法定位设备配置。".into())
 }
 
+// This file never goes through the configuration export/restore path.
+pub fn trust_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir().map_err(|_| "无法定位本机配对配置。")?;
+    #[cfg(target_os = "android")]
+    let dir = dir.join("no_backup");
+    Ok(dir.join("lan-trust-v1.json"))
+}
+
+#[tauri::command]
+pub fn disable_auto_pair(app: AppHandle, device: Known) -> Result<(), String> {
+    autobackup_lan::sharing::trust::forget(&trust_path(&app)?, &device.name, device.ip)
+}
+
 fn update<T>(app: &AppHandle, edit: impl FnOnce(&mut Config) -> T) -> Result<T, String> {
     edit_file(path(app)?, edit)
 }
@@ -125,6 +138,7 @@ pub fn restore_lan_devices(app: AppHandle, devices: Vec<Known>) -> Result<(), St
 
 #[tauri::command]
 pub fn forget_lan_device(app: AppHandle, device: Known) -> Result<(), String> {
+    disable_auto_pair(app.clone(), device.clone())?;
     update(&app, |c| c.devices.retain(|d| d != &device))
 }
 

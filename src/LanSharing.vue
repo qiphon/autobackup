@@ -20,7 +20,8 @@ type Snapshot = {
   browser_entries?: {sender:string; text:string; file?: {name:string; bytes:number} | null}[];
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
-  invitation?: Known & { id: string };
+  auto_paired?: Device[];
+  invitation?: Known & { id: string; auto_pair?: boolean };
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
   address?: string; scanner?: boolean; reconnecting?: string[];
   connections: Connection[]; clipboard: string | null; error: string | null;
@@ -65,28 +66,64 @@ const problem = ref("");
 const notice = ref("");
 let timer: ReturnType<typeof setInterval> | undefined;
 
+// A trusted device must remain revocable even if it ages out of recent history.
+const historyItems = computed(() => {
+  const items = [...(snapshot.value?.known ?? [])];
+  for (const {name, ip} of snapshot.value?.auto_paired ?? []) {
+    if (!items.some(d => d.ip === ip && d.name === name)) items.push({name, ip});
+  }
+  return items;
+});
 function matchDevice(saved: Known) {
   const candidates = snapshot.value?.devices.filter(d => d.name === saved.name) ?? [];
   return candidates.find(d => d.ip === saved.ip) ?? (candidates.length === 1 ? candidates[0] : undefined);
 }
 
 const waitingFor = ref("");
+const requested = ref(new Set<string>());
+const deviceKey = (d: Known) => JSON.stringify([d.ip, d.name]);
+function enrolled(d: Known) {
+  return snapshot.value?.auto_paired?.some(saved => deviceKey(saved) === deviceKey(d)) ?? false;
+}
+function checked(d: Known) {
+  return enrolled(d) || requested.value.has(deviceKey(d));
+}
+function toggleAuto(d: Known) {
+  const key = deviceKey(d);
+  if (!checked(d)) {
+    requested.value.add(key);
+    return;
+  }
+  requested.value.delete(key);
+  if (!enrolled(d)) return;
+  void run(async () => {
+    await invoke("disable_auto_pair", {device:{name:d.name, ip:d.ip}});
+    notice.value = "已关闭与 " + d.name + " 的自动配对，当前连接不受影响。";
+  });
+}
+
 async function requestPair(target?: Device) {
   if (!target || waitingFor.value) return;
   cancelPairing();
   waitingFor.value = target.name;
   problem.value = notice.value = "";
   try {
-    await invoke("lan_sharing_connect", { device: target, pin: null });
-    notice.value = "已连接，可在下方选择共享内容。";
+    const auto = checked(target);
+    const saved = await invoke<boolean>("lan_sharing_connect", {
+      device: target, pin: null, ...(auto ? {autoPair:true} : {}),
+    });
+    requested.value.delete(deviceKey(target));
+    notice.value = saved ? "已开启自动配对。下次双方开启共享后将自动连接。"
+      : auto ? "本次已连接，对方未开启自动配对或版本不支持。"
+      : "已连接，可在下方选择共享内容。";
     await refresh();
   } catch (e) {
     problem.value = typeof e === "string" ? e : "配对失败，请尝试配对码。";
   } finally { waitingFor.value = ""; }
 }
-function answer(id: string, accept: boolean) {
+function answer(id: string, accept: boolean, auto = false) {
   void run(async () => {
-    await invoke("lan_answer_pair", { id, accept });
+    await invoke("lan_answer_pair", { id, accept, ...(auto ? {autoPair:true} : {}) });
     notice.value = accept ? "已同意，正在建立连接。" : "已拒绝配对。";
   });
 }
@@ -94,6 +131,7 @@ function answer(id: string, accept: boolean) {
 function forget(saved: Known) {
   void run(async () => {
     await invoke("forget_lan_device", {device:saved});
+    requested.value.delete(deviceKey(saved));
     notice.value = "已移除历史记录，不影响当前连接。";
   });
 }
@@ -204,6 +242,7 @@ function toggle() {
   void run(async () => {
     if (snapshot.value?.enabled) {
       await invoke("lan_sharing_stop");
+      requested.value.clear();
       cancelPairing();
       peer.value = null;
       text.value = "";
@@ -308,25 +347,37 @@ onUnmounted(() => clearInterval(timer));
 
     <div v-if="snapshot?.invitation" role="alert" class="pairing">
       <strong>{{ snapshot.invitation.name }}（{{ snapshot.invitation.ip }}）请求配对</strong>
-      <p>仅同意可信设备。配对后可互传文件和消息。</p>
+      <p v-if="snapshot.invitation.auto_pair">对方希望以后自动配对。双方开启共享时可自动连接并互传文件和消息，可在「曾连接的设备」中关闭。</p>
+      <p v-else>仅同意可信设备。配对后可互传文件和消息。</p>
       <div class="controls">
         <button :disabled="busy" @click="answer(snapshot.invitation.id, false)">拒绝</button>
-        <button class="primary" :disabled="busy" @click="answer(snapshot.invitation.id, true)">同意配对</button>
+        <template v-if="snapshot.invitation.auto_pair">
+          <button :disabled="busy" @click="answer(snapshot.invitation.id, true)">仅本次</button>
+          <button class="primary" :disabled="busy" @click="answer(snapshot.invitation.id, true, true)">同意并自动配对</button>
+        </template>
+        <button v-else class="primary" :disabled="busy" @click="answer(snapshot.invitation.id, true)">同意配对</button>
       </div>
     </div>
+    <p v-if="requested.size && !waitingFor" role="status" class="pair-tip">点击「配对」并获得对方同意后，下次双方开启共享即可自动连接。配对凭据仅保存在本机。</p>
     <p v-if="waitingFor" role="status">等待 {{ waitingFor }} 确认，请对方打开局域网互传页面（45 秒内有效）。</p>
-    <template v-if="snapshot?.known?.length">
+    <template v-if="snapshot && historyItems.length">
       <h3 data-lan-section="曾连接的设备">曾连接的设备</h3>
-      <small>共享开启时，下次启动会自动查找。可请求对方确认，也可使用配对码。</small>
+      <small>开启共享后会查找历史设备。取消勾选可关闭自动配对。</small>
       <ul class="history">
-        <li v-for="item in snapshot.known" :key="item.ip + '/' + item.name">
+        <li v-for="item in historyItems" :key="item.ip + '/' + item.name">
           <span>{{ item.name }} <small>{{ item.ip }} · {{ !snapshot.enabled ? "共享已关闭" : !matchDevice(item) ? "暂未发现" : matchDevice(item)?.ip === item.ip ? "已发现" : "发现同名设备" }}</small></span>
           <div class="controls">
             <template v-if="snapshot.enabled && matchDevice(item)">
               <button :disabled="busy || !!waitingFor" @click="requestPair(matchDevice(item))">配对</button>
-              <button :disabled="busy || !!waitingFor" @click="beginPairing(matchDevice(item) ?? null)">配对码</button>
             </template>
             <button v-else-if="snapshot.enabled" :disabled="busy" @click="beginPairing(null); address = item.ip">按 IP 连接</button>
+            <label v-if="enrolled(item) || (snapshot.enabled && matchDevice(item))" class="auto-pair">
+              <input type="checkbox" :aria-label="item.name + ' 自动配对'" :disabled="busy || !!waitingFor"
+                :checked="checked(enrolled(item) ? item : matchDevice(item) ?? item)"
+                @change="toggleAuto(enrolled(item) ? item : matchDevice(item) ?? item)" />
+              自动配对
+            </label>
+            <button v-if="snapshot.enabled && matchDevice(item)" :disabled="busy || !!waitingFor" @click="beginPairing(matchDevice(item) ?? null)">配对码</button>
             <button :disabled="busy" @click="forget(item)">忘记</button>
           </div>
         </li>
@@ -381,11 +432,16 @@ onUnmounted(() => clearInterval(timer));
       </div>
       <h3 data-lan-section="附近设备">附近设备</h3>
       <p v-if="!snapshot.devices.length">跨网段请扫码或手动输入对方地址和端口。两端需开启共享，且网段间允许双向访问。</p>
-      <ul v-else>
+      <ul v-else class="nearby-devices">
         <li v-for="entry in snapshot.devices" :key="`${entry.ip}:${entry.port}`">
           <span>{{ entry.name }} <small>{{ entry.ip }}:{{ entry.port }}</small></span>
           <div class="controls">
             <button :disabled="busy || !!waitingFor" type="button" @click="requestPair(entry)">配对</button>
+            <label class="auto-pair">
+              <input type="checkbox" :aria-label="entry.name + ' 自动配对'" :disabled="busy || !!waitingFor"
+                :checked="checked(entry)" @change="toggleAuto(entry)" />
+              自动配对
+            </label>
             <button :disabled="busy || !!waitingFor" type="button" aria-label="配对码连接" @click="beginPairing(entry)">连接</button>
           </div>
         </li>
@@ -493,13 +549,19 @@ onUnmounted(() => clearInterval(timer));
   .contacts { position:sticky; top:14px; max-height:calc(100vh - 100px); overflow:auto; }
 }
 @media (max-width:760px) { .contacts { position:static; } }
-.history { container-type: inline-size; min-width: 0; }
+.auto-pair { display:inline-flex; align-items:center; gap:7px; padding:6px; min-height:40px; font-size:14px; cursor:pointer; }
+.controls .auto-pair input { flex:none; accent-color:var(--primary); }
+.auto-pair:has(:checked) { color:var(--primary); }
+.pair-tip { background:var(--accent); color:var(--accent-foreground); padding:10px 12px; border-radius:var(--radius); font-size:14px; }
+.history, .nearby-devices { container-type: inline-size; min-width: 0; }
+.nearby-devices li > span { min-width:0; overflow-wrap:anywhere; }
+.nearby-devices .controls { min-width:0; max-width:100%; gap:6px; }
 .history li > span { flex: 1 1 180px; min-width: 0; }
 .history small { display: block; }
 .history li > span, .pairing, .sharing [role=status] { overflow-wrap: anywhere; }
 .history .controls { min-width: 0; max-width: 100%; gap: 6px; }
 @container (max-width: 470px) {
-  .history li > span, .history .controls { flex-basis: 100%; }
+  .history li > span, .history .controls, .nearby-devices .controls { flex-basis: 100%; }
   .history button { flex: 1 1 68px; padding-inline: 6px; }
 }
 .browser-room { border-block: 1px solid var(--border); padding-block: 10px; overflow-wrap: anywhere; }

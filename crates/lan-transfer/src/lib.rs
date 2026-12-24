@@ -131,6 +131,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
         .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
         .route("/room/upload/{name}", put(room::upload))
         .route("/room/download/{id}", post(room::download_file).layer(DefaultBodyLimit::max(256)))
+        .route("/pair/resume", post(sharing::resume_pair).layer(DefaultBodyLimit::max(2048)))
         .route(
             "/pair/request",
             post(sharing::request_pair).layer(DefaultBodyLimit::max(1024)),

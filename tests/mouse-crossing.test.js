@@ -290,3 +290,18 @@ it("forwards Windows Ctrl chords reported as Process but never sends IME preedit
     {key:"c",primary:true,physical:true},{key:"拼",physical:false},{key:"音",physical:false},{key:"Backspace"}
   ]);
 });
+
+it("keeps a stationary remote cursor still, then sends a one-pixel move and a click", async () => {
+  await enter();
+  const initial = calls("mouse_send").at(-1).packet;
+  await tick(1200);
+  expect(calls("mouse_send").slice(1).map(({packet}) => packet)).toEqual([initial]);
+  delta.y = 1;
+  await tick(12);
+  const moved = calls("mouse_send").at(-1).packet;
+  expect(moved.y).toBe(initial.y + Math.round(65535 / main[3]));
+  delta.y = 0;
+  await view.get(".capture").trigger("mousedown", {buttons: 1});
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet).toMatchObject({buttons:1,y:moved.y});
+});

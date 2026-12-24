@@ -71,6 +71,7 @@ fn proof(pin: &str, role: &str, nonce: &str, link: &str) -> Hmac<Sha256> {
 
 #[derive(Clone, Serialize)]
 pub struct Invitation {
+    pub auto_pair: bool,
     pub id: String,
     pub name: String,
     pub ip: Ipv4Addr,
@@ -78,11 +79,13 @@ pub struct Invitation {
 
 struct Request {
     info: Invitation,
-    reply: tokio::sync::oneshot::Sender<bool>,
+    reply: tokio::sync::oneshot::Sender<(bool, bool)>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Proposal {
+    #[serde(default)]
+    auto_pair: bool,
     public: Vec<u8>,
     name: String,
     nonce: String,
@@ -90,6 +93,8 @@ pub(crate) struct Proposal {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Accepted {
+    #[serde(default)]
+    auto_pair: bool,
     public: Vec<u8>,
     paired: Paired,
 }
@@ -112,7 +117,8 @@ fn session_secret(key: EphemeralPrivateKey, public: Vec<u8>, nonce: &str) -> Res
 }
 
 struct Approval {
-    token: String,
+    auto_pair: bool,
+    resumed: Option<String>,
     secret: String,
     ip: Ipv4Addr,
     name: String,
@@ -120,7 +126,7 @@ struct Approval {
 }
 
 struct Pairing {
-    approved: Option<Approval>,
+    approved: HashMap<String, Approval>,
     pin: String,
     pending: Option<(String, Instant)>,
 }
@@ -130,7 +136,7 @@ impl Pairing {
         Self {
             pin: random_token()[..12].to_owned(),
             pending: None,
-            approved: None,
+            approved: HashMap::new(),
         }
     }
 }
@@ -140,6 +146,7 @@ fn random_token() -> String {
 }
 
 struct Peer {
+    trust_id: Option<String>,
     upload: Option<outgoing::Pending>,
     // Dropping this specific session wakes viewers even on remote leave or replacement.
     lifetime: tokio::sync::watch::Sender<()>,
@@ -155,14 +162,18 @@ struct Peer {
 type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
 
 mod outgoing;
+pub mod trust;
 
 pub struct Sharing {
+    trust_file: std::sync::OnceLock<std::path::PathBuf>,
+    paused: Mutex<std::collections::HashSet<String>>,
     pub room: crate::room::Room,
     on_pair: std::sync::OnceLock<OnPair>,
     http: std::sync::OnceLock<reqwest::Client>,
     pairing: Mutex<Pairing>,
     request: Mutex<Option<Request>>,
     requests: Mutex<(Instant, u32)>,
+    resume_requests: Mutex<(Instant, u32)>,
     own: Connection,
     peers: Mutex<HashMap<String, Peer>>,
     screen: Mutex<Screen>,
@@ -187,12 +198,15 @@ impl Sharing {
 
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
+            trust_file: Default::default(),
+            paused: Default::default(),
             room: Default::default(),
             on_pair: Default::default(),
             http: std::sync::OnceLock::new(),
             pairing: Mutex::new(Pairing::new()),
             request: Mutex::default(),
             requests: Mutex::new((Instant::now(), 0)),
+            resume_requests: Mutex::new((Instant::now(), 0)),
             own: Connection { name, link: url },
             peers: Mutex::default(),
             screen: Mutex::default(),
@@ -223,12 +237,16 @@ impl Sharing {
     }
 
     pub async fn answer(&self, id: &str, accept: bool) -> Result<(), String> {
+        self.answer_with(id, accept, false).await
+    }
+
+    pub async fn answer_with(&self, id: &str, accept: bool, auto_pair: bool) -> Result<(), String> {
         let mut slot = self.request.lock().await;
         if !slot.as_ref().is_some_and(|r| r.info.id == id) {
             return Err("请求已失效。".into());
         }
         let request = slot.take().ok_or("请求已失效。")?;
-        request.reply.send(accept).map_err(|_| "请求已过期。".to_owned())
+        request.reply.send((accept, accept && request.info.auto_pair && auto_pair)).map_err(|_| "请求已过期。".to_owned())
     }
 
     pub async fn pin(&self) -> String {
@@ -284,6 +302,7 @@ impl Sharing {
         grant: String,
         key: [u8; 32],
         sessions: bool,
+        trust_id: Option<String>,
     ) -> Result<(), String> {
         let link = device.link.clone();
         let mut peers = self.peers.lock().await;
@@ -295,10 +314,12 @@ impl Sharing {
         {
             return Err("连接数量已满。".into());
         }
-        peers.retain(|k, _| k.rsplit_once('/').unwrap().0 != endpoint);
+        peers.retain(|k, p| k.rsplit_once('/').unwrap().0 != endpoint
+            && (trust_id.is_none() || p.trust_id != trust_id));
         peers.insert(
             link.clone(),
             Peer {
+                trust_id,
                 upload: None,
                 lifetime: tokio::sync::watch::channel(()).0,
                 device,
@@ -352,10 +373,16 @@ impl Sharing {
         }
     }
 
-    pub async fn disconnect(&self, link: &str) -> Result<(), String> {
-        if self.peers.lock().await.remove(link).is_none() {
-            return Err("设备已断开。".into());
+    async fn remove_peer(&self, link: &str) -> Result<(), String> {
+        let peer = self.peers.lock().await.remove(link).ok_or("设备已断开。")?;
+        if let Some(id) = peer.trust_id {
+            self.paused.lock().await.insert(id);
         }
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, link: &str) -> Result<(), String> {
+        self.remove_peer(link).await?;
         // Local revocation takes effect even when the other side is offline.
         let _ = self
             .client()?
@@ -375,6 +402,14 @@ impl Sharing {
     }
 
     pub async fn connect_with(self: &Arc<Self>, peer: Device, code: Option<String>) -> Result<(), String> {
+        self.connect_preference(peer, code, false).await.map(|_| ())
+    }
+
+    pub async fn connect_preference(self: &Arc<Self>, peer: Device, code: Option<String>, auto_pair: bool) -> Result<bool, String> {
+        self.connect_inner(peer, code, auto_pair, None).await
+    }
+
+    async fn connect_inner(self: &Arc<Self>, peer: Device, code: Option<String>, auto_pair: bool, resume: Option<&trust::Trusted>) -> Result<bool, String> {
         if code.as_ref().is_some_and(|pin| pin.len() != 12 || !pin.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err("请输入对方显示的 12 位配对码。".into());
         }
@@ -399,9 +434,16 @@ impl Sharing {
         let builder = if request {
             let (key, public) = ephemeral()?;
             private = Some(key);
-            client.post(format!("http://{}:{}/pair/request", peer.ip, peer.port))
-                .timeout(Duration::from_secs(50))
-                .json(&Proposal { public, name: self.own.name.clone(), nonce: nonce.clone() })
+            let proposal = Proposal { public, name: self.own.name.clone(), nonce: nonce.clone(), auto_pair };
+            if let Some(saved) = resume {
+                let signature = saved.authenticate(&proposal).finalize().into_bytes().to_vec();
+                client.post(format!("http://{}:{}/pair/resume", peer.ip, peer.port))
+                    .json(&trust::Resume { id: saved.id(), signature, proposal })
+            } else {
+                client.post(format!("http://{}:{}/pair/request", peer.ip, peer.port))
+                    .timeout(Duration::from_secs(50))
+                    .json(&proposal)
+            }
         } else {
             client
             .post(format!("http://{}:{}/pair", peer.ip, peer.port))
@@ -437,15 +479,20 @@ impl Sharing {
             }
             .into());
         }
+        let mut enroll = false;
         let paired: Paired = if let Some(key) = private {
             let accepted: Accepted = response.json().await.map_err(|_| "配对响应无效。")?;
             pin = session_secret(key, accepted.public, &nonce)?;
+            if let Some(saved) = resume {
+                pin = saved.bind(&pin, &nonce);
+            }
+            enroll = auto_pair && accepted.auto_pair;
             accepted.paired
         } else {
             response.json().await.map_err(|_| "配对响应无效。")?
         };
         let connection = paired.device;
-        if proof(&pin, "server", &nonce, &connection.link)
+        if proof(&pin, if enroll { "server-auto" } else { "server" }, &nonce, &connection.link)
             .verify_slice(&paired.proof)
             .is_err()
         {
@@ -465,7 +512,7 @@ impl Sharing {
             .json(&Registration {
                 device: own.clone(),
                 sessions: true,
-                screen_proof: proof(&pin, "screen-register", &own.link, &connection.link)
+                screen_proof: proof(&pin, if enroll { "register-auto" } else { "screen-register" }, &own.link, &connection.link)
                     .finalize()
                     .into_bytes()
                     .to_vec(),
@@ -488,7 +535,11 @@ impl Sharing {
             .finalize()
             .into_bytes()
             .into();
-        self.remember(connection, grant, key, paired.sessions).await
+        let trust_id = if enroll || resume.is_some() {
+            Some(self.save_trust(&connection, true, &pin, resume.map(|s| s.id()).as_deref())?)
+        } else { None };
+        self.remember(connection, grant, key, paired.sessions, trust_id).await?;
+        Ok(enroll)
     }
 
     pub async fn screen_key(&self, link: &str) -> Result<[u8; 32], String> {
@@ -570,24 +621,69 @@ pub(crate) async fn request_pair(
             return Err((StatusCode::CONFLICT, "等待确认"));
         }
         *slot = Some(Request {
-            info: Invitation { id: random_token(), name: proposal.name.clone(), ip },
+            info: Invitation { id: random_token(), name: proposal.name.clone(), ip, auto_pair: proposal.auto_pair && sharing.trust_file.get().is_some() },
             reply,
         });
     }
-    match tokio::time::timeout(Duration::from_secs(45), answer).await {
-        Ok(Ok(true)) => (),
-        Ok(Ok(false)) => return Err((StatusCode::FORBIDDEN, "已拒绝")),
+    let auto_pair = match tokio::time::timeout(Duration::from_secs(45), answer).await {
+        Ok(Ok((true, enabled))) => enabled,
+        Ok(Ok((false, _))) => return Err((StatusCode::FORBIDDEN, "已拒绝")),
         _ => return Err((StatusCode::REQUEST_TIMEOUT, "请求超时")),
-    }
+    };
     authorized(&receiver, &receiver.token)?;
+    let approval = Approval { auto_pair, resumed: None, secret, ip, name: proposal.name, issued: Instant::now() };
+    approve(sharing, approval, public, &proposal.nonce).await
+}
+
+pub(crate) async fn resume_pair(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Json(request): Json<trust::Resume>,
+) -> Result<Json<Accepted>, HttpError> {
+    authorized(&receiver, &receiver.token)?;
+    let sharing = receiver.sharing.as_ref().ok_or((StatusCode::NOT_FOUND, "共享未开启"))?;
+    let denied = (StatusCode::FORBIDDEN, "需要重新配对");
+    let IpAddr::V4(ip) = source.ip() else { return Err(denied) };
+    let proposal = request.proposal;
+    if !lan_ip(ip) || !valid_name(&proposal.name) || !crate::valid_id(&proposal.nonce)
+        || request.id.len() != 64 || sharing.paused.lock().await.contains(&request.id) {
+        return Err(denied);
+    }
+    {
+        let mut requests = sharing.resume_requests.lock().await;
+        if requests.0.elapsed() >= Duration::from_secs(10) {
+            *requests = (Instant::now(), 0);
+        }
+        if requests.1 >= 64 {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "配对尝试过于频繁"));
+        }
+        requests.1 += 1;
+    }
+    let saved = sharing.trusted(&request.id).filter(|r| !r.dial).ok_or(denied)?;
+    saved.authenticate(&proposal).verify_slice(&request.signature).map_err(|_| denied)?;
+    let (key, public) = ephemeral().map_err(|_| denied)?;
+    let secret = session_secret(key, proposal.public, &proposal.nonce).map_err(|_| denied)?;
+    let approval = Approval {
+        auto_pair: false, resumed: Some(request.id), secret: saved.bind(&secret, &proposal.nonce),
+        ip, name: proposal.name, issued: Instant::now(),
+    };
+    approve(sharing, approval, public, &proposal.nonce).await
+}
+
+async fn approve(sharing: &Sharing, approval: Approval, public: Vec<u8>, nonce: &str) -> Result<Json<Accepted>, HttpError> {
     let token = random_token();
     let device = sharing.issue(&token);
-    let signature = proof(&secret, "server", &proposal.nonce, &device.link)
+    let auto_pair = approval.auto_pair;
+    let signature = proof(&approval.secret, if auto_pair { "server-auto" } else { "server" }, nonce, &device.link)
         .finalize().into_bytes().to_vec();
-    sharing.pairing.lock().await.approved = Some(Approval {
-        token, secret, ip, name: proposal.name, issued: Instant::now(),
-    });
-    Ok(Json(Accepted { public, paired: Paired { device, proof: signature, sessions: true } }))
+    let mut pairing = sharing.pairing.lock().await;
+    pairing.approved.retain(|_, a| a.issued.elapsed() < Duration::from_secs(15)
+        && (approval.resumed.is_none() || a.resumed != approval.resumed));
+    if pairing.approved.len() >= 32 {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "等待中的配对请求过多"));
+    }
+    pairing.approved.insert(token, approval);
+    Ok(Json(Accepted { auto_pair, public, paired: Paired { device, proof: signature, sessions: true } }))
 }
 
 pub(crate) async fn pair(
@@ -648,16 +744,18 @@ pub(crate) async fn register_peer(
     }
     let mut pairing = sharing.pairing.lock().await;
     let own = sharing.issue(&token);
-    let secret = if let Some(grant) = pairing.approved.as_ref().filter(|a| a.token == token
-        && a.name == device.name && IpAddr::V4(a.ip) == source.ip()
-        && a.issued.elapsed() < Duration::from_secs(15)) {
+    let approval = pairing.approved.get(&token).filter(|a| a.name == device.name && IpAddr::V4(a.ip) == source.ip()
+        && a.issued.elapsed() < Duration::from_secs(15));
+    let enroll = approval.is_some_and(|a| a.auto_pair);
+    let resumed = approval.and_then(|a| a.resumed.as_deref());
+    let secret = if let Some(grant) = approval {
         &grant.secret
     } else if matches!(&pairing.pending, Some((pending, issued)) if *pending == token && issued.elapsed() < Duration::from_secs(30)) {
         &pairing.pin
     } else {
         return Err((StatusCode::FORBIDDEN, "配对凭据已失效"));
     };
-    if proof(secret, "screen-register", &device.link, &own.link)
+    if proof(secret, if enroll { "register-auto" } else { "screen-register" }, &device.link, &own.link)
             .verify_slice(&registration.screen_proof)
             .is_err()
     {
@@ -667,11 +765,23 @@ pub(crate) async fn register_peer(
         .finalize()
         .into_bytes()
         .into();
+    let trust_id = if enroll || resumed.is_some() {
+        if let Some(id) = resumed && sharing.paused.lock().await.contains(id) {
+            return Err((StatusCode::FORBIDDEN, "已断开连接"));
+        }
+        Some(sharing.save_trust(&device, false, secret, resumed)
+            .map_err(|_| (StatusCode::FORBIDDEN, "无法恢复自动配对"))?)
+    } else { None };
+    let was_resume = resumed.is_some();
+    pairing.approved.remove(&token);
     sharing
-        .remember(device, token, key, registration.sessions)
+        .remember(device, token, key, registration.sessions, trust_id)
         .await
         .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "连接数量已满"))?;
-    *pairing = Pairing::new();
+    if !was_resume {
+        pairing.pin = random_token()[..12].to_owned();
+        pairing.pending = None;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -692,7 +802,7 @@ pub(crate) async fn leave(
         .as_ref()
         .ok_or((StatusCode::NOT_FOUND, "未开启共享"))?;
     let link = sharing.granted_link(&token).await?;
-    sharing.peers.lock().await.remove(&link);
+    let _ = sharing.remove_peer(&link).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1163,7 +1273,7 @@ mod tests {
             link: "http://192.168.1.1:9123/0123456789abcdef0123456789abcdef".into(),
         };
         sharing
-            .remember(remote, grant, [1; 32], false)
+            .remember(remote, grant, [1; 32], false, None)
             .await
             .unwrap();
         let url = format!("{link}/clipboard");
@@ -1243,7 +1353,7 @@ mod tests {
             link: format!("http://192.168.1.3:8765/{}", random_token()),
         };
         sharing
-            .remember(tablet.clone(), other.clone(), [5; 32], false)
+            .remember(tablet.clone(), other.clone(), [5; 32], false, None)
             .await
             .unwrap();
         assert!(
@@ -1282,7 +1392,7 @@ mod tests {
             };
             let link = device.link.clone();
             sharing
-                .remember(device, random_token(), [3; 32], false)
+                .remember(device, random_token(), [3; 32], false, None)
                 .await
                 .unwrap();
             sharing.record_status(&link, None).await;

@@ -254,6 +254,7 @@ function arm() {
   let ready = false;
   let source: Display;
   let overshoot = 0;
+  let lastSent = 0;
   let x = 0, y = 0, challenge = "";
   const position = (mode: string, target?: number[]) => invoke<Sample>("mouse_position", { mode, target: target ?? null });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
@@ -263,6 +264,7 @@ function arm() {
     wheel -= packet.wheel;
     horizontal -= packet.horizontal;
     challenge = await invoke<string>("mouse_send", { ...options, link, challenge, packet });
+    lastSent = performance.now();
   }
   async function tick() {
     try {
@@ -303,8 +305,11 @@ function arm() {
         else overshoot += Math.max(0, outward - remaining);
         const back = overshoot >= (buttons ? 64 : 6) * source[4];
         if (back) strokes.length = 0;
+        const pending = changes.length || strokes.length || Math.trunc(wheel) || Math.trunc(horizontal);
         buttons = back ? 0 : changes.shift() ?? buttons;
-        await send();
+        // Keep the receiver lease alive while dragging, without driving the
+        // remote pointer at the polling rate when the source is stationary.
+        if (back || delta.x || delta.y || pending || (buttons && performance.now() - lastSent >= 200)) await send();
         if (id !== generation) return;
         if (back) {
           await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
