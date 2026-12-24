@@ -118,7 +118,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         args.downloads.send(app.tauri.plugin.JSObject().apply {
             put("url", url)
             put("user_agent", args.userAgent ?: agent)
-            put("cookie", android.webkit.CookieManager.getInstance().getCookie(url))
+            put("cookie", web.browserCookies(url))
             put("name", name)
         })
         android.widget.Toast.makeText(host, "已加入应用下载列表", android.widget.Toast.LENGTH_SHORT).show()

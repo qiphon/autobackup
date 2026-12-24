@@ -117,7 +117,7 @@ const saving = ref(false);
 const notice = ref("");
 const filtered = computed(() => bookmarks.value.filter(b =>
   (selected.value === null || (b.category || "") === selected.value) &&
-  (b.title + " " + b.url + " " + (b.category || "")).toLowerCase().includes(query.value.trim().toLowerCase())));
+  (b.title + " " + b.url + " " + (b.category || "未分类")).toLowerCase().includes(query.value.trim().toLowerCase())));
 function host(url: string) { return new URL(url).host; }
 let revision = 0;
 async function edit(action = "list", value = "", imported: Bookmark[] = []) {
@@ -133,7 +133,6 @@ async function edit(action = "list", value = "", imported: Bookmark[] = []) {
         try { title = (await invoke<string>("bookmark_title", {address:value}) || "").trim().slice(0,120); }
         catch { /* Keep the URL usable even offline. */ }
       }
-      query.value = "";
     }
     if (action === "rename") {
       title = draft.value.trim();
@@ -146,7 +145,10 @@ async function edit(action = "list", value = "", imported: Bookmark[] = []) {
     bookmarks.value = result;
     if (action !== "list") {
       editing.value = removing.value = "";
-      if (action === "add" || action === "rename" || action === "merge") selected.value = null;
+      if (action === "add" || action === "rename" || action === "merge") {
+        selected.value = null;
+        query.value = "";
+      }
       if (action === "remove") notice.value = "书签已删除。";
       if (action === "add") newCategory.value = "";
     }
@@ -163,6 +165,12 @@ async function importBookmarks(items: Bookmark[]) {
   }
 }
 function loadBookmarks() { void edit(); }
+function refreshHomeBookmarks() {
+  query.value = "";
+  selected.value = null;
+  editing.value = removing.value = "";
+  loadBookmarks();
+}
 onMounted(() => {
   window.addEventListener("bookmarks-restored", reloadPreferences);
   window.addEventListener("homepage-changed", loadHomepage);
@@ -219,11 +227,11 @@ function showTools(url: string) {
     return;
   }
   currentPage.value = address.value = url;
-  loadBookmarks();
+  refreshHomeBookmarks();
   void refresh();
   panel.value?.scrollIntoView?.({block: "start"});
 }
-defineExpose({ openWindow, showTools });
+defineExpose({ openWindow, showTools, refreshHomeBookmarks });
 </script>
 
 <template>
@@ -288,7 +296,7 @@ defineExpose({ openWindow, showTools });
           <option v-if="newCategory && !categories.includes(newCategory)" :value="newCategory">新分类</option>
         </select>
       </div>
-      <div v-if="categories.some(Boolean)" class="groups" aria-label="按分类筛选">
+      <div v-if="categories.some(Boolean) || bookmarks.length > 4" class="groups" aria-label="按分类筛选">
         <button :aria-pressed="selected === null" @click="selected = null">全部</button>
         <button v-for="group in categories" :key="group" :aria-pressed="selected === group"
           @click="selected = group">{{ group || "未分类" }}</button>

@@ -21,10 +21,16 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private let downloads: Channel
     private let web: WKWebView
 
-    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?, githubArtifacts: String?) {
+    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?, githubArtifacts: String?, videoDefaults: String?) {
         self.address = address
         self.downloads = downloads
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
+        if let script = videoDefaults {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         if let script = githubArtifacts {
             config.userContentController.addUserScript(WKUserScript(
                 source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
@@ -218,7 +224,12 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
                 try? self.downloads.send(["tools": "open", "url": url.absoluteString])
             }
         })
-        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in self.dismiss(animated: true) })
+        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in
+            self.web.stopLoading()
+            self.dismiss(animated: true) {
+                try? self.downloads.send(["tools":"closed", "url":self.address.absoluteString])
+            }
+        })
         panel.addAction(UIAlertAction(title: "收起", style: .cancel))
         present(panel, animated: true)
     }

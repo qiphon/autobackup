@@ -395,6 +395,11 @@ pub async fn open_browser(
                 if let Ok(request) = message.deserialize::<Request>()
                     && let Ok(url) = Url::parse(&request.url)
                 {
+                    if request.tools.as_deref() == Some("closed") {
+                        use tauri::Emitter;
+                        let _ = handle.emit_to("main", "browser-closed", ());
+                        return Ok(());
+                    }
                     if request.tools.as_deref() == Some("open") {
                         show_tools(&handle, &url);
                         return Ok(());
@@ -417,6 +422,7 @@ pub async fn open_browser(
                     "dotColor": color, "dotSize": size, "resume": resume,
                     "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
                     "githubArtifacts": include_str!("github-artifacts.js"),
+                    "videoDefaults": include_str!("browser-video.js"),
                     "remoteNavigation": include_str!("browser-remote.js"),
                     "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
                 }),
@@ -458,6 +464,7 @@ pub async fn open_browser(
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
+            .initialization_script_for_all_frames(include_str!("browser-video.js"))
             .initialization_script(include_str!("browser_exit.js")
                 .replace("__DOT_COLOR__", color).replace("__DOT_SIZE__", &size.to_string()))
             .on_page_load(move |window, payload| {

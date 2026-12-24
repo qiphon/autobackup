@@ -57,8 +57,11 @@ function saveHome(value: string) {
 }
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 let stopTools: Promise<() => void> | undefined;
+let stopBrowserClosed: Promise<() => void> | undefined;
 onMounted(() => {
   if ("__TAURI_INTERNALS__" in window) {
+    stopBrowserClosed = listen("browser-closed", () => browserTab.value?.refreshHomeBookmarks())
+      .catch(() => () => {});
     stopTools = listen<string>("browser-tools", async ({payload}) => {
       settingsOpen.value = false;
       page.value = "browser";
@@ -67,7 +70,10 @@ onMounted(() => {
     }).catch(() => () => {});
   }
 });
-onUnmounted(() => { void stopTools?.then(stop => stop()); });
+onUnmounted(() => {
+  void stopTools?.then(stop => stop());
+  void stopBrowserClosed?.then(stop => stop());
+});
 async function openBrowserTab() {
   settingsOpen.value = false;
   page.value = "browser";

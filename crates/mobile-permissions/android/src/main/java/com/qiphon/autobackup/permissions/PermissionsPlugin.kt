@@ -86,6 +86,7 @@ class BrowserArgs {
     var resume: Boolean = false
     var desktopViewport: String? = null
     var githubArtifacts: String? = null
+    var videoDefaults: String? = null
     var remoteNavigation: String? = null
     var userAgent: String? = null
     lateinit var url: String
@@ -464,8 +465,11 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             }
             val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val web = WebView(host)
+            val profile = web.beginBrowserSession()
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
+            web.settings.mediaPlaybackRequiresUserGesture = false
+            val videoFallback = args.videoDefaults?.let { web.installVideoDefaults(it) }
             args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
@@ -474,9 +478,11 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             web.webViewClient = object : WebViewClient() {
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     fallback?.let { view.evaluateJavascript(it, null) }
+                    videoFallback?.let { view.evaluateJavascript(it, null) }
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
+                    videoFallback?.let { view.evaluateJavascript(it, null) }
                     if (url.startsWith("https://github.com/")) {
                         args.githubArtifacts?.let { view.evaluateJavascript(it, null) }
                     }
@@ -513,8 +519,11 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 if (browserMenu === menu) browserMenu = null
                 menu.close()
                 frame.removeView(web)
-                web.stopLoading()
-                web.destroy()
+                web.endBrowserSession(profile)
+                args.downloads.send(JSObject().apply {
+                    put("tools", "closed")
+                    put("url", args.url)
+                })
             }
             dialog.window?.let { window ->
                 androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
