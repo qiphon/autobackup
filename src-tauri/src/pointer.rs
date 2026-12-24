@@ -196,10 +196,17 @@ pub async fn mouse_send(
     } else {
         "pointer"
     };
+    // The empty authorization probe can include a cold connection. Never
+    // extend the deadline for input packets or replay them after a timeout.
+    let timeout = if packet.is_none() && !typing {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(450)
+    };
     let mut request = sharing
         .client()?
         .post(format!("{link}/{endpoint}"))
-        .timeout(Duration::from_millis(450));
+        .timeout(timeout);
     if let Some(packet) = packet {
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
         request = request.body(seal(&key, json)?);
@@ -208,9 +215,17 @@ pub async fn mouse_send(
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|_| {
+        .map_err(|err| {
             if typing {
                 "请确认双方已升级，并在对方设备上选择「仅允许键盘输入」。"
+            } else if err.is_timeout() {
+                "跨屏连接超时，请检查两台设备的网络。"
+            } else if err.status() == Some(reqwest::StatusCode::FORBIDDEN) {
+                if keyboard.unwrap_or(false) {
+                    "请在对方电脑上允许控制鼠标和键盘。旧版不支持键盘时，请改用仅鼠标模式。"
+                } else {
+                    "请在对方电脑上选择「允许对方控制本机鼠标」。"
+                }
             } else {
                 "请确认双方已连接，对方已允许鼠标控制。如需键盘，请双方升级并勾选键盘共享。"
             }
@@ -304,16 +319,21 @@ pub async fn mouse_position(
     let mut slot = anchor.0.lock().await;
     if mode == "enter" {
         *slot = None;
-        window.unminimize().map_err(fail)?;
-        window.show().map_err(fail)?;
-        window.set_focus().map_err(fail)?;
-        window.as_ref().set_focus().map_err(fail)?;
-        // Activation and webview focus can complete on separate event-loop turns.
-        for _ in 0..12 {
-            if focused(&window)? {
-                break;
+        // On macOS, reactivating the key window and replacing its first
+        // responder can deliver a late blur just as capture starts.
+        if !cfg!(target_os = "macos") || !focused(&window)? {
+            window.unminimize().map_err(fail)?;
+            window.show().map_err(fail)?;
+            window.set_focus().map_err(fail)?;
+            window.as_ref().set_focus().map_err(fail)?;
+            // Restoring a minimized window may take several event-loop turns.
+            let attempts = if cfg!(target_os = "macos") { 50 } else { 12 };
+            for _ in 0..attempts {
+                if focused(&window)? {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     if !focused(&window)? {

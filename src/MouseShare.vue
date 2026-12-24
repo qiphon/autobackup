@@ -117,7 +117,7 @@ function cell(link:string) {
   return { gridColumn:q.x+radius.value+1, gridRow:q.y+radius.value+1,
     transform:d?.link === link ? `translate(${d.dx}px,${d.dy}px)` : undefined };
 }
-const mode = ref<"idle" | "receive" | "armed" | "control" | "typing">("idle");
+const mode = ref<"idle" | "receive" | "armed" | "checking" | "control" | "typing">("idle");
 const enterRequested = ref(false);
 const onlyKeys = ref(false);
 const connected = ref(false);
@@ -171,11 +171,32 @@ function captureKey(event: KeyboardEvent) {
       target === document.documentElement || target === input.value) forwardKey(event);
 }
 const input = ref<HTMLTextAreaElement>();
+let entryBlurred = false;
+let activationUntil = 0;
+function hasInput() {
+  return Boolean(buttons || changes.length || strokes.length || wheel || horizontal);
+}
+function activating() {
+  return performance.now() < activationUntil && !hasInput();
+}
 function restoreFocus() {
   if (mode.value === "control" && keyboard.value && !document.hidden) input.value?.focus({preventScroll:true});
 }
+function focused() {
+  entryBlurred = false;
+  restoreFocus();
+}
 function blur() {
-  if (mode.value === "control" || mode.value === "typing") stop();
+  if ((mode.value === "armed" && enterRequested.value) || mode.value === "checking") entryBlurred = true;
+  if (mode.value === "control" && activating()) {
+    // WebKit can deliver the activation blur after the first packet. Suspend
+    // capture immediately, including keyboard input, until both focus checks pass.
+    entryBlurred = true;
+    mode.value = "checking";
+    return;
+  }
+  if (mode.value === "control") stop("控制窗口已失去焦点，跨屏已停止。");
+  else if (mode.value === "typing") stop();
 }
 function button(event: MouseEvent) {
   restoreFocus();
@@ -264,11 +285,13 @@ function arm() {
   const vertical = side.value === "top" || side.value === "bottom";
   const forward = side.value === "right" || side.value === "bottom";
   mode.value = "armed";
+  entryBlurred = false;
   error.value = "";
   let ready = false;
   let source: Display;
   let overshoot = 0;
   let lastSent = 0;
+  let focusChecks = 0;
   let x = 0, y = 0, challenge = "";
   const position = (mode: string, target?: number[]) => invoke<Sample>("mouse_position", { mode, target: target ?? null });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
@@ -281,19 +304,37 @@ function arm() {
     lastSent = performance.now();
   }
   async function tick() {
+    let edgeAttempt = false;
     try {
       if (generation !== id) return;
-      if (mode.value === "armed") {
+      if (mode.value === "checking") {
+        edgeAttempt = true;
+        if (entryBlurred || document.hidden) {
+          if (++focusChecks >= 6) throw "控制窗口已失去焦点，请先切回本应用。";
+        } else {
+          // This read verifies native focus without activating the window.
+          // Discard motion while paused, never forward it to the receiver.
+          await position("move");
+          if (generation !== id) return;
+          if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          activationUntil = 0;
+          mode.value = "control";
+          await nextTick();
+          if (generation === id) restoreFocus();
+        }
+      } else if (mode.value === "armed") {
         const sample = await position("edge");
         if (id !== generation) return;
         const edge = crossing(sample, vertical, forward);
-        if (edge?.interior) ready = true;
+        if (edge?.interior && !entryBlurred) ready = true;
         // A shared local monitor seam is not an exposed edge. Use the same
         // serialized handshake for explicit entry without faking a crossing.
         const direct = enterRequested.value;
         if (direct || (ready && edge?.hit)) {
+          edgeAttempt = !direct;
           source = edge?.display ?? sample.displays[0];
           if (!source || !source[2] || !source[3]) return stop("无法获取本机屏幕尺寸。");
+          error.value = "";
           enterRequested.value = true;
           overshoot = 0;
           challenge = await invoke<string>("mouse_send", { ...options, link, challenge: "", packet: null });
@@ -302,18 +343,32 @@ function arm() {
           const offset = direct ? 32768 : edge?.offset ?? 32768;
           x = vertical ? offset : entry;
           y = vertical ? entry : offset;
+          entryBlurred = false;
           await position("enter");
           if (id !== generation) return;
+          if (entryBlurred || document.hidden) throw "控制窗口未获得焦点。";
+          // Accept no keys, clicks or scrolls until the receiver acknowledges entry.
+          await send();
+          if (id !== generation) return;
+          if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          edgeAttempt = false;
+          focusChecks = 0;
+          activationUntil = platform.value === "macos" && !direct ? performance.now() + 200 : 0;
           mode.value = "control";
           enterRequested.value = false;
           await nextTick();
           if (id !== generation) return;
           restoreFocus();
-          await send();
         }
       } else {
+        edgeAttempt = activating();
         const delta = await position("move");
         if (id !== generation) return;
+        if (mode.value !== "control") {
+          timer = setTimeout(tick, 12);
+          return;
+        }
+        edgeAttempt = false;
         const axis = vertical ? y : x;
         const remaining = (forward ? axis : 65535 - axis) * (vertical ? source[3] : source[2]) / 65535;
         x = clamp(x + delta.x * 65535 / source[2]);
@@ -330,7 +385,10 @@ function arm() {
         buttons = back ? 0 : changes.shift() ?? buttons;
         // Keep the receiver lease alive while dragging, without driving the
         // remote pointer at the polling rate when the source is stationary.
-        if (back || delta.x || delta.y || pending || (buttons && performance.now() - lastSent >= 200)) await send();
+        if (back || delta.x || delta.y || pending || (buttons && performance.now() - lastSent >= 200)) {
+          activationUntil = 0;
+          await send();
+        }
         if (id !== generation) return;
         if (back) {
           await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
@@ -342,8 +400,17 @@ function arm() {
           changes = [];
         }
       }
-      if (generation === id) timer = setTimeout(tick, mode.value === "armed" ? 35 : 12);
-    } catch (e) { fail(id, e); }
+    } catch (e) {
+      if (generation !== id) return;
+      if (!edgeAttempt || hasInput()) return fail(id, e);
+      // A failed edge is consumed. Require an inward move and another crossing
+      // (or explicit entry) before requesting a fresh challenge for this peer.
+      ready = false;
+      mode.value = "armed";
+      enterRequested.value = false;
+      error.value = typeof e === "string" ? e : "未能进入对方屏幕。";
+    }
+    if (generation === id) timer = setTimeout(tick, mode.value === "armed" ? 35 : 12);
   }
   void tick();
 }
@@ -365,7 +432,7 @@ watch(() => props.peers, peers => {
 onMounted(async () => {
   window.addEventListener("keydown", escape, true);
   window.addEventListener("keydown", captureKey, true);
-  window.addEventListener("focus", restoreFocus);
+  window.addEventListener("focus", focused);
   window.addEventListener("blur", blur);
   await detectPlatform();
 });
@@ -373,7 +440,7 @@ onUnmounted(() => {
   stop();
   window.removeEventListener("keydown", escape, true);
   window.removeEventListener("keydown", captureKey, true);
-  window.removeEventListener("focus", restoreFocus);
+  window.removeEventListener("focus", focused);
   window.removeEventListener("blur", blur);
 });
 </script>
@@ -448,6 +515,7 @@ onUnmounted(() => {
         @compositionend="composed" @beforeinput="insertText" @input="inputFallback" @paste.prevent @blur="stop()" />
       <button type="button" @mousedown.prevent @click="stop()">停止共享键盘（Esc）</button>
     </div>
+    <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
     <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
       @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
       @wheel.prevent="scroll">
@@ -460,7 +528,12 @@ onUnmounted(() => {
       <button type="button" @click="stop()">停止接收键盘（Esc）</button>
     </template>
     <template v-else>
-      <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到本机屏幕' + names[side] + '侧外边缘控制 ' + peer?.name }}</p>
+      <p v-if="mode === 'receive'" role="status">已允许 {{ peer?.name }} 控制本机鼠标</p>
+      <p v-else role="status">
+        <template v-if="enterRequested">正在连接 {{ peer?.name }}…</template>
+        <template v-else-if="error">跨屏仍在待命。移开鼠标，再触碰{{ names[side] }}侧外边缘重试。</template>
+        <template v-else>跨屏待命。移到本机屏幕{{ names[side] }}侧外边缘时，将验证 {{ peer?.name }} 的控制授权。</template>
+      </p>
       <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
         <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
       </button>

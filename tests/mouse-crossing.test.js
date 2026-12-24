@@ -115,6 +115,147 @@ it("does not capture on denied authorization",async () => {
   expect(view.get('[role="alert"]').text()).toBe("未授权");
   expect(calls("mouse_position").every(a => a.mode === "edge")).toBe(true);
 });
+it.each(["handshake", "focus", "first packet"])("stays armed after an edge %s failure and needs a fresh crossing", async phase => {
+  const original = invoke.getMockImplementation();
+  const message = {handshake:"未授权",focus:"窗口已失去焦点","first packet":"鼠标连接中断"}[phase];
+  let failed = false;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (!failed && (phase === "focus" ? cmd === "mouse_position" && args.mode === "enter"
+      : cmd === "mouse_send" && Boolean(args.packet) === (phase === "first packet"))) {
+      failed = true;
+      throw message;
+    }
+    return original(cmd, args);
+  });
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  expect(view.get('[role="alert"]').text()).toBe(message);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(view.text()).toContain("停止共享鼠标");
+  const attempts = calls("mouse_send").length;
+  await tick(800);
+  expect(calls("mouse_send")).toHaveLength(attempts);
+  expect(calls("mouse_position").some(({mode})=>mode === "move")).toBe(false);
+  point.x = 1700;
+  await tick(35);
+  point.x = 1919;
+  await tick(35);
+  expect(calls("mouse_send").slice(attempts)).toMatchObject([
+    {link:peers[0].link,keyboard:true,challenge:"",packet:null},
+    {link:peers[0].link,keyboard:true,challenge:"first-token",packet:{x:512,buttons:0}}
+  ]);
+  expect(view.find(".capture").exists()).toBe(true);
+  expect(view.find("[role=alert]").exists()).toBe(false);
+});
+it("never activates capture while the first packet is pending, or after Esc cancels it", async () => {
+  let resolve;
+  const original = invoke.getMockImplementation();
+  invoke.mockImplementation((cmd,args) => cmd === "mouse_send" && args.packet
+    ? new Promise(done => { resolve = done; }) : original(cmd,args));
+  await enter();
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(view.text()).toContain("正在连接");
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  resolve("late");
+  await tick(100);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(calls("mouse_send")).toHaveLength(2);
+  expect(calls("mouse_position").some(({mode})=>mode === "move")).toBe(false);
+});
+it.each([true,false])("requires focus after a macOS WebView activation blur (refocused: %s)", async refocused => {
+  let resolve;
+  const original = invoke.getMockImplementation();
+  invoke.mockImplementation((cmd,args) => cmd === "mouse_send" && args.packet
+    ? new Promise(done => { resolve = done; }) : original(cmd,args));
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  window.dispatchEvent(new Event("blur"));
+  document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"z",bubbles:true}));
+  if (refocused) window.dispatchEvent(new Event("focus"));
+  resolve("next");
+  await tick(100);
+  expect(view.find(".capture").exists()).toBe(refocused);
+  expect(calls("mouse_send")).toHaveLength(2);
+  if (!refocused) {
+    expect(view.get("[role=alert]").text()).toContain("焦点");
+    expect(calls("mouse_position").some(({mode})=>mode === "move")).toBe(false);
+  }
+});
+it("does not retry an unsuccessful edge entry after the target disconnects", async () => {
+  handshake = async () => { throw "未授权"; };
+  await enter();
+  await view.setProps({peers:peers.slice(1)});
+  point.x = 1500;
+  await tick(70);
+  point.x = 1919;
+  await tick(70);
+  expect(calls("mouse_send")).toHaveLength(1);
+  expect(view.find(".row").exists()).toBe(true);
+});
+it("pauses on a late Mac activation blur and resumes only after focus returns, without sending paused input", async () => {
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  window.dispatchEvent(new Event("blur"));
+  await tick(24);
+  expect(view.find(".capture").exists()).toBe(false);
+  document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"x",bubbles:true}));
+  expect(calls("mouse_position").some(a=>a.mode === "move")).toBe(false);
+  window.dispatchEvent(new Event("focus"));
+  await tick(24);
+  expect(view.find(".capture").exists()).toBe(true);
+  expect(calls("mouse_send")).toHaveLength(2);
+  delta.x = 5;
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.stroke).toBeUndefined();
+  expect(calls("mouse_send").at(-1).packet.x).toBeGreaterThan(512);
+  window.dispatchEvent(new Event("blur"));
+  await tick(24);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(view.find(".row").exists()).toBe(true);
+  expect(view.get("[role=alert]").text()).toContain("焦点");
+});
+it("requires a new crossing after a sustained Mac focus loss during entry", async () => {
+  await enter();
+  window.dispatchEvent(new Event("blur"));
+  await tick(180);
+  expect(view.text()).toContain("跨屏仍在待命");
+  point.x = 1500;
+  await tick(70);
+  point.x = 1919;
+  await tick(70);
+  window.dispatchEvent(new Event("focus"));
+  await tick(70);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(calls("mouse_send")).toHaveLength(2);
+  point.x = 1500;
+  await tick(70);
+  point.x = 1919;
+  await tick(70);
+  expect(view.find(".capture").exists()).toBe(true);
+  expect(calls("mouse_send")).toHaveLength(4);
+});
+it("drops a motion sample that resolves while activation is suspended", async () => {
+  await enter();
+  let resolve;
+  invoke.mockImplementationOnce(() => new Promise(done => {resolve = done;}));
+  await tick(12);
+  window.dispatchEvent(new Event("blur"));
+  resolve({x:100,y:30});
+  await tick(15);
+  window.dispatchEvent(new Event("focus"));
+  await tick(24);
+  expect(view.find(".capture").exists()).toBe(true);
+  expect(calls("mouse_send")).toHaveLength(2);
+});
+it("never resumes a pending click after losing focus", async () => {
+  await enter();
+  await view.get(".capture").trigger("mousedown",{buttons:1});
+  window.dispatchEvent(new Event("blur"));
+  window.dispatchEvent(new Event("focus"));
+  await tick(120);
+  expect(view.find(".row").exists()).toBe(true);
+  expect(calls("mouse_send")).toHaveLength(2);
+});
 it("enters at the center on explicit request even on an internal seam and preserves clicks", async () => {
   await click("second");
   await click("开启跨屏");
