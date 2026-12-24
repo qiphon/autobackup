@@ -106,6 +106,12 @@ Android 单文件上传、批量备份和后台自动备份共用 `BaiduClient::
 
 临时网络错误时，应用在本次传输内使用内存中的检查点重试一次，重新查询缺片。进程被终止后检查点不会保留。分片大小或并发数不等于实际网速，吞吐量还受网络和百度网盘服务限制。
 
+### Linux ARM64 交叉编译 macOS
+
+`macOS cross-build on Linux ARM64` 在分支推送、版本标签、Pull Request 或手动运行时独立执行。两个 `ubuntu-24.04-arm` 作业分别用 cargo-zigbuild 编译 Apple Silicon 和 Intel 版本。第三个 ARM64 Linux 作业把两份 Mach-O 合成 Universal 应用，保留局域网和 Bonjour 权限说明，使用临时签名生成 DMG 与应用 ZIP。
+
+在该次运行的 **Artifacts → cross-macos-universal** 下载 `AutoBackup-universal.dmg` 和 `AutoBackup.app.zip`。此构建用于验证，未做 Developer ID 签名或 Apple 公证，不写入 Release 和应用升级渠道。原生 macOS 作业继续验证签名、解压和覆盖安装。交叉编译使用固定摘要的 `rust-cross/cargo-zigbuild` 镜像，使用前请核对其中 macOS SDK 的许可条款。
+
 ### GitHub Releases
 
 分支推送或手动运行分支构建时，首个通过校验的平台会发布带运行编号的预览版，其余平台完成后补到同一个版本。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v1.0.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
