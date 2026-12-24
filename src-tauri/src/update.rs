@@ -149,17 +149,63 @@ fn request_error(error: reqwest::Error) -> String {
     "网络连接失败".into()
 }
 
+static API_RESUME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn retry_delay(status: u16, headers: &reqwest::header::HeaderMap, now: u64) -> Option<u64> {
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v == "0");
+    if status != 429 && !(status == 403 && (exhausted || headers.contains_key("retry-after"))) {
+        return None;
+    }
+    let seconds = |key: &str| headers.get(key)?.to_str().ok()?.parse::<u64>().ok();
+    let reset = if exhausted {
+        seconds("x-ratelimit-reset")
+            .unwrap_or(0)
+            .saturating_sub(now)
+    } else {
+        0
+    };
+    Some(
+        seconds("retry-after")
+            .unwrap_or(0)
+            .max(reset)
+            .clamp(60, 3600),
+    )
+}
+
+#[test]
+fn distinguishes_throttling_from_permission_denial() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    assert_eq!(retry_delay(403, &headers, 100), None);
+    assert_eq!(retry_delay(429, &headers, 100), Some(60));
+    headers.insert("retry-after", "120".parse().unwrap());
+    assert_eq!(retry_delay(403, &headers, 100), Some(120));
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "500".parse().unwrap());
+    assert_eq!(retry_delay(403, &headers, 100), Some(400));
+    assert_eq!(retry_delay(200, &headers, 100), None);
+}
+
 fn metadata(http: &Client, url: &str) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let api = url.starts_with("https://api.github.com/");
+    if api && API_RESUME.load(Relaxed) > epoch_seconds() {
+        return Err("GitHub API 暂时限流".into());
+    }
     let response = http.get(url).send().map_err(request_error)?;
     let status = response.status().as_u16();
-    if status == 429
-        || (status == 403
-            && (response
-                .headers()
-                .get("x-ratelimit-remaining")
-                .is_some_and(|value| value == "0")
-                || response.headers().contains_key("retry-after")))
-    {
+    if let Some(delay) = retry_delay(status, response.headers(), epoch_seconds()) {
+        if api {
+            API_RESUME.fetch_max(epoch_seconds() + delay, Relaxed);
+        }
         return Err(format!("请求限流 HTTP {status}，请稍后重试"));
     }
     let response = response.error_for_status().map_err(request_error)?;
@@ -255,18 +301,49 @@ fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<
         .append_pair("branch", branch)
         .append_pair("per_page", "30")
         .append_pair("exclude_pull_requests", "true");
-    let runs = metadata(http, url.as_str())?;
-    let assets = metadata(http, &format!("{ROOT}/artifacts?name={name}&per_page=100"))?;
-    Ok(
-        actions::select(&runs, &assets, branch, name, installed)?.map(|a| Update {
-            tag: format!("Actions #{}", a.number),
-            build: a.build.to_string(),
-            name: format!("{name}.zip"),
-            size: a.size,
-            digest: a.digest,
-            artifact: Some(a.id),
-        }),
-    )
+    let primary = || {
+        let runs = metadata(http, url.as_str())?;
+        let assets = metadata(http, &format!("{ROOT}/artifacts?name={name}&per_page=100"))?;
+        actions::select(&runs, &assets, branch, name, installed)
+    };
+    let choice = primary().or_else(|reason| {
+        if API_RESUME.load(std::sync::atomic::Ordering::Relaxed) <= epoch_seconds() {
+            return Err(reason);
+        }
+        actions::web_lookup(
+            branch,
+            name,
+            installed,
+            |url| metadata(http, url),
+            |id| {
+                let response = http
+                    .get(actions::artifact_url(id))
+                    .header(reqwest::header::RANGE, "bytes=0-0")
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .send()
+                    .map_err(request_error)?
+                    .error_for_status()
+                    .map_err(request_error)?;
+                actions::archive_size(
+                    response.status().as_u16(),
+                    response
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok()),
+                    response.content_length(),
+                )
+            },
+        )
+        .map_err(|error| format!("{reason}。Actions 网页检查失败：{error}"))
+    })?;
+    Ok(choice.map(|a| Update {
+        tag: format!("Actions #{}", a.number),
+        build: a.build.to_string(),
+        name: format!("{name}.zip"),
+        size: a.size,
+        digest: a.digest,
+        artifact: Some(a.id),
+    }))
 }
 
 #[tauri::command]
@@ -450,9 +527,7 @@ pub async fn install_update(
     #[cfg(target_os = "android")]
     {
         let url = match update.artifact {
-            Some(id) => {
-                format!("https://nightly.link/qiphon/autobackup/actions/artifacts/{id}.zip")
-            }
+            Some(id) => actions::artifact_url(id),
             None => format!(
                 "{REPOSITORY}/releases/download/{}/{}",
                 update.tag, update.name
