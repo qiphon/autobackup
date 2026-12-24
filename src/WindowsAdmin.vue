@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
 import { ShieldCheck } from "@lucide/vue";
 import { onMounted, ref } from "vue";
 import { invoke } from "./diagnostics";
 
+defineProps<{ standalone?: boolean }>();
 const admin = ref<boolean>();
 const busy = ref(false);
 const error = ref("");
@@ -25,8 +27,11 @@ async function restart() {
 </script>
 
 <template>
-  <section v-if="admin !== undefined" class="windows-admin" aria-label="Windows 管理员权限">
-    <h3><ShieldCheck :size="18" aria-hidden="true" />Windows 管理员权限</h3>
+  <component v-if="admin !== undefined" :is="standalone ? FeaturePanel : 'section'"
+    v-bind="standalone
+      ? { name: 'windows-admin', label: 'Windows 管理员权限', icon: ShieldCheck, collapsed: true, pinned: busy || !!error }
+      : { class: 'windows-admin', 'aria-label': 'Windows 管理员权限' }">
+    <h3 v-if="!standalone"><ShieldCheck :size="18" aria-hidden="true" />Windows 管理员权限</h3>
     <template v-if="admin">
       <strong>当前以管理员身份运行</strong>
       <small>仅向可信设备开放控制。退出后正常打开应用可恢复普通模式。</small>
@@ -36,7 +41,7 @@ async function restart() {
       <button type="button" :disabled="busy" @click="restart">{{ busy ? "正在请求管理员权限…" : "以管理员身份重启" }}</button>
       <small v-if="error" role="alert">{{ error }}</small>
     </template>
-  </section>
+  </component>
 </template>
 
 <style scoped>

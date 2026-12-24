@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { CloudDownload, CloudUpload, RefreshCw, Folder, FileText } from "@lucide/vue";
+import FeaturePanel from "./FeaturePanel.vue";
 import Drive from "./Drive.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
 import { isPhoto } from "./photo";
 import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
-import { Folder, FileText } from "@lucide/vue";
 import MacFolderBackup from "./MacFolderBackup.vue";
 import { computed, onUnmounted, ref, watch } from "vue";
 
@@ -287,70 +288,76 @@ function download(file: Backup) {
 <template>
   <Drive v-if="gallery" ref="galleryView" :gallery="gallery" @dismiss="gallery = undefined" />
   <section :inert="!!gallery" class="file-backup" aria-labelledby="file-backup-heading" :aria-busy="Boolean(active)">
-    <h2 id="file-backup-heading">文件备份与下载</h2>
+    <h1 id="file-backup-heading">文件备份与下载</h1>
     <template v-if="android">
-      <button type="button" class="secondary" :disabled="!!active" @click="single">上传单个文件</button>
-      <small>选择后直接上传，已有同名文件将跳过。</small>
-      <div class="auth-form">
-        <fieldset class="choices" :disabled="Boolean(active)">
-          <legend>备份范围 · 可多选</legend>
-          <label v-for="[mode, title] in choices" :key="mode">
-            <input type="checkbox" v-model="scopes" :value="mode" />{{ title }}
-          </label>
-        </fieldset>
-        <button class="secondary" type="button" :disabled="Boolean(active) || !scopes.length" @click="select">
-          {{ scopes.includes("files") ? "选择文件" : scopes.includes("folder") ? "选择文件夹" : "扫描文件" }}
-        </button>
-        <template v-if="selected.length">
-          <label class="all"><input type="checkbox" :checked="chosen.length === selected.length"
-            :indeterminate="chosen.length > 0 && chosen.length < selected.length" :disabled="!!active"
-            @change="excluded = ($event.target as HTMLInputElement).checked ? new Set() : new Set(selected.map(f => f.index))" />
-            全选 · 已选 {{ chosen.length }} / {{ selected.length }}</label>
-          <ul class="backup-files pick-list">
-            <li v-for="file in selected.slice(0, limit)" :key="file.index">
-              <label class="file-choice"><input type="checkbox" :disabled="!!active" :checked="!excluded.has(file.index)"
-                @change="excluded.has(file.index) ? excluded.delete(file.index) : excluded.add(file.index)" />
-                <span class="file-name" :title="file.name">{{ file.name }}</span></label>
-            </li>
-          </ul>
-          <button v-if="limit < selected.length" class="secondary" @click="limit += 50">显示更多文件</button>
-          <small>自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
-          <button class="primary" type="button" :disabled="!!active || !chosen.length" @click="upload(chosen)">
-            备份 {{ chosen.length }} 个文件
+      <FeaturePanel name="manual" label="手动备份" :icon="CloudUpload" hint="选择文件或扫描相册"
+        :note="selected.length ? '已选 ' + chosen.length : ''">
+        <button type="button" class="secondary" :disabled="!!active" @click="single">上传单个文件</button>
+        <small>选择后直接上传，已有同名文件将跳过。</small>
+        <div class="auth-form">
+          <fieldset class="choices" :disabled="Boolean(active)">
+            <legend>备份范围 · 可多选</legend>
+            <label v-for="[mode, title] in choices" :key="mode">
+              <input type="checkbox" v-model="scopes" :value="mode" />{{ title }}
+            </label>
+          </fieldset>
+          <button class="secondary" type="button" :disabled="Boolean(active) || !scopes.length" @click="select">
+            {{ scopes.includes("files") ? "选择文件" : scopes.includes("folder") ? "选择文件夹" : "扫描文件" }}
           </button>
-        </template>
-      </div>
-      <div class="automatic">
-        <fieldset class="choices" :disabled="changing">
-          <legend>后台自动备份 · 每小时检查</legend>
-          <label v-for="[mode,title] in choices.slice(2)" :key="mode">
-            <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
-              @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
-          </label>
-          <label>
-            <input type="checkbox" value="tree" :checked="!!schedule.treeName"
-              @change="configure(($event.target as HTMLInputElement).checked ? 'pickFolder' : 'removeFolder')" />
-            指定文件夹内所有文件
-          </label>
-        </fieldset>
-        <button v-if="schedule.treeName" type="button" class="secondary" :disabled="changing"
-          @click="configure('pickFolder')">更换文件夹 · {{ schedule.treeName }}</button>
-        <small>包含子目录中的文档、音频、压缩包等所有类型。同名文件只上传一次。</small>
-        <label class="all">
-          <input type="checkbox" role="switch" :checked="!!schedule.allowMobile" :disabled="changing"
-            @change="changeNetwork" />
-          允许使用移动网络自动上传
-        </label>
-        <small>{{ schedule.allowMobile ? "自动备份可能消耗移动流量。" : "仅在 Wi-Fi 下自动备份，手动上传不受限制。" }}</small>
-        <button v-if="pendingMode && scheduleError" class="secondary" type="button"
-          :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
-        <div class="sync-times">
-          <div>上次检查完成：{{ timestamp(schedule.lastCheck) }}</div>
-          <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
+          <template v-if="selected.length">
+            <label class="all"><input type="checkbox" :checked="chosen.length === selected.length"
+              :indeterminate="chosen.length > 0 && chosen.length < selected.length" :disabled="!!active"
+              @change="excluded = ($event.target as HTMLInputElement).checked ? new Set() : new Set(selected.map(f => f.index))" />
+              全选 · 已选 {{ chosen.length }} / {{ selected.length }}</label>
+            <ul class="backup-files pick-list">
+              <li v-for="file in selected.slice(0, limit)" :key="file.index">
+                <label class="file-choice"><input type="checkbox" :disabled="!!active" :checked="!excluded.has(file.index)"
+                  @change="excluded.has(file.index) ? excluded.delete(file.index) : excluded.add(file.index)" />
+                  <span class="file-name" :title="file.name">{{ file.name }}</span></label>
+              </li>
+            </ul>
+            <button v-if="limit < selected.length" class="secondary" @click="limit += 50">显示更多文件</button>
+            <small>自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
+            <button class="primary" type="button" :disabled="!!active || !chosen.length" @click="upload(chosen)">
+              备份 {{ chosen.length }} 个文件
+            </button>
+          </template>
         </div>
-        <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
-        <CloudTargets :folder="folder" />
-      </div>
+      </FeaturePanel>
+      <FeaturePanel name="automatic" label="自动备份" :icon="RefreshCw" hint="备份范围、上传网络与检查记录"
+        :note="schedule.mode !== 'off' || schedule.treeName ? '已开启' : '未开启'" :pinned="!!scheduleError" collapsed>
+        <div class="automatic">
+          <fieldset class="choices" :disabled="changing">
+            <legend>后台自动备份 · 每小时检查</legend>
+            <label v-for="[mode,title] in choices.slice(2)" :key="mode">
+              <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
+                @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
+            </label>
+            <label>
+              <input type="checkbox" value="tree" :checked="!!schedule.treeName"
+                @change="configure(($event.target as HTMLInputElement).checked ? 'pickFolder' : 'removeFolder')" />
+              指定文件夹内所有文件
+            </label>
+          </fieldset>
+          <button v-if="schedule.treeName" type="button" class="secondary" :disabled="changing"
+            @click="configure('pickFolder')">更换文件夹 · {{ schedule.treeName }}</button>
+          <small>包含子目录中的文档、音频、压缩包等所有类型。同名文件只上传一次。</small>
+          <label class="all">
+            <input type="checkbox" role="switch" :checked="!!schedule.allowMobile" :disabled="changing"
+              @change="changeNetwork" />
+            允许使用移动网络自动上传
+          </label>
+          <small>{{ schedule.allowMobile ? "自动备份可能消耗移动流量。" : "仅在 Wi-Fi 下自动备份，手动上传不受限制。" }}</small>
+          <button v-if="pendingMode && scheduleError" class="secondary" type="button"
+            :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
+          <div class="sync-times">
+            <div>上次检查完成：{{ timestamp(schedule.lastCheck) }}</div>
+            <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
+          </div>
+          <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
+        </div>
+      </FeaturePanel>
+      <CloudTargets :folder="folder" />
     </template>
     <MacFolderBackup v-else-if="macFolders" :folder="folder" @working="macBusy = $event" />
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>
@@ -384,41 +391,43 @@ function download(file: Backup) {
         </li>
       </ul>
     </section>
-    <button class="secondary" type="button" :disabled="Boolean(active)"
-      @click="task('正在读取网盘备份…', () => fetchPage(folder))">查看网盘备份</button>
-    <p v-if="listingLoaded && !files.length && !hasMore">该应用目录中暂无备份文件。</p>
-    <section v-if="files.length" class="cloud">
-      <div v-if="!category" class="folders">
-        <button v-for="group in folders" :key="group.name" class="folder-card"
-          :aria-label="'打开' + group.name + '文件夹'" @click="category = group.name">
-          <Folder :size="32" fill="#bfe5ce" aria-hidden="true" />
-          <strong>{{ group.name }}</strong><small>{{ group.count }} 个文件</small>
-        </button>
-      </div>
-      <div v-else class="crumb"><button type="button" @click="category = ''">返回文件夹</button> / {{ category }}</div>
-      <small v-if="hasMore">仅统计已加载的文件，加载更多可查看其他备份。</small>
-      <ul class="backup-files" v-show="category">
-        <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
-          <DriveThumbnail v-if="isPhoto(file.name)" :directory="'/apps/' + folder.trim()" :id="file.id" />
-          <FileText v-else :size="21" aria-hidden="true" />
-          <div class="cloud-info">
-            <span class="file-name" :title="file.name">{{ file.name }}</span>
-            <small>{{ size(file.size) }}</small>
-          </div>
-          <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
-            :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
-          <button v-if="isPhoto(file.name)" type="button" class="secondary" :disabled="!!active"
-            :aria-label="`预览 ${file.name}`" @click="gallery = {directory:'/apps/' + folder.trim(), files:visibleFiles, id:file.id}">预览</button>
-        </li>
-      </ul>
-    </section>
-    <button v-if="hasMore" class="secondary" type="button" :disabled="Boolean(active)"
-      @click="task('正在读取网盘备份…', () => fetchPage(folder, true))">加载更多</button>
+    <FeaturePanel name="cloud-files" label="网盘备份" :icon="CloudDownload" hint="浏览备份目录、预览和下载"
+      :note="files.length ? files.length + ' 项' : ''" :collapsed="android || macFolders">
+      <button class="secondary" type="button" :disabled="Boolean(active)"
+        @click="task('正在读取网盘备份…', () => fetchPage(folder))">查看网盘备份</button>
+      <p v-if="listingLoaded && !files.length && !hasMore">该应用目录中暂无备份文件。</p>
+      <section v-if="files.length" class="cloud">
+        <div v-if="!category" class="folders">
+          <button v-for="group in folders" :key="group.name" class="folder-card"
+            :aria-label="'打开' + group.name + '文件夹'" @click="category = group.name">
+            <Folder :size="32" fill="#bfe5ce" aria-hidden="true" />
+            <strong>{{ group.name }}</strong><small>{{ group.count }} 个文件</small>
+          </button>
+        </div>
+        <div v-else class="crumb"><button type="button" @click="category = ''">返回文件夹</button> / {{ category }}</div>
+        <small v-if="hasMore">仅统计已加载的文件，加载更多可查看其他备份。</small>
+        <ul class="backup-files" v-show="category">
+          <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
+            <DriveThumbnail v-if="isPhoto(file.name)" :directory="'/apps/' + folder.trim()" :id="file.id" />
+            <FileText v-else :size="21" aria-hidden="true" />
+            <div class="cloud-info">
+              <span class="file-name" :title="file.name">{{ file.name }}</span>
+              <small>{{ size(file.size) }}</small>
+            </div>
+            <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
+              :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
+            <button v-if="isPhoto(file.name)" type="button" class="secondary" :disabled="!!active"
+              :aria-label="`预览 ${file.name}`" @click="gallery = {directory:'/apps/' + folder.trim(), files:visibleFiles, id:file.id}">预览</button>
+          </li>
+        </ul>
+      </section>
+      <button v-if="hasMore" class="secondary" type="button" :disabled="Boolean(active)"
+        @click="task('正在读取网盘备份…', () => fetchPage(folder, true))">加载更多</button>
+    </FeaturePanel>
   </section>
 </template>
 
 <style scoped>
-.file-backup h2 { font-size: 22px; }
 .choices, .folders { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(126px,100%),1fr)); gap: 8px; }
 .choices legend { padding: 0 0 10px; }
 .choices label, .file-choice, .all { display: flex; align-items: center; min-height: 46px; gap: 8px; cursor: pointer; }

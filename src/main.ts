@@ -24,9 +24,10 @@ if (viewer) {
   createApp(App).mount("#app");
 }
 
+if (!viewer && /Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
 if (!viewer && "__TAURI_INTERNALS__" in window) {
   void invoke<boolean>("television_mode").catch(() => false).then(tv => {
-    if (tv || /Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
+    if (tv) enableTvNavigation();
   });
   const requestExit = () => window.dispatchEvent(new Event("autobackup-exit"));
   void onBackButtonPress(() => {

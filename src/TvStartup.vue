@@ -73,7 +73,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.startup { display: grid; gap: 12px; margin-block: 16px; }
+.startup { display: grid; gap: 12px; }
 .startup div { display: flex; flex-wrap: wrap; gap: 8px; }
 .startup button[role=switch] { display: flex; justify-content: space-between; }
 .startup button[aria-checked=true] { background: var(--primary); color: var(--primary-foreground); }

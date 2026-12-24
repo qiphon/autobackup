@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
 import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
@@ -445,107 +446,110 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <section v-if="platformError" ref="panel" tabindex="-1" aria-label="键鼠共享" data-lan-section="键鼠共享">
-    <h3><Keyboard :size="19"/>键鼠共享</h3>
-    <small role="status">暂时无法识别本机系统，请重试。</small>
-    <button type="button" @click="detectPlatform">重新检测</button>
-  </section>
-  <section v-else-if="['macos','windows','linux'].includes(platform)" ref="panel" tabindex="-1"
-    aria-label="键鼠共享" data-lan-section="键鼠共享">
-    <h3><Keyboard :size="19"/>键鼠共享 <span class="current">{{ peer?.name }}</span></h3>
-    <WindowsAdmin v-if="platform === 'windows'" />
-    <div class="setting">
-      <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
-        <input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />
-      </label>
-      <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
-    </div>
-    <p v-if="clipError" role="alert">{{ clipError }}</p>
-    <template v-if="mode === 'idle'">
-      <div class="directions">
-        <div>
-          <strong>本机 <ArrowRight :size="16"/> <span>{{ peer?.name }}</span></strong>
-          <small>鼠标留在本机，输入到对方当前光标位置。</small>
-          <button type="button" :disabled="!peer" class="primary" @click="typeRemote"><Keyboard :size="16"/>仅共享键盘</button>
-        </div>
-        <div>
-          <strong><span>{{ peer?.name }}</span> <ArrowRight :size="16"/> 本机</strong>
-          <small>先在此允许，再让对方选择「仅共享键盘」。</small>
-          <button type="button" :disabled="!peer" @click="allow(true)">仅允许键盘输入</button>
-        </div>
+  <FeaturePanel v-if="platformError || ['macos','windows','linux'].includes(platform)" name="lan-input"
+    label="键鼠共享" :icon="Keyboard" :pinned="!!platformError || mode !== 'idle' || clips || !!error || !!clipError"
+    hint="多设备布局、跨屏控制与剪贴板">
+    <section v-if="platformError" ref="panel" tabindex="-1" aria-label="键鼠共享" data-lan-section="键鼠共享">
+      <small role="status">暂时无法识别本机系统，请重试。</small>
+      <button type="button" @click="detectPlatform">重新检测</button>
+    </section>
+    <section v-else ref="panel" tabindex="-1"
+      aria-label="键鼠共享" data-lan-section="键鼠共享">
+      <h3>当前设备 <span class="current">{{ peer?.name }}</span></h3>
+      <WindowsAdmin v-if="platform === 'windows'" />
+      <div class="setting">
+        <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
+          <input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />
+        </label>
+        <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
       </div>
-      <h3><MousePointer2 :size="18"/>鼠标跨屏</h3>
-      <div class="layout">
-        <header><strong>多设备布局</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
-        <div class="scroll">
-          <div class="board" :style="{ '--n': columns }">
-            <div class="local" :class="side" :style="{gridColumn:radius+1,gridRow:radius+1}"><Laptop :size="24"/>本机</div>
-            <button v-for="p in peers" :key="p.link" class="device" :title="p.name"
-              :aria-pressed="selected === p.link" :style="cell(p.link)" @click="selected = p.link"
-              @pointerdown="begin($event,p.link)" @pointermove="track($event)" @pointerup="track($event,true)"
-              @lostpointercapture="drag = undefined" @keydown="nudge($event,p.link)"><span>{{ p.name }}</span></button>
+      <p v-if="clipError" role="alert">{{ clipError }}</p>
+      <template v-if="mode === 'idle'">
+        <div class="directions">
+          <div>
+            <strong>本机 <ArrowRight :size="16"/> <span>{{ peer?.name }}</span></strong>
+            <small>鼠标留在本机，输入到对方当前光标位置。</small>
+            <button type="button" :disabled="!peer" class="primary" @click="typeRemote"><Keyboard :size="16"/>仅共享键盘</button>
+          </div>
+          <div>
+            <strong><span>{{ peer?.name }}</span> <ArrowRight :size="16"/> 本机</strong>
+            <small>先在此允许，再让对方选择「仅共享键盘」。</small>
+            <button type="button" :disabled="!peer" @click="allow(true)">仅允许键盘输入</button>
           </div>
         </div>
-        <small>拖动设备或用方向键排列，重叠时交换位置。选中设备后开启跨屏。</small>
-      </div>
-      <label>已配对设备
-        <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
-      </label>
-      <div class="setting">
-        <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" v-model="keyboard" /></label>
-        <small>两台电脑都需开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
-      </div>
-      <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
-      <button :disabled="!peer" @click="allow()">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
-      <div class="row">
-        <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
-          <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
-          <option value="top">对方在上方</option><option value="bottom">对方在下方</option>
-        </select>
-        <button :disabled="!peer" @click="arm">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
-      </div>
-      <small>请先在对方电脑上允许控制。macOS 需要辅助功能权限，Linux 需要 X11。</small>
-    </template>
-    <div v-else-if="mode === 'typing'" class="typing">
-      <strong role="status">{{ connected ? '键盘已连接至 ' : '正在连接 ' }}{{ peer?.name }}</strong>
-      <small>聚焦下方输入区时按键会发给对方。Ctrl 与 ⌘ 自动适配，按 Esc 或移开焦点停止。</small>
-      <textarea ref="input" aria-label="仅共享键盘输入" :readonly="!connected" rows="2"
-        :placeholder="connected ? '在这里输入，文字将出现在对方设备上' : '正在等待授权…'"
-        autocapitalize="off" autocomplete="off" :spellcheck="false" @keydown="connected && forwardKey($event)"
-        @compositionend="composed" @beforeinput="insertText" @input="inputFallback" @paste.prevent @blur="stop()" />
-      <button type="button" @mousedown.prevent @click="stop()">停止共享键盘（Esc）</button>
-    </div>
-    <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
-    <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
-      @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
-      @wheel.prevent="scroll">
-      <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
-        autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
-      正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
-    </div>
-    <template v-else-if="onlyKeys">
-      <p role="status">已允许 {{ peer?.name }} 使用本机键盘。请点击要输入的位置，鼠标仍由本机控制。</p>
-      <button type="button" @click="stop()">停止接收键盘（Esc）</button>
-    </template>
-    <template v-else>
-      <p v-if="mode === 'receive'" role="status">已允许 {{ peer?.name }} 控制本机鼠标</p>
-      <p v-else role="status">
-        <template v-if="enterRequested">正在连接 {{ peer?.name }}…</template>
-        <template v-else-if="error">跨屏仍在待命。移开鼠标，再触碰{{ names[side] }}侧外边缘重试。</template>
-        <template v-else>跨屏待命。移到本机屏幕{{ names[side] }}侧外边缘时，将验证 {{ peer?.name }} 的控制授权。</template>
-      </p>
-      <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
-        <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
-      </button>
-      <small v-if="keyboard">键盘共享已开启</small>
-      <template v-else>
-        <small>当前仅共享鼠标。两端都需开启键盘共享。</small>
-        <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
+        <h3><MousePointer2 :size="18"/>鼠标跨屏</h3>
+        <div class="layout">
+          <header><strong>多设备布局</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
+          <div class="scroll">
+            <div class="board" :style="{ '--n': columns }">
+              <div class="local" :class="side" :style="{gridColumn:radius+1,gridRow:radius+1}"><Laptop :size="24"/>本机</div>
+              <button v-for="p in peers" :key="p.link" class="device" :title="p.name"
+                :aria-pressed="selected === p.link" :style="cell(p.link)" @click="selected = p.link"
+                @pointerdown="begin($event,p.link)" @pointermove="track($event)" @pointerup="track($event,true)"
+                @lostpointercapture="drag = undefined" @keydown="nudge($event,p.link)"><span>{{ p.name }}</span></button>
+            </div>
+          </div>
+          <small>拖动设备或用方向键排列，重叠时交换位置。选中设备后开启跨屏。</small>
+        </div>
+        <label>已配对设备
+          <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
+        </label>
+        <div class="setting">
+          <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" v-model="keyboard" /></label>
+          <small>两台电脑都需开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+        </div>
+        <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
+        <button :disabled="!peer" @click="allow()">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
+        <div class="row">
+          <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
+            <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
+            <option value="top">对方在上方</option><option value="bottom">对方在下方</option>
+          </select>
+          <button :disabled="!peer" @click="arm">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
+        </div>
+        <small>请先在对方电脑上允许控制。macOS 需要辅助功能权限，Linux 需要 X11。</small>
       </template>
-      <button @click="stop()">停止共享鼠标（Esc）</button>
-    </template>
-    <p v-if="error" role="alert">{{ error }}</p>
-  </section>
+      <div v-else-if="mode === 'typing'" class="typing">
+        <strong role="status">{{ connected ? '键盘已连接至 ' : '正在连接 ' }}{{ peer?.name }}</strong>
+        <small>聚焦下方输入区时按键会发给对方。Ctrl 与 ⌘ 自动适配，按 Esc 或移开焦点停止。</small>
+        <textarea ref="input" aria-label="仅共享键盘输入" :readonly="!connected" rows="2"
+          :placeholder="connected ? '在这里输入，文字将出现在对方设备上' : '正在等待授权…'"
+          autocapitalize="off" autocomplete="off" :spellcheck="false" @keydown="connected && forwardKey($event)"
+          @compositionend="composed" @beforeinput="insertText" @input="inputFallback" @paste.prevent @blur="stop()" />
+        <button type="button" @mousedown.prevent @click="stop()">停止共享键盘（Esc）</button>
+      </div>
+      <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
+      <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
+        @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
+        @wheel.prevent="scroll">
+        <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
+          autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
+        正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+      </div>
+      <template v-else-if="onlyKeys">
+        <p role="status">已允许 {{ peer?.name }} 使用本机键盘。请点击要输入的位置，鼠标仍由本机控制。</p>
+        <button type="button" @click="stop()">停止接收键盘（Esc）</button>
+      </template>
+      <template v-else>
+        <p v-if="mode === 'receive'" role="status">已允许 {{ peer?.name }} 控制本机鼠标</p>
+        <p v-else role="status">
+          <template v-if="enterRequested">正在连接 {{ peer?.name }}…</template>
+          <template v-else-if="error">跨屏仍在待命。移开鼠标，再触碰{{ names[side] }}侧外边缘重试。</template>
+          <template v-else>跨屏待命。移到本机屏幕{{ names[side] }}侧外边缘时，将验证 {{ peer?.name }} 的控制授权。</template>
+        </p>
+        <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
+          <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
+        </button>
+        <small v-if="keyboard">键盘共享已开启</small>
+        <template v-else>
+          <small>当前仅共享鼠标。两端都需开启键盘共享。</small>
+          <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
+        </template>
+        <button @click="stop()">停止共享鼠标（Esc）</button>
+      </template>
+      <p v-if="error" role="alert">{{ error }}</p>
+    </section>
+  </FeaturePanel>
 </template>
 <style scoped>
 .sharing-option { display:flex; align-items:center; gap:8px; }
@@ -564,7 +568,7 @@ onUnmounted(() => {
 .directions strong span { min-width:0; color:var(--primary); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 h3 svg, label svg { color:var(--primary); }
 .ime { position:absolute; width:1px; height:1px; min-height:0; opacity:0; pointer-events:none; }
-section { display: grid; gap: 10px; padding-block: 14px; min-width: 0; }
+section[tabindex] { display: grid; gap: 10px; min-width: 0; }
 .row, h3 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 1 1 120px; }
 small { color: var(--muted-foreground); }

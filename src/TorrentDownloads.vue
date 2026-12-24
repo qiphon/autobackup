@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import FeaturePanel from "./FeaturePanel.vue";
+import { DownloadCloud } from "@lucide/vue";
+import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "./diagnostics";
 
 type Task = {id:number; name:string; state:string; done:number; total:number; path:string; mobile:boolean; finished:boolean};
-const panel = ref<HTMLDetailsElement>();
+const panel = ref<InstanceType<typeof FeaturePanel>>();
 const picker = ref<HTMLInputElement>();
 const link = ref("");
 const folder = ref("");
@@ -26,8 +28,8 @@ function prepare(url = "", id = "", name = "") {
   seedName.value = name;
   message.value = "";
   if (panel.value) {
-    panel.value.open = true;
-    panel.value.scrollIntoView?.({ block: "nearest" });
+    panel.value.reveal();
+    nextTick(() => panel.value?.$el.scrollIntoView?.({ block: "start" }));
   }
 }
 defineExpose({prepare});
@@ -57,7 +59,7 @@ async function refresh() {
 }
 onMounted(() => {
   void refresh();
-  timer = setInterval(() => { if (panel.value?.open) void refresh(); }, 1500);
+  timer = setInterval(() => { if (panel.value?.expanded) void refresh(); }, 1500);
 });
 onUnmounted(() => { version++; clearInterval(timer); });
 
@@ -97,8 +99,8 @@ function status(task: Task) {
 </script>
 
 <template>
-  <details ref="panel" class="download-section bt">
-    <summary>BT 下载 · {{ tasks.length }} 个任务</summary>
+  <FeaturePanel ref="panel" class="download-section bt" name="torrents" label="BT 下载"
+    :icon="DownloadCloud" :note="tasks.length + ' 个任务'" hint="磁力链接和种子文件" collapsed>
     <p class="section-description">仅下载有权获取的内容。连接其他节点会公开你的 IP 并消耗流量。已禁用文件上传。</p>
     <form class="auth-form" @submit.prevent="run('add')">
       <fieldset :disabled="busy">
@@ -128,12 +130,11 @@ function status(task: Task) {
         <button class="secondary" :disabled="busy" @click="run('delete',task)">删除任务和文件</button>
       </div>
     </article>
-  </details>
+  </FeaturePanel>
 </template>
 
 <style scoped>
 .bt { overflow-wrap: anywhere; min-width: 0; }
-summary { cursor: pointer; font-weight: 600; padding-block: 12px; }
 fieldset, article, label { display: grid; gap: 10px; min-width: 0; }
 fieldset { border: 0; padding: 0; margin: 0; }
 input, progress { min-width: 0; width: 100%; }

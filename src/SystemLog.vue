@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { ScrollText } from "@lucide/vue";
+import { television } from "./tvNavigation";
+import { ChevronDown, ScrollText } from "@lucide/vue";
 
 const opened = ref(false);
 const loading = ref(false);
+const loaded = ref(false);
 const text = ref("");
 const error = ref("");
 const next = ref<number | null>(null);
@@ -12,6 +14,7 @@ const panel = ref<HTMLElement>();
 
 async function read(offset = 0) {
   if (loading.value) return;
+  loaded.value = true;
   loading.value = true;
   error.value = "";
   try {
@@ -27,24 +30,30 @@ async function read(offset = 0) {
 }
 
 function toggle() {
+  if (television.value) return;
   opened.value = !opened.value;
   if (opened.value) void read();
 }
 </script>
 
 <template>
-  <section class="card logs" aria-label="系统日志">
-    <button :aria-expanded="opened" aria-controls="system-log" @click="toggle">
-      <ScrollText :size="18" aria-hidden="true" />{{ opened ? "关闭系统日志" : "打开系统日志" }}
-    </button>
-    <div id="system-log" v-if="opened">
+  <section class="feature-panel logs" aria-label="系统日志">
+    <h2 class="panel-title">
+      <component :is="television ? 'span' : 'button'" class="panel-heading"
+        :aria-expanded="television ? undefined : opened" :aria-controls="opened ? 'system-log' : undefined" @click="toggle">
+        <span class="panel-icon"><ScrollText :size="19" aria-hidden="true" /></span>
+        <span class="panel-label">{{ television ? "系统日志" : opened ? "关闭系统日志" : "打开系统日志" }}</span>
+        <ChevronDown v-if="!television" class="panel-chevron" :size="18" aria-hidden="true" />
+      </component>
+    </h2>
+    <div id="system-log" class="panel-content" v-if="opened || television">
       <p>仅保存在本机，最多 5 MiB。空间不足时自动删除最早的日志。</p>
       <div class="actions">
-        <button :disabled="loading" @click="read()">刷新日志</button>
+        <button :disabled="loading" @click="read()">{{ loaded ? "刷新日志" : "读取日志" }}</button>
         <button v-if="next !== null" :disabled="loading" @click="read(next)">查看更早日志</button>
       </div>
       <p v-if="error" role="alert">{{ error }}</p>
-      <p v-else-if="loading || !text" role="status">{{ loading ? "读取中…" : "暂无日志" }}</p>
+      <p v-else-if="loaded && (loading || !text)" role="status">{{ loading ? "读取中…" : "暂无日志" }}</p>
       <pre v-show="text" ref="panel" tabindex="0" aria-label="系统日志内容">{{ text }}</pre>
     </div>
   </section>

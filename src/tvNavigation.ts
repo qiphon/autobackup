@@ -1,3 +1,7 @@
+import { ref } from "vue";
+
+export const television = ref(false);
+
 const controls = "button, a[href], input, textarea, select, summary, [tabindex], [contenteditable=true]";
 
 function visible(el: HTMLElement) {
@@ -80,6 +84,7 @@ export function navigateTv(event: KeyboardEvent) {
 }
 
 export function enableTvNavigation() {
+  television.value = true;
   document.documentElement.classList.add("tv");
   window.addEventListener("keydown", navigateTv);
   if (document.activeElement === document.body) {

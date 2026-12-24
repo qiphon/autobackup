@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InlineDetails from "./InlineDetails.vue";
 import { computed, onBeforeUnmount, ref } from "vue";
 import { lanFileSize } from "./lanFileSize";
 import { invoke } from "@tauri-apps/api/core";
@@ -119,11 +120,11 @@ defineExpose({ add, choose: () => picker.value?.click(), busy });
     </template>
     <p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <details v-if="completed.length">
-      <summary><Check :size="15"/>已送达 · {{ completed[0] }}</summary>
+    <InlineDetails v-if="completed.length">
+      <template #title><Check :size="15"/>已送达 · {{ completed[0] }}</template>
       <small>本次连接最近发送的文件，可在对方「传输记录」中下载。</small>
       <p v-for="(name,i) in completed" :key="i">{{ name }}</p>
-    </details>
+    </InlineDetails>
   </section>
 </template>
 
@@ -140,7 +141,7 @@ li { padding-block:4px; min-height:36px; }
 li span { flex:1; }
 li small { flex:none; }
 li button { min-width:38px; min-height:38px; }
-summary { color:var(--primary); cursor:pointer; font-size:14px; }
-summary svg { vertical-align:middle; margin-right:4px; }
+section :deep(.inline-title) { color:var(--primary); }
+
 @container (max-width: 340px) { .target { flex-basis:100%; } header button { flex:1; } }
 </style>

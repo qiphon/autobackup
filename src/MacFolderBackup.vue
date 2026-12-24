@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { FolderSync, Folder } from "@lucide/vue";
+import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
-import { Folder } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Plan = {
@@ -70,8 +71,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="mac-folder" aria-label="文件夹自动备份">
-    <strong>文件夹自动备份</strong>
+  <FeaturePanel class="mac-folder" name="mac-folders" label="文件夹自动备份" :icon="FolderSync"
+    :note="plan?.enabled ? '已开启' : '未开启'" :pinned="!!action || !!error" hint="选择本机文件夹，按小时检查更新">
     <small>开启后立即检查，应用运行期间每小时检查一次，重新打开后补查。包含子文件夹，跳过隐藏项、符号链接和空文件。</small>
     <div v-if="plan?.root" class="paths">
       <div>本机 · {{ plan.root }}</div>
@@ -94,11 +95,10 @@ onUnmounted(() => {
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <small v-else role="status">{{ action === "run" ? (plan?.enabled ? "正在检查并上传新文件和修改过的文件…" : "当前文件处理完成后暂停。")
       : action === "pick" ? "请在系统窗口中选择文件夹。" : plan?.enabled ? plan.message || "已开启自动备份" : plan?.root ? "自动备份未开启" : "" }}</small>
-  </section>
+  </FeaturePanel>
 </template>
 
 <style scoped>
-.mac-folder { display: grid; gap: 12px; min-width: 0; }
 .paths { overflow-wrap: anywhere; background: var(--muted); border-radius: var(--radius); padding: 12px; }
 .paths small { display: block; margin-top: 6px; }
 </style>

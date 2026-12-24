@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { ExternalLink, Monitor, ScreenShare, X } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
@@ -225,48 +226,50 @@ onUnmounted(() => {
     :style="{ '--columns': Math.max(1, Math.ceil(Math.sqrt(frames.length))) }">
     <img v-for="[link, view] in frames" :key="link" :src="view.image" :alt="view.name + ' 的屏幕'" />
   </div>
-  <section v-else class="casting" aria-label="局域网投屏" data-lan-section="屏幕投送">
-    <h3><ScreenShare :size="18" /> 屏幕投送</h3>
-    <label>发送画质（长边上限）
-      <select v-model.number="quality" :disabled="pending || (!!sending && ['android', 'ios'].includes(platform))">
-        <option value="960">流畅 · 960 px</option><option value="1440">高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option>
-      </select>
-    </label>
-    <small v-if="sending && ['android', 'ios'].includes(platform)">停止投屏后可更改画质。</small>
-    <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
-    <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
-    <div v-if="sending" class="live" role="status">
-      <span>{{ pending ? "等待授权" : "正在投屏" }} · {{ sending.name }}</span>
-      <button @click="stop">停止投屏</button>
+  <FeaturePanel v-else name="lan-cast" label="屏幕投送" :icon="ScreenShare" data-lan-section="屏幕投送"
+    :pinned="!!sending || views.size > 0" hint="发送画质与多设备观看">
+    <div class="casting" role="region" aria-label="局域网投屏">
+      <label>发送画质（长边上限）
+        <select v-model.number="quality" :disabled="pending || (!!sending && ['android', 'ios'].includes(platform))">
+          <option value="960">流畅 · 960 px</option><option value="1440">高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option>
+        </select>
+      </label>
+      <small v-if="sending && ['android', 'ios'].includes(platform)">停止投屏后可更改画质。</small>
+      <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
+      <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
+      <div v-if="sending" class="live" role="status">
+        <span>{{ pending ? "等待授权" : "正在投屏" }} · {{ sending.name }}</span>
+        <button @click="stop">停止投屏</button>
+      </div>
+      <div v-for="peer in devices" :key="peer.link" class="controls">
+        <strong>{{ peer.name }}</strong>
+        <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
+        <button v-if="desktop && !views.has(peer.link)" :disabled="opening" @click="setViewer(peer.link)">
+          <ExternalLink :size="16" />{{ detached.includes(peer.link) ? "显示独立窗口" : "独立窗口打开" }}
+        </button>
+        <button :disabled="opening" :aria-pressed="views.has(peer.link) || detached.includes(peer.link)" @click="toggleViewer(peer)">
+          <Monitor :size="16" />{{ views.has(peer.link) || detached.includes(peer.link) ? "停止观看" : "观看投屏" }}
+        </button>
+      </div>
+      <p v-if="problem" role="alert">{{ problem }}</p>
+      <div v-if="views.size" class="screens">
+        <figure v-for="[link, view] in views" :key="link">
+          <figcaption><span>{{ view.name }}</span>
+            <button v-if="desktop" :disabled="opening" @click="setViewer(link)">
+              <ExternalLink :size="16" />独立窗口打开
+            </button>
+            <button :aria-label="'关闭 ' + view.name + ' 的投屏'" @click="closeView(link)"><X :size="16" /></button></figcaption>
+          <img v-if="view.image" :src="view.image" :alt="view.name + ' 的屏幕'" />
+          <p v-else role="status">{{ view.state }}</p>
+        </figure>
+      </div>
     </div>
-    <div v-for="peer in devices" :key="peer.link" class="controls">
-      <strong>{{ peer.name }}</strong>
-      <button :disabled="!platform || pending || !!sending" @click="start(peer)">向对方投屏</button>
-      <button v-if="desktop && !views.has(peer.link)" :disabled="opening" @click="setViewer(peer.link)">
-        <ExternalLink :size="16" />{{ detached.includes(peer.link) ? "显示独立窗口" : "独立窗口打开" }}
-      </button>
-      <button :disabled="opening" :aria-pressed="views.has(peer.link) || detached.includes(peer.link)" @click="toggleViewer(peer)">
-        <Monitor :size="16" />{{ views.has(peer.link) || detached.includes(peer.link) ? "停止观看" : "观看投屏" }}
-      </button>
-    </div>
-    <p v-if="problem" role="alert">{{ problem }}</p>
-    <div v-if="views.size" class="screens">
-      <figure v-for="[link, view] in views" :key="link">
-        <figcaption><span>{{ view.name }}</span>
-          <button v-if="desktop" :disabled="opening" @click="setViewer(link)">
-            <ExternalLink :size="16" />独立窗口打开
-          </button>
-          <button :aria-label="'关闭 ' + view.name + ' 的投屏'" @click="closeView(link)"><X :size="16" /></button></figcaption>
-        <img v-if="view.image" :src="view.image" :alt="view.name + ' 的屏幕'" />
-        <p v-else role="status">{{ view.state }}</p>
-      </figure>
-    </div>
-  </section>
+  </FeaturePanel>
 </template>
 
 <style scoped>
-.casting { display: grid; min-width: 0; gap: 10px; padding-block: 16px; border-block: 1px solid var(--border); }
-h3, .controls, .live, figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.casting { display: grid; min-width: 0; gap: 10px; }
+.controls, .live, figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 strong, .live span { margin-right: auto; overflow-wrap: anywhere; }
 small { color: var(--muted-foreground); }
 .live, [role=alert] { color: var(--destructive); }

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import InlineDetails from "./InlineDetails.vue";
+import { BookOpen } from "@lucide/vue";
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 const portal = "https://pan.baidu.com/union";
@@ -10,13 +12,13 @@ async function visit() {
 }
 </script>
 <template>
-  <details class="help">
-    <summary>使用帮助 · 百度网盘权限申请</summary>
+  <InlineDetails class="help">
+    <template #title><span class="panel-icon"><BookOpen :size="19" /></span>使用帮助 · 百度网盘权限申请</template>
     <h3>第一次连接</h3>
     <ol>
       <li>用百度账号登录百度网盘开放平台，按提示注册开发者、完成认证，在控制台创建应用。已有应用可直接进入应用详情。</li>
       <li>在应用权限中确认文件列表、文件信息、下载和上传能力。若需申请，说明自用备份、浏览和原文件播放用途，按页面要求提交审核。能否访问根目录以百度实际开放范围为准。</li>
-      <li>在控制台查看 App Key 和 Secret Key，填入下方连接表单。网盘应用目录名填「我的应用数据」下对应的产品名。密钥为明文输入，请勿分享截图或授权码。</li>
+      <li>在控制台查看 App Key 和 Secret Key，填入「百度网盘」面板的连接表单。网盘应用目录名填「我的应用数据」下对应的产品名。密钥为明文输入，请勿分享截图或授权码。</li>
       <li>点「获取设备授权码」→「复制验证码并打开授权页」，在应用内浏览器登录要备份的账号，粘贴验证码并同意授权。退出浏览器返回，等待顶部显示「网盘已连接」。设备码模式无需填写回调网址。</li>
     </ol>
     <button @click="visit">打开百度网盘开放平台 ↗</button>
@@ -29,13 +31,12 @@ async function visit() {
     <p>Android 在「相册备份」授予照片或文件夹访问权限，勾选范围后扫描并上传，也可单独选择文件。开启自动备份并允许后台运行，系统会按约一小时的间隔调度。设置中可恢复本地配置，连接后可预览并恢复云端配置。云端配置不含登录凭据。</p>
     <h3>其他功能</h3>
     <p>同一局域网内打开「局域网互传」，设置用户名、发现并配对设备，按需开启共享。点「浏览器」使用浮动菜单修改网址或管理书签。更新前可在设置中检查升级。</p>
-  </details>
+  </InlineDetails>
 </template>
 
 <style scoped>
-.help { margin-bottom: 16px; padding-block: 0; }
-summary { cursor: pointer; font-weight: 600; padding-block: 16px; }
-summary::marker { color: var(--primary); }
+.help { padding-block: 0; }
+.help :deep(.inline-title) { font-size: 16px; min-height: 66px; gap: 12px; }
 h3 { margin-block: 16px 8px; }
 ol { padding-left: 20px; color: var(--muted-foreground); font-size: 14px; }
 li, p { margin-block: 8px; }

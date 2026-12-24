@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { television } from "./tvNavigation";
 import { ChevronDown, Copy, Download, File, MessageCircle, Paperclip, Send } from "@lucide/vue";
 import { copyLanText } from "./lanClipboard";
 import { lanFileSize } from "./lanFileSize";
@@ -6,7 +7,7 @@ import PeerFiles from "./PeerFiles.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, useId, watch } from "vue";
 import { invoke } from "./diagnostics";
 
-const props = withDefaults(defineProps<{ link: string; name: string; active?: boolean }>(), { active: true });
+const props = withDefaults(defineProps<{ link: string; name: string; active?: boolean; visible?: boolean }>(), { active: true, visible: true });
 const emit = defineEmits<{ unread: [value: boolean] }>();
 const files = ref<InstanceType<typeof PeerFiles>>();
 const dragging = ref(false);
@@ -54,7 +55,9 @@ async function saveAttachment(item: Message) {
   }
 }
 const historyId = useId();
-const expanded = ref(true);
+const historyOpen = ref(true);
+const expanded = computed(() => television.value || historyOpen.value);
+const reading = computed(() => props.active && props.visible && expanded.value);
 const unread = ref(false);
 async function copyMessage(text: string) {
   clearTimeout(noticeTimer);
@@ -67,16 +70,12 @@ async function copyMessage(text: string) {
   noticeTimer = setTimeout(() => { actionStatus.value = ""; }, 3000);
 }
 let loaded = false;
-async function toggleHistory() {
-  expanded.value = !expanded.value;
-  if (!expanded.value) return;
-  unread.value = false;
-  await nextTick();
-  if (log.value) log.value.scrollTop = log.value.scrollHeight;
+function toggleHistory() {
+  if (!television.value) historyOpen.value = !historyOpen.value;
 }
 watch(unread, value => emit("unread", value));
-watch(() => props.active, async active => {
-  if (!active || !expanded.value) return;
+watch(reading, async visible => {
+  if (!visible) return;
   unread.value = false;
   await nextTick();
   if (log.value) log.value.scrollTop = log.value.scrollHeight;
@@ -98,7 +97,7 @@ async function refresh(force = false) {
     offline.value = false;
     const el = log.value;
     const follow = force || !el || (!el.contains(document.activeElement) && el.scrollHeight - el.scrollTop - el.clientHeight < 32);
-    if ((!props.active || (loaded && !expanded.value)) && !unread.value) {
+    if ((!props.active || (loaded && !reading.value)) && !unread.value) {
       // The server rolls the history at 100, so the length alone isn't enough.
       const incoming = (list: typeof items) => list.filter(m => !m.mine).map(m => [m.timestamp, m.text].join(":"));
       const before = incoming(messages.value);
@@ -136,14 +135,16 @@ onUnmounted(() => { revision++; clearInterval(timer); clearTimeout(noticeTimer);
     @dragleave="leave" @drop.prevent="drop" @paste="paste">
     <section aria-label="局域网消息" :data-lan-section="active ? '聊天记录' : undefined">
       <h3>
-        <button type="button" class="toggle" data-expand-chat :aria-expanded="expanded" :aria-controls="historyId"
+        <component :is="television ? 'span' : 'button'" :type="television ? undefined : 'button'" class="toggle"
+          :data-expand-chat="television ? undefined : ''" :aria-expanded="television ? undefined : expanded"
+          :aria-controls="television ? undefined : historyId"
           @click="toggleHistory">
           <MessageCircle :size="18" aria-hidden="true" />
           <span class="peer" :title="name">{{ name }}</span>
           <span>聊天记录</span>
           <span class="count" :class="{ unread }" aria-live="polite">{{ unread ? "新消息" : messages.length }}</span>
-          <ChevronDown class="arrow" :size="17" aria-hidden="true" />
-        </button>
+          <ChevronDown v-if="!television" class="arrow" :size="17" aria-hidden="true" />
+        </component>
       </h3>
       <div :id="historyId" v-show="expanded" class="history">
         <div ref="log" role="log" aria-label="聊天记录" :tabindex="messages.length ? -1 : 0">
@@ -198,6 +199,7 @@ section {
   container-type: inline-size;
 }
 .toggle {
+  display:flex; align-items:center; gap:8px;
   width: 100%;
   min-height: 50px;
   background:var(--muted);

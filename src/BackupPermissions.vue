@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ArrowUpRight, Image, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
+import { ArrowUpRight, Image, ShieldCheck, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
 
 type MediaStatus = "prompt" | "denied" | "limited" | "granted" | "restricted";
 type BackgroundStatus = "available" | "disabled" | "restricted" | "system_managed";
@@ -17,7 +18,6 @@ type Access = typeof specialAccess[number];
 type Snapshot = { media: MediaStatus; background: BackgroundStatus } & Partial<Record<Access["key"], boolean>>;
 
 const state = ref<Snapshot | null>(null);
-const expanded = ref(true);
 const working = ref(false);
 const error = ref("");
 let revision = 0;
@@ -83,13 +83,9 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section v-if="state" class="permissions" aria-labelledby="permission-heading">
-    <header class="permission-heading">
-      <h2 id="permission-heading">备份权限</h2>
-      <button v-if="!expanded" type="button" @click="expanded = true">管理权限</button>
-      <button v-else type="button" @click="expanded = false">稍后</button>
-    </header>
-    <div v-if="expanded" :aria-busy="working">
+  <FeaturePanel v-if="state" class="permissions" name="permissions" :icon="ShieldCheck" label="备份权限"
+    :pinned="working || !!error" hint="管理媒体访问和后台运行权限">
+    <div :aria-busy="working">
       <div class="permission-row">
         <Image :size="18" aria-hidden="true" />
         <div>
@@ -128,13 +124,13 @@ onUnmounted(() => {
       <p class="permission-hint">可稍后设置，百度账号授权可以先完成。</p>
       <p v-if="error" class="permission-error" role="alert">{{ error }}</p>
     </div>
-  </section>
+  </FeaturePanel>
 </template>
 
 <style scoped>
-.permissions { border-top: 1px solid var(--border); padding-top: 16px; }
-.permission-heading, .permission-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.permission-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .permission-row { padding-block: 14px; border-bottom: 1px solid var(--border); }
+.permission-row:first-child { padding-top: 0; }
 .permission-row div { flex: 1; min-width: 0; }
 .permission-row button { flex-shrink: 0; }
 .permission-row .granted { color: var(--primary); }

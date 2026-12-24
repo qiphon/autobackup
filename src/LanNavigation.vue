@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { television } from "./tvNavigation";
 import { nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   Cable, ChevronDown, Clipboard, Download, Globe, History, ListTree, MessageCircle,
@@ -35,7 +36,10 @@ function locate() {
   } else {
     let top = -Infinity;
     for (const item of sections.value) {
-      const y = item.getBoundingClientRect().top;
+      // A hidden target reports a top of zero, even when its panel is off screen.
+      const container = item.closest<HTMLElement>("[data-panel]");
+      const folded = container?.querySelector(":scope > .panel-title [aria-expanded=false]");
+      const y = (container && folded ? container : item).getBoundingClientRect().top;
       if (y > line) break;
       if (y > top) { top = y; current = item; }
     }
@@ -57,8 +61,10 @@ function dismiss(event: Event) {
 }
 async function jump(item: HTMLElement) {
   expanded.value = false;
+  item.dispatchEvent(new Event("reveal-panel", { bubbles: true }));
   if (item instanceof HTMLDetailsElement) item.open = true;
-  item.querySelector<HTMLButtonElement>("[data-expand-chat][aria-expanded=false]")?.click();
+  if (label(item) === "聊天记录")
+    item.querySelector<HTMLButtonElement>("[data-expand-chat][aria-expanded=false]")?.click();
   await nextTick();
   if (!content.value?.contains(item)) return;
   item.tabIndex = -1;
@@ -101,9 +107,9 @@ onUnmounted(() => {
 
 <template>
   <div class="lan-layout">
-    <nav ref="nav" aria-label="共享页定位" @keydown.esc="expanded = false; trigger?.focus()">
+    <nav ref="nav" :class="{ television }" aria-label="共享页定位" @keydown.esc="expanded = false; trigger?.focus()">
       <div class="heading"><ListTree :size="16" aria-hidden="true" />快速定位</div>
-      <button ref="trigger" class="trigger" type="button" :aria-expanded="expanded" aria-controls="lan-links"
+      <button v-if="!television" ref="trigger" class="trigger" type="button" :aria-expanded="expanded" aria-controls="lan-links"
         @click="expanded = !expanded">
         <ListTree :size="18" aria-hidden="true" />快速定位 · {{ active }}<ChevronDown :size="16" aria-hidden="true" />
       </button>
@@ -135,7 +141,10 @@ nav { position: sticky; top: max(12px, env(safe-area-inset-top)); padding: 6px; 
 @media (max-width: 760px) {
   .lan-layout { grid-template-columns: minmax(0,1fr); gap: 10px; }
   nav { justify-self: start; z-index: 10; padding: 0; }
-  .heading, .links { display: none; }
+  nav:not(.television) :is(.heading, .links) { display: none; }
+  nav.television { position:static; justify-self:stretch; }
+  .television .links { display:flex; flex-wrap:wrap; max-height:none; }
+  .television .links button { width:auto; }
   .trigger { display: inline-flex; color: var(--primary); }
   .links.expanded { display: block; position: absolute; top: calc(100% + 5px); left: 0; width: 100%;
     max-height: min(55vh, calc(100vh - 176px)); padding: 5px; background: var(--card);
