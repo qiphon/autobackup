@@ -663,25 +663,29 @@ mod tests {
         ))
         .unwrap();
         let server = std::thread::spawn(move || {
-            for (path, reply) in [
+            for (path, status, reply) in [
                 (
                     "/asset.apk",
-                    "302 Found\r\nLocation: /first\r\nContent-Length: 0\r\n\r\n",
+                    "302 Found",
+                    "Location: /first\r\nContent-Length: 0\r\n\r\n",
                 ),
-                ("/first", "200 OK\r\nContent-Length: 8\r\n\r\nold"),
+                ("/first", "200 OK", "Content-Length: 8\r\n\r\nold"),
                 (
                     "/asset.apk",
-                    "302 Found\r\nLocation: /fresh\r\nContent-Length: 0\r\n\r\n",
+                    "302 Found",
+                    "Location: /fresh\r\nContent-Length: 0\r\n\r\n",
                 ),
-                ("/fresh", "200 OK\r\nContent-Length: 8\r\n\r\ncomplete"),
+                ("/fresh", "200 OK", "Content-Length: 8\r\n\r\ncomplete"),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
-                assert!(lines.next().unwrap().starts_with(&format!("GET {path} ")));
+                let request = lines.next().unwrap();
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
                 for header in lines.take_while(|line| !line.is_empty()) {
                     assert!(!header.to_ascii_lowercase().starts_with("range:"));
                 }
-                write!(stream, "HTTP/1.1 {reply}").unwrap();
+                // 每条连接只处理一次请求，明确告知客户端不要在重定向时复用它。
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n{reply}").unwrap();
             }
         });
         let runtime = tokio::runtime::Runtime::new().unwrap();

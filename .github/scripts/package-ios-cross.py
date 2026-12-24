@@ -106,7 +106,7 @@ def package(simulator, destination):
         binary = app / name
         build_executable(core, temp, binary, sdk, target)
         write_bundle(app, config, minimum, simulator)
-        run("xcrun", "lipo", "-verify_arch", "arm64", binary)
+        run("xcrun", "lipo", binary, "-verify_arch", "arm64")
         platform = "IOSSIMULATOR" if simulator else "IOS"
         if not re.search(rf"^\s*platform {platform}$", output("xcrun", "vtool", "-show-build", binary), re.M):
             raise ValueError(f"Expected {platform} in {binary}")
