@@ -39,6 +39,9 @@ import app.tauri.plugin.Plugin
 private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
 @InvokeArg
+class TvStartupArgs { var action: String = "status" }
+
+@InvokeArg
 class ScreenOptions { var edge: Int = 1440 }
 
 @InvokeArg
@@ -103,10 +106,25 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private var driveVideo: DriveVideoDialog? = null
 
-    private fun isTelevision(): Boolean {
-        val mode = host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
-        return mode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            host.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    private fun isTelevision(): Boolean = TvStartup.isTv(host)
+
+    @Command
+    fun tvStartup(invoke: Invoke) {
+        val action = invoke.parseArgs(TvStartupArgs::class.java).action
+        host.runOnUiThread {
+            try {
+                val state = TvStartup.update(host, action)
+                invoke.resolve(JSObject().apply {
+                    put("tv", state.tv)
+                    put("boot", state.boot)
+                    put("home", state.home)
+                    put("selected", state.selected)
+                    put("unsupported", state.unsupported)
+                })
+            } catch (_: RuntimeException) {
+                invoke.reject("无法修改电视启动设置")
+            }
+        }
     }
 
     @Command

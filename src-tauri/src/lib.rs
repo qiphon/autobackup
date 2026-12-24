@@ -42,6 +42,14 @@ async fn television_mode(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[cfg(target_os = "android")]
 #[tauri::command]
+async fn tv_startup(app: tauri::AppHandle, action: String) -> Result<serde_json::Value, String> {
+    lan_sharing::native(&app, "tvStartup", serde_json::json!({ "action": action }))
+        .await
+        .map_err(|_| "无法读取或修改电视启动设置".to_string())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
 async fn copy_lan_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
     if text.is_empty() || text.len() > 65536 {
         return Err("文字长度无效".into());
@@ -110,6 +118,8 @@ pub fn run() {
             config_backup::restore_cloud_name,
             supports_file_backup,
             television_mode,
+            #[cfg(target_os = "android")]
+            tv_startup,
             #[cfg(target_os = "android")]
             copy_lan_text,
             supports_mac_folder_backup,

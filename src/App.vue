@@ -5,6 +5,7 @@ import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
+import TvStartup from "./TvStartup.vue";
 import Drive from "./Drive.vue";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
@@ -471,6 +472,7 @@ onUnmounted(() => {
         <p v-else-if="recovery === 'clear_failed'" class="error" role="alert">本机凭据已清除，但系统恢复副本未确认删除。请恢复 Google Play 服务后重启应用重试。</p>
       </section>
     </main>
+    <TvStartup v-if="settingsOpen" />
     <section v-if="settingsOpen" class="card home-settings" aria-labelledby="home-title">
       <h2 id="home-title">浏览器首页</h2>
       <form class="auth-form" @submit.prevent="saveHome(homeDraft)">
