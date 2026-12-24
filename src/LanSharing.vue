@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { QrcodeSvg } from "qrcode.vue";
-import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
+import { QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink } from "@lucide/vue";
 import { manualEndpoint, parsePairCode } from "./lanPairing";
 import BrowserFiles from "./BrowserFiles.vue";
 import BrowserCast from "./BrowserCast.vue";
@@ -40,6 +40,26 @@ let revision = 0;
 const pairingForm = ref<HTMLFormElement | null>(null);
 const peer = ref<Connection | null>(null);
 const text = ref("");
+const unread = ref(new Set<string>());
+function selectPeer(link: string) {
+  if (link === peer.value?.link) return;
+  const target = snapshot.value?.connections.find(item => item.link === link);
+  if (!target) return;
+  text.value = "";
+  peer.value = target;
+}
+async function openConversation(link: string) {
+  selectPeer(link);
+  await nextTick();
+  const chat = document.querySelector<HTMLElement>('[data-lan-section="聊天记录"]');
+  chat?.querySelector<HTMLButtonElement>('[data-expand-chat][aria-expanded="false"]')?.click();
+  chat?.scrollIntoView?.({ block:"nearest" });
+  chat?.querySelector("textarea")?.focus({preventScroll:true});
+}
+function markUnread(link: string, value: boolean) {
+  if (value) unread.value.add(link);
+  else unread.value.delete(link);
+}
 const busy = ref(false);
 const problem = ref("");
 const notice = ref("");
@@ -136,8 +156,12 @@ async function refresh(mutation = false) {
   if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
   if (snapshot.value && JSON.stringify(snapshot.value.known ?? []) !== JSON.stringify(fresh.known ?? []))
     emit("configurationChanged");
+  const firstConnection = !snapshot.value?.connections.length && fresh.connections.length > 0;
   snapshot.value = fresh;
-  if (!peer.value && fresh.connections.length === 1) peer.value = fresh.connections[0];
+  for (const link of unread.value) {
+    if (!fresh.connections.some(item => item.link === link)) unread.value.delete(link);
+  }
+  if (firstConnection) peer.value = fresh.connections[0];
   if (peer.value) {
     peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
     if (!peer.value) text.value = "";
@@ -226,9 +250,12 @@ function files(images: boolean) {
 
 function send() {
   void run(async () => {
-    await invoke("lan_sharing_clipboard", { link: peer.value?.link, text: text.value });
-    notice.value = "文字已送达。";
-    text.value = "";
+    const target = peer.value;
+    if (!target) return;
+    const value = text.value;
+    await invoke("lan_sharing_clipboard", { link: target.link, text: value });
+    notice.value = "文字已送达 " + target.name + "。";
+    if (peer.value?.link === target.link && text.value === value) text.value = "";
   });
 }
 
@@ -378,36 +405,57 @@ onUnmounted(() => clearInterval(timer));
         </div>
       </form>
       <p v-if="problem && (manual || device)" class="error" role="alert">{{ problem }}</p>
-      <h3 data-lan-section="已连接">已连接</h3>
-      <p v-if="!snapshot.connections.length">完成配对后可以双向共享。</p>
-      <ul v-else>
-        <li v-for="connection in snapshot.connections" :key="connection.link">
-          <span>{{ connection.name }}
-            <small v-if="snapshot.reconnecting?.includes(connection.link)" role="status">正在重连…</small>
-          </span>
-          <div class="controls">
-            <button type="button" :aria-pressed="peer?.link === connection.link" @click="peer = connection">聊天与共享</button>
-            <button type="button" :disabled="busy" :aria-label="'断开与' + connection.name + '的连接'" @click="disconnect(connection)">
-              <Unplug :size="15" aria-hidden="true"/>断开
-            </button>
+      <div class="workspace">
+        <h3 data-lan-section="已连接">已连接 <small>{{ snapshot.connections.length }}</small></h3>
+        <p v-if="!snapshot.connections.length">完成配对后可以双向共享。</p>
+        <div v-else class="desk">
+          <ul class="contacts" aria-label="已连接设备">
+            <li v-for="connection in snapshot.connections" :key="connection.link"
+              :class="{ chosen: peer?.link === connection.link }">
+              <button type="button" class="contact" :aria-pressed="peer?.link === connection.link"
+                :aria-label="'选择设备 ' + connection.name" @click="selectPeer(connection.link)">
+                <span class="avatar"><Monitor :size="18"/></span>
+                <span class="identity"><strong class="file-name" :title="connection.name">{{ connection.name }}</strong>
+                  <small v-if="snapshot.reconnecting?.includes(connection.link)" role="status">正在重连…</small>
+                  <small v-else><i/>在线</small>
+                </span>
+                <span v-if="unread.has(connection.link)" class="badge">新消息</span>
+              </button>
+              <div class="controls">
+                <button type="button" :aria-pressed="peer?.link === connection.link" @click="openConversation(connection.link)">
+                  <MessageCircle :size="14"/>聊天与共享
+                </button>
+                <button type="button" :disabled="busy" :aria-label="'断开与' + connection.name + '的连接'" @click="disconnect(connection)">
+                  <Unplug :size="14"/>断开
+                </button>
+              </div>
+            </li>
+          </ul>
+          <div class="panes">
+            <p v-if="!peer">请选择要聊天与共享的设备。</p>
+            <LanChat v-for="connection in snapshot.connections" v-show="peer?.link === connection.link"
+              :key="connection.link" :link="connection.link" :name="connection.name" :active="peer?.link === connection.link"
+              @unread="markUnread(connection.link, $event)" />
+            <details v-if="peer" class="paired" :key="peer.link">
+              <summary><Clipboard :size="15"/>共享剪贴板文字</summary>
+              <form class="settings" @submit.prevent="send">
+                <label for="share-text">发送给 {{ peer.name }}</label>
+                <textarea id="share-text" v-model="text" rows="2" required placeholder="粘贴要共享的文字"></textarea>
+                <button class="primary" :disabled="busy">发送文字</button>
+              </form>
+            </details>
+            <details v-if="peer" class="compatibility">
+              <summary><ExternalLink :size="15"/>通过浏览器发送</summary>
+              <div class="controls">
+                <button type="button" :disabled="busy" @click="files(true)">共享图片</button>
+                <button type="button" :disabled="busy" @click="files(false)">共享文件</button>
+              </div>
+            </details>
           </div>
-        </li>
-      </ul>
-      <LanChat v-if="peer" :key="peer.link" :link="peer.link" :name="peer.name" />
-      <MouseShare v-if="snapshot.connections.length" :peers="snapshot.connections" />
-      <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
-      <div v-if="peer" class="paired" data-lan-section="文件与文字">
-        <h3>发送给 {{ peer.name }}</h3>
-        <div class="controls">
-          <button type="button" :disabled="busy" @click="files(true)">共享图片</button>
-          <button type="button" :disabled="busy" @click="files(false)">共享文件</button>
         </div>
-        <form class="settings" @submit.prevent="send">
-          <label for="share-text">共享剪贴板文字</label>
-          <textarea id="share-text" v-model="text" rows="3" required placeholder="粘贴要共享的文字"></textarea>
-          <button class="primary" :disabled="busy">发送文字</button>
-        </form>
       </div>
+      <MouseShare v-if="peer" :peers="snapshot.connections" :active-link="peer?.link" @pick="selectPeer" />
+      <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <div v-if="snapshot.clipboard !== null" class="paired" data-lan-section="剪贴板">
         <h3>收到的剪贴板文字</h3>
         <textarea :value="snapshot.clipboard" readonly rows="3" aria-label="收到的剪贴板文字"></textarea>
@@ -420,6 +468,31 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
+.workspace { container-type:inline-size; min-width:0; }
+.workspace h3 { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
+.desk, .contacts, .panes { display:grid; gap:12px; min-width:0; grid-template-columns:minmax(0,1fr); align-content:start; }
+.desk { align-items:start; }
+.contacts { grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr)); gap:8px; }
+.contacts li { padding:9px; border-radius:13px; border:1px solid var(--border); background:var(--muted); }
+.contacts li.chosen { background:var(--accent); border-color:color-mix(in srgb,var(--primary) 48%,var(--border)); }
+.contacts .contact { width:100%; padding:0; background:none; color:var(--foreground); border:0; text-align:left; box-shadow:none; justify-content:start; }
+.contacts .contact[aria-pressed]:enabled:hover { background:transparent; color:var(--foreground); filter:none; }
+.avatar { display:grid; place-items:center; width:35px; height:35px; flex:none; background:var(--card); border-radius:10px; color:var(--primary); }
+.identity { min-width:0; flex:1; }
+.identity small { font-weight:400; font-size:12px; }
+.identity i { display:inline-block; width:7px; height:7px; margin-right:5px; border-radius:50%; background:var(--online); }
+.badge { color:var(--primary-foreground); background:var(--primary); font-size:11px; border-radius:20px; padding:3px 6px; }
+.contacts .controls { width:100%; gap:6px; }
+.contacts .controls button { flex:auto; padding:6px; gap:4px; min-height:36px; font-size:13px; }
+.workspace summary { cursor:pointer; font-size:14px; font-weight:550; }
+.workspace summary svg { vertical-align:middle; margin-right:6px; }
+.workspace details { background:var(--muted); border-radius:var(--radius); padding:12px; }
+.workspace details > :last-child { margin-top:10px; }
+@container (min-width: 620px) {
+  .desk { grid-template-columns:204px minmax(0,1fr); }
+  .contacts { position:sticky; top:14px; max-height:calc(100vh - 100px); overflow:auto; }
+}
+@media (max-width:760px) { .contacts { position:static; } }
 .history { container-type: inline-size; min-width: 0; }
 .history li > span { flex: 1 1 180px; min-width: 0; }
 .history small { display: block; }

@@ -44,7 +44,16 @@ fn main_only(window: &WebviewWindow) -> Result<(), String> {
 
 const BUTTONS: [(u8, Button); 3] = [(1, Button::Left), (2, Button::Right), (4, Button::Middle)];
 
-fn apply(mouse: &mut impl Mouse, held: &mut u8, packet: &Packet) -> enigo::InputResult<()> {
+fn apply(
+    mouse: &mut impl Mouse,
+    held: &mut u8,
+    packet: &Packet,
+    typing: bool,
+) -> enigo::InputResult<()> {
+    // Only the receiver's local consent determines whether pointer data applies.
+    if typing {
+        return Ok(());
+    }
     let (w, h) = mouse.main_display()?;
     let pixel = |v: u16, size: i32| (i64::from(v) * i64::from(size - 1) / 65535) as i32;
     mouse.move_mouse(pixel(packet.x, w), pixel(packet.y, h), Coordinate::Abs)?;
@@ -76,12 +85,21 @@ pub async fn mouse_allow(
     state: State<'_, Receiver>,
     link: String,
     keyboard: Option<bool>,
+    typing: Option<bool>,
 ) -> Result<(), String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
+    let typing = typing.unwrap_or(false);
     let keyboard = keyboard.unwrap_or(false);
-    let mut inbox = sharing.allow_input(link, keyboard).await;
+    let mut inbox = if typing {
+        if !keyboard {
+            return Err("请先允许键盘共享。".into());
+        }
+        sharing.allow_typing(link).await
+    } else {
+        sharing.allow_input(link, keyboard).await
+    };
     let (tx, lease) = mpsc::channel();
     *state.0.lock().map_err(|_| "鼠标服务不可用")? = Some(tx);
     // Keep the native input handle on one thread. The UI must renew its lease.
@@ -115,7 +133,7 @@ pub async fn mouse_allow(
                     if nonce != expected {
                         break;
                     }
-                    if apply(&mut mouse, &mut held, &packet).is_err() {
+                    if apply(&mut mouse, &mut held, &packet, typing).is_err() {
                         break;
                     }
                     if let Some(stroke) = &packet.stroke {
@@ -160,11 +178,18 @@ pub async fn mouse_send(
     challenge: String,
     packet: Option<Packet>,
     keyboard: Option<bool>,
+    typing: Option<bool>,
 ) -> Result<String, String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
-    let endpoint = if keyboard.unwrap_or(false) {
+    let typing = typing.unwrap_or(false);
+    let endpoint = if typing {
+        if !keyboard.unwrap_or(false) {
+            return Err("请先开启键盘共享。".into());
+        }
+        "typing"
+    } else if keyboard.unwrap_or(false) {
         "keyboard"
     } else {
         "pointer"
@@ -181,9 +206,13 @@ pub async fn mouse_send(
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(
-            |_| "请确认双方已连接，对方已允许鼠标控制。如需键盘，请双方升级并勾选键盘共享。",
-        )?;
+        .map_err(|_| {
+            if typing {
+                "请确认双方已升级，并在对方设备上选择「仅允许键盘输入」。"
+            } else {
+                "请确认双方已连接，对方已允许鼠标控制。如需键盘，请双方升级并勾选键盘共享。"
+            }
+        })?;
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "鼠标连接中断")? {
         if data.len() + chunk.len() > 36 {
@@ -352,6 +381,7 @@ mod tests {
                     horizontal: -2,
                     stroke: None,
                 },
+                false,
             )
             .unwrap();
         }
@@ -360,6 +390,24 @@ mod tests {
         assert_eq!(m.scroll, 3);
         assert_eq!(m.horizontal, -6);
         assert_eq!(held, 0);
+    }
+
+    #[test]
+    fn keyboard_only_grant_ignores_all_remote_pointer_fields() {
+        let mut m = MockMouse::default();
+        let mut held = 0;
+        let packet = Packet {
+            x: 65535,
+            y: 65535,
+            buttons: 7,
+            wheel: 8,
+            horizontal: -8,
+            stroke: None,
+        };
+        apply(&mut m, &mut held, &packet, true).unwrap();
+        assert_eq!(m.pos, (0, 0));
+        assert!(m.presses.is_empty());
+        assert_eq!((held, m.scroll, m.horizontal), (0, 0, 0));
     }
 
     #[test]

@@ -425,6 +425,19 @@ pub async fn browser_file_start(
 pub async fn browser_file_chunk(
     window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
+    append_chunk(window, request, false).await
+}
+
+#[tauri::command]
+pub async fn peer_file_chunk(
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    append_chunk(window, request, true).await
+}
+
+async fn append_chunk(
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>, paired: bool,
+) -> Result<(), String> {
     if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
     let headers = request.headers();
     let id = headers.get("x-file-id").and_then(|v| v.to_str().ok()).ok_or("缺少文件标识。")?;
@@ -441,7 +454,12 @@ pub async fn browser_file_chunk(
         }
         _ => return Err("不支持的文件分片。".into()),
     };
-    shared(window.app_handle()).await?.room.append_file(id, offset, bytes).await
+    let sharing = shared(window.app_handle()).await?;
+    if paired {
+        sharing.upload_chunk(id, offset, bytes).await
+    } else {
+        sharing.room.append_file(id, offset, bytes).await
+    }
 }
 
 #[tauri::command]
@@ -450,4 +468,20 @@ pub async fn browser_file_finish(
 ) -> Result<(), String> {
     if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
     shared(window.app_handle()).await?.room.finish_file(&id, cancel).await
+}
+
+#[tauri::command]
+pub async fn peer_file_start(
+    window: tauri::WebviewWindow, link: String, name: String, size: u64,
+) -> Result<String, String> {
+    if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
+    shared(window.app_handle()).await?.start_upload(link, &name, size).await
+}
+
+#[tauri::command]
+pub async fn peer_file_finish(
+    window: tauri::WebviewWindow, id: String, cancel: bool,
+) -> Result<(), String> {
+    if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
+    shared(window.app_handle()).await?.finish_upload(&id, cancel).await
 }

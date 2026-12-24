@@ -14,6 +14,13 @@ const viewer = "__TAURI_INTERNALS__" in window && getCurrentWindow().label.start
 if (viewer) {
   createApp(ScreenCast, { standalone: true, peers: [] }).mount("#app");
 } else {
+  // With native drag/drop disabled, keep files dropped outside a receiver
+  // from replacing the application document.
+  const preventFileNavigation = (event: DragEvent) => {
+    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  };
+  window.addEventListener("dragover", preventFileNavigation);
+  window.addEventListener("drop", preventFileNavigation);
   createApp(App).mount("#app");
 }
 

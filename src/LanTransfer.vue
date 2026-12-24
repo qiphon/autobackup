@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
+import { lanFileSize } from "./lanFileSize";
 import LanSharing from "./LanSharing.vue";
 import LanNavigation from "./LanNavigation.vue";
 import { Clipboard, Download, Radio, Send } from "@lucide/vue";
@@ -65,13 +66,6 @@ async function copy() {
   }
 }
 
-function size(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
-}
-
 onMounted(() => {
   void action(refresh);
   timer = setInterval(() => {
@@ -130,7 +124,7 @@ onUnmounted(() => clearInterval(timer));
         <li v-for="record in records" :key="record.id">
           <div>
             <strong>{{ record.name }}</strong>
-            <p>已接收 · {{ size(record.bytes) }} · {{ new Date(record.received_at * 1000).toLocaleString() }}</p>
+            <p>已接收 · {{ lanFileSize(record.bytes) }} · {{ new Date(record.received_at * 1000).toLocaleString() }}</p>
           </div>
           <button type="button" :disabled="busy" :aria-label="`下载 ${record.name}`"
             @click="downloadRecord(record)">

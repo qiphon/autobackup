@@ -149,6 +149,10 @@ fn receiver_routes(receiver: Receiver) -> Router {
         )
         .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
         .route(
+            "/{token}/typing",
+            post(sharing::typing).layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
             "/{token}/keyboard",
             post(sharing::keyboard).layer(DefaultBodyLimit::max(512)),
         )
@@ -234,7 +238,11 @@ async fn receive(
     request: Request,
 ) -> Result<StatusCode, HttpError> {
     authorize_data(&receiver, &token).await?;
-    save_upload(&receiver, name, request).await.map(|_| StatusCode::CREATED)
+    let record = save_upload(&receiver, name, request).await?;
+    if let Some(sharing) = &receiver.sharing {
+        sharing.received_file(&token, record).await;
+    }
+    Ok(StatusCode::CREATED)
 }
 
 async fn save_upload(receiver: &Receiver, name: String, request: Request) -> Result<Record, HttpError> {

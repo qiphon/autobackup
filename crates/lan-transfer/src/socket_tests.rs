@@ -81,6 +81,7 @@ async fn two_interfaces_pair_exchange_data_revoke_and_repair() {
     let back = receiver.connections().await.pop().unwrap().link;
     sender.send_message(&send,"你好".into()).await.unwrap();
     receiver.send_message(&back,"收到".into()).await.unwrap();
+    assert!(sender.messages(&send).await[1].timestamp > 0);
     assert_eq!(sender.messages(&send).await[1].text,"收到");
     assert!(!receiver.messages(&back).await[0].mine);
     assert!(sender.messages("other").await.is_empty());
@@ -341,4 +342,121 @@ async fn app_files_are_atomic_downloadable_only_in_the_current_room_and_temporar
     }
     assert_eq!(download(&id, &room.code).send().await.unwrap().status(), 404);
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn paired_upload_streams_to_the_selected_device_and_requires_commit() {
+    let fixture = Fixture::new();
+    let (left, _) = fixture.device(2).await;
+    let (right, other) = fixture.device(3).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    let folder = fixture.0.join(&other.name);
+    assert!(
+        sender
+            .start_upload(right.url.clone(), "unpaired", 0)
+            .await
+            .is_err()
+    );
+    sender.connect(other, receiver.pin().await).await.unwrap();
+    let link = sender.connections().await.pop().unwrap().link;
+    assert!(
+        sender
+            .start_upload(link.clone(), "../file", 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        sender
+            .start_upload(link.clone(), "huge", MAX_BYTES + 1)
+            .await
+            .is_err()
+    );
+    let bytes = vec![42; 256 * 1024];
+    let size = bytes.len() as u64;
+    let id = sender
+        .start_upload(link.clone(), "cancel", size + 1)
+        .await
+        .unwrap();
+    assert!(sender.upload_chunk(&id, 1, &bytes).await.is_err());
+    assert!(sender.upload_chunk("wrong", 0, &bytes).await.is_err());
+    sender.upload_chunk(&id, 0, &bytes).await.unwrap();
+    assert!(sender.upload_chunk(&id, size, &[1, 2]).await.is_err());
+    sender.upload_chunk(&id, size, &[1]).await.unwrap();
+    sender.finish_upload(&id, true).await.unwrap();
+    let id = sender
+        .start_upload(link.clone(), "partial", size)
+        .await
+        .unwrap();
+    assert!(sender.finish_upload(&id, false).await.is_err());
+    let name = "资料 #1+%25.png";
+    let id = sender
+        .start_upload(link.clone(), name, size * 4)
+        .await
+        .unwrap();
+    for n in 0..4 {
+        sender.upload_chunk(&id, n * size, &bytes).await.unwrap();
+    }
+    sender.finish_upload(&id, false).await.unwrap();
+    let records = history(&folder).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name, name);
+    let back = receiver.connections().await.pop().unwrap().link;
+    let sent = sender.messages(&link).await;
+    let received = receiver.messages(&back).await;
+    assert_eq!((sent.len(), received.len()), (1, 1));
+    assert!(sent[0].mine && !received[0].mine && sent[0].file_id.is_none());
+    assert_eq!(received[0].text, name);
+    assert_eq!(received[0].file_id.as_deref(), Some(records[0].id.as_str()));
+    assert_eq!(sent[0].file_bytes, Some(size * 4));
+    let (path, _) = received_file(&folder, &records[0].id).await.unwrap();
+    assert_eq!(fs::read(path).await.unwrap(), bytes.repeat(4));
+    let id = sender.start_upload(link.clone(), "empty", 0).await.unwrap();
+    sender.finish_upload(&id, false).await.unwrap();
+    assert_eq!(history(&folder).await.unwrap().len(), 2);
+    let id = sender
+        .start_upload(link.clone(), "revoked", size)
+        .await
+        .unwrap();
+    sender.upload_chunk(&id, 0, &bytes).await.unwrap();
+    sender.disconnect(&link).await.unwrap();
+    assert!(sender.finish_upload(&id, false).await.is_err());
+    assert_eq!(history(&folder).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn simultaneous_uploads_have_independent_targets_and_cancellation() {
+    let fixture = Fixture::new();
+    let (left, _) = fixture.device(2).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let (one, a) = fixture.device(3).await;
+    let (two, b) = fixture.device(4).await;
+    sender
+        .connect(a.clone(), one.sharing.as_ref().unwrap().pin().await)
+        .await
+        .unwrap();
+    sender
+        .connect(b.clone(), two.sharing.as_ref().unwrap().pin().await)
+        .await
+        .unwrap();
+    let peers = sender.connections().await;
+    let link = |name: &str| peers.iter().find(|p| p.name == name).unwrap().link.clone();
+    let x = sender
+        .start_upload(link(&a.name), "photo", 1)
+        .await
+        .unwrap();
+    let y = sender
+        .start_upload(link(&b.name), "photo", 1)
+        .await
+        .unwrap();
+    sender.upload_chunk(&x, 0, b"x").await.unwrap();
+    sender.upload_chunk(&y, 0, b"y").await.unwrap();
+    sender.finish_upload(&x, true).await.unwrap();
+    sender.finish_upload(&y, false).await.unwrap();
+    assert!(history(&fixture.0.join(a.name)).await.unwrap().is_empty());
+    let dir = fixture.0.join(b.name);
+    let rows = history(&dir).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let (path, _) = received_file(&dir, &rows[0].id).await.unwrap();
+    assert_eq!(fs::read(path).await.unwrap(), b"y");
 }

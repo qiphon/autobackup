@@ -80,7 +80,7 @@ watch(active, () => {
 onMounted(() => {
   scan();
   changes = new MutationObserver(scan);
-  changes.observe(content.value!, { subtree: true, childList: true });
+  changes.observe(content.value!, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-lan-section"] });
   if (typeof ResizeObserver !== "undefined") {
     resize = new ResizeObserver(queueLocate);
     resize.observe(content.value!);
@@ -126,7 +126,9 @@ nav { position: sticky; top: max(12px, env(safe-area-inset-top)); padding: 6px; 
 .heading { display: flex; align-items: center; gap: 8px; padding: 10px; font-size: 13px; color: var(--muted-foreground); }
 .links { position: relative; max-height: calc(100vh - 100px); overflow-y: auto; }
 .links button { justify-content: flex-start; width: 100%; border: 0; box-shadow: none; padding: 8px 10px; gap: 9px; }
-.links button[aria-current] { background: var(--accent); color: var(--accent-foreground); font-weight: 650; }
+.links button[aria-current] { background: var(--primary); color: var(--primary-foreground); font-weight: 650; }
+.links button svg { color:var(--primary); }
+.links button[aria-current] svg { color:inherit; }
 .links button:focus-visible { outline-offset: -3px; }
 .trigger { display: none; }
 .transfer :deep([data-lan-section]) { scroll-margin-top: max(18px, env(safe-area-inset-top)); }

@@ -44,6 +44,25 @@
     --shadow: 0 1px 3px #0002;
   }
 }
+/* Match the device layout, selection and direction indicators throughout LAN sharing. */
+.lan-layout {
+  --primary:#1764ce;
+  --primary-foreground:#fff;
+  --accent:#e6f0ff;
+  --accent-foreground:#16487e;
+  --ring:#3478dd;
+  --online:#168453;
+}
+@media (prefers-color-scheme: dark) {
+  .lan-layout {
+    --primary:#80b6ff;
+    --primary-foreground:#071e39;
+    --accent:#1a3353;
+    --accent-foreground:#daebff;
+    --ring:#84b9ff;
+    --online:#58d895;
+  }
+}
 * { box-sizing: border-box; }
 body, h1, h2, h3, p, ul, fieldset { margin: 0; }
 body { overflow-wrap: anywhere; }

@@ -1,7 +1,7 @@
 import { ref, watch, type Ref } from "vue";
 import { invoke } from "./diagnostics";
 
-export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void) {
+export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void, onStroke?: () => void) {
   const keyboard = ref(false);
   const clips = ref(false);
   const clipError = ref("");
@@ -52,6 +52,7 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     const mac = platform.value === "macos";
     strokes.push({key, physical: !!e, primary: !!(mac ? e?.metaKey : e?.ctrlKey), ctrl: mac && !!e?.ctrlKey,
       alt: !!e?.altKey, shift: !!e?.shiftKey});
+    onStroke?.();
   }
   function forwardKey(e: KeyboardEvent) {
     if (!keyboard.value || e.isComposing || e.key === "Dead") return;

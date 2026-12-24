@@ -140,6 +140,7 @@ fn random_token() -> String {
 }
 
 struct Peer {
+    upload: Option<outgoing::Pending>,
     // Dropping this specific session wakes viewers even on remote leave or replacement.
     lifetime: tokio::sync::watch::Sender<()>,
     device: Connection,
@@ -152,6 +153,8 @@ struct Peer {
 }
 
 type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
+
+mod outgoing;
 
 pub struct Sharing {
     pub room: crate::room::Room,
@@ -296,6 +299,7 @@ impl Sharing {
         peers.insert(
             link.clone(),
             Peer {
+                upload: None,
                 lifetime: tokio::sync::watch::channel(()).0,
                 device,
                 grant,
@@ -693,7 +697,7 @@ pub(crate) async fn leave(
 }
 
 struct Pointer {
-    keyboard: bool,
+    channel: Channel,
     link: String,
     challenge: String,
     tx: tokio::sync::mpsc::Sender<(String, Bytes)>,
@@ -708,17 +712,21 @@ impl Sharing {
     }
 
     pub async fn allow_input(&self, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
-        Self::subscribe(&self.pointer, link, keyboard).await
+        Self::subscribe(&self.pointer, link, if keyboard { Channel::Keyboard } else { Channel::Mouse }).await
+    }
+
+    pub async fn allow_typing(&self, link: String) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+        Self::subscribe(&self.pointer, link, Channel::Typing).await
     }
 
     pub async fn allow_clips(&self, link: String) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
-        Self::subscribe(&self.clips, link, false).await
+        Self::subscribe(&self.clips, link, Channel::Clipboard).await
     }
 
-    async fn subscribe(slot: &Mutex<Option<Pointer>>, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+    async fn subscribe(slot: &Mutex<Option<Pointer>>, link: String, channel: Channel) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         *slot.lock().await = Some(Pointer {
-            keyboard,
+            channel,
             link,
             challenge: uuid::Uuid::new_v4().to_string(),
             tx,
@@ -745,6 +753,15 @@ pub(crate) async fn keyboard(
     deliver(receiver, source, token, body, Channel::Keyboard).await
 }
 
+pub(crate) async fn typing(
+    State(receiver): State<Receiver>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<String, HttpError> {
+    deliver(receiver, source, token, body, Channel::Typing).await
+}
+
 pub(crate) async fn clips(
     State(receiver): State<Receiver>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
@@ -754,7 +771,8 @@ pub(crate) async fn clips(
     deliver(receiver, source, token, body, Channel::Clipboard).await
 }
 
-enum Channel { Mouse, Keyboard, Clipboard }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel { Mouse, Keyboard, Typing, Clipboard }
 
 async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: Bytes, channel: Channel) -> Result<String, HttpError> {
     crate::authorize_data(&receiver, &token).await?;
@@ -766,7 +784,8 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
         _ => sharing.pointer.lock().await,
     };
     let session = slot.as_mut().ok_or(denied)?;
-    if (matches!(channel, Channel::Keyboard) && !session.keyboard)
+    // A keyboard-only grant is deliberately separate from mouse+keyboard.
+    if (channel != session.channel && !(channel == Channel::Mouse && session.channel == Channel::Keyboard))
         || session.link != link
         || session.tx.is_closed()
         || !matches!(invite_url(&link).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
@@ -823,16 +842,38 @@ pub(crate) async fn clipboard(
 
 #[derive(Clone, Serialize)]
 pub struct Message {
+    pub timestamp: u64,
     pub mine: bool,
     pub text: String,
+    // Download IDs are assigned locally after the receiver has persisted a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
+}
+
+impl Sharing {
+    pub(super) async fn received_file(&self, grant: &str, record: crate::Record) {
+        if let Some(peer) = self.peers.lock().await.values_mut().find(|peer| peer.grant == grant) {
+            peer.record(false, record.name, Some(record.bytes), Some(record.id));
+        }
+    }
 }
 
 impl Peer {
     fn append(&mut self, mine: bool, text: String) {
+        self.record(mine, text, None, None);
+    }
+
+    fn record(&mut self, mine: bool, text: String, file_bytes: Option<u64>, file_id: Option<String>) {
         if self.history.len() >= 100 {
             self.history.pop_front();
         }
-        self.history.push_back(Message { mine, text });
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.history.push_back(Message { mine, text, timestamp, file_id, file_bytes });
     }
 }
 
@@ -1023,6 +1064,17 @@ mod tests {
         drop(clips_rx);
         assert!(clip().await.is_err());
         assert!(keys().await.is_ok());
+        let typing_only = || typing(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::new());
+        assert!(typing_only().await.is_err());
+        let mut typed = sharing.allow_typing(link.clone()).await;
+        assert!(keys().await.is_err());
+        assert!(send(source, Bytes::new()).await.is_err());
+        let challenge = typing_only().await.unwrap();
+        let next = typing(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::from_static(b"key")).await.unwrap();
+        assert_ne!(challenge, next);
+        assert_eq!(typed.recv().await.unwrap().0, challenge);
+        drop(typed);
+        assert!(typing_only().await.is_err());
         sharing.publish_screen(link, vec![1, 2, 3]).await;
         let read = |ip| {
             screen(

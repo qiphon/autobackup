@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { MousePointer2, Laptop, RotateCcw } from "@lucide/vue";
+import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 
@@ -9,9 +9,10 @@ import { useSharedInput } from "./sharedInput";
 import WindowsAdmin from "./WindowsAdmin.vue";
 
 type Peer = { name: string; link: string };
-const props = defineProps<{ peers: Peer[] }>();
+const props = defineProps<{ peers: Peer[]; activeLink?: string }>();
+const emit = defineEmits<{ pick: [link: string] }>();
 const platform = ref("");
-const selected = ref("");
+const selected = ref(props.activeLink || "");
 const peer = computed(() => props.peers.find(item => item.link === selected.value));
 type Point = { x: number; y: number };
 const layout = ref<Record<string, Point>>({});
@@ -104,7 +105,9 @@ function cell(link:string) {
   return { gridColumn:q.x+radius.value+1, gridRow:q.y+radius.value+1,
     transform:d?.link === link ? `translate(${d.dx}px,${d.dy}px)` : undefined };
 }
-const mode = ref<"idle" | "receive" | "armed" | "control">("idle");
+const mode = ref<"idle" | "receive" | "armed" | "control" | "typing">("idle");
+const onlyKeys = ref(false);
+const connected = ref(false);
 const error = ref("");
 let generation = 0;
 let timer: ReturnType<typeof setTimeout>;
@@ -121,16 +124,19 @@ function scroll(event: WheelEvent) {
 }
 
 let changes: number[] = [];
+let flushKeys: (() => void) | undefined;
 
 const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
-  useSharedInput(selected, platform, stop);
+  useSharedInput(selected, platform, stop, () => flushKeys?.());
 
 function stop(message = "") {
   generation++;
+  flushKeys = undefined;
   reset();
   clearTimeout(timer);
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
   mode.value = "idle";
+  onlyKeys.value = connected.value = false;
   error.value = message;
   buttons = wheel = horizontal = 0;
   changes = [];
@@ -155,7 +161,7 @@ function restoreFocus() {
   if (mode.value === "control" && keyboard.value && !document.hidden) input.value?.focus({preventScroll:true});
 }
 function blur() {
-  if (mode.value === "control") stop();
+  if (mode.value === "control" || mode.value === "typing") stop();
 }
 function button(event: MouseEvent) {
   restoreFocus();
@@ -165,13 +171,15 @@ function button(event: MouseEvent) {
 function fail(id: number, reason: unknown) {
   if (generation === id) stop(typeof reason === "string" ? reason : "鼠标共享已中断。");
 }
-async function allow() {
+async function allow(typing = false) {
   if (!peer.value || mode.value !== "idle") return;
   const id = ++generation;
+  onlyKeys.value = typing;
+  if (typing) keyboard.value = true;
   mode.value = "receive";
   error.value = "";
   try {
-    await invoke("mouse_allow", { link: selected.value, ...(keyboard.value ? { keyboard: true } : {}) });
+    await invoke("mouse_allow", { link: selected.value, ...(keyboard.value ? { keyboard: true } : {}), ...(typing ? { typing:true } : {}) });
     async function renew() {
       if (generation !== id) return;
       try {
@@ -193,6 +201,45 @@ function enableKeyboard() {
   keyboard.value = true;
   if (receive) void allow();
   else arm();
+}
+
+// Focus is the boundary for keyboard-only sharing. No global key hooks or
+// cursor polling, and no fallback to a mouse channel on older receivers.
+async function typeRemote() {
+  if (!peer.value || mode.value !== "idle") return;
+  const id = ++generation;
+  const link = selected.value;
+  keyboard.value = true;
+  mode.value = "typing";
+  error.value = "";
+  let challenge = "";
+  const send = (stroke?: typeof strokes[number]) => invoke<string>("mouse_send", {
+    link, challenge, keyboard:true, typing:true,
+    packet: stroke ? {x:0, y:0, buttons:0, wheel:0, stroke} : null
+  });
+  let sending = false;
+  async function pump() {
+    if (sending || generation !== id) return;
+    sending = true;
+    try {
+      while (generation === id && strokes.length) {
+        if (document.hidden || document.activeElement !== input.value) return stop();
+        challenge = await send(strokes.shift());
+      }
+    } catch (e) { fail(id, e); }
+    finally { sending = false; }
+  }
+  await nextTick();
+  if (id !== generation) return;
+  input.value?.focus({preventScroll:true});
+  try {
+    challenge = await send();
+    if (id !== generation) return;
+    if (document.hidden || document.activeElement !== input.value) return stop();
+    connected.value = true;
+    flushKeys = pump;
+    void pump();
+  } catch (e) { fail(id, e); }
 }
 
 function arm() {
@@ -274,6 +321,14 @@ function arm() {
   }
   void tick();
 }
+watch(() => props.activeLink, link => {
+  if (!link || link === selected.value || !props.peers.some(p => p.link === link)) return;
+  stop();
+  selected.value = link;
+});
+watch(selected, (link, previous) => {
+  if (link && link !== props.activeLink && props.peers.some(p => p.link === previous)) emit("pick", link);
+});
 watch(() => props.peers, peers => {
   arrange();
   if (!peers.some(p => p.link === selected.value)) {
@@ -298,12 +353,29 @@ onUnmounted(() => {
 </script>
 <template>
   <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享" data-lan-section="键鼠共享">
-    <h3><MousePointer2 :size="18"/>鼠标共享</h3>
+    <h3><Keyboard :size="19"/>键鼠共享 <span class="current">{{ peer?.name }}</span></h3>
     <WindowsAdmin v-if="platform === 'windows'" />
-    <label class="sharing-option"><input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />双向同步文字剪贴板</label>
-    <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
+    <div class="setting">
+      <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
+        <input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />
+      </label>
+      <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
+    </div>
     <p v-if="clipError" role="alert">{{ clipError }}</p>
     <template v-if="mode === 'idle'">
+      <div class="directions">
+        <div>
+          <strong>本机 <ArrowRight :size="16"/> <span>{{ peer?.name }}</span></strong>
+          <small>鼠标留在本机，输入到对方当前光标位置。</small>
+          <button type="button" :disabled="!peer" class="primary" @click="typeRemote"><Keyboard :size="16"/>仅共享键盘</button>
+        </div>
+        <div>
+          <strong><span>{{ peer?.name }}</span> <ArrowRight :size="16"/> 本机</strong>
+          <small>先在此允许，再让对方选择「仅共享键盘」。</small>
+          <button type="button" :disabled="!peer" @click="allow(true)">仅允许键盘输入</button>
+        </div>
+      </div>
+      <h3><MousePointer2 :size="18"/>鼠标跨屏</h3>
       <div class="layout">
         <header><strong>多设备布局</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
         <div class="scroll">
@@ -320,10 +392,12 @@ onUnmounted(() => {
       <label>已配对设备
         <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
       </label>
-      <label class="sharing-option"><input type="checkbox" v-model="keyboard" />跨屏共享键盘</label>
-      <small>两台电脑都需勾选。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+      <div class="setting">
+        <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" v-model="keyboard" /></label>
+        <small>两台电脑都需开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+      </div>
       <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
-      <button :disabled="!peer" @click="allow">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
+      <button :disabled="!peer" @click="allow()">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
       <div class="row">
         <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
           <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
@@ -333,6 +407,15 @@ onUnmounted(() => {
       </div>
       <small>请先在对方电脑上允许控制。macOS 需要辅助功能权限，Linux 需要 X11。</small>
     </template>
+    <div v-else-if="mode === 'typing'" class="typing">
+      <strong role="status">{{ connected ? '键盘已连接至 ' : '正在连接 ' }}{{ peer?.name }}</strong>
+      <small>聚焦下方输入区时按键会发给对方。Ctrl 与 ⌘ 自动适配，按 Esc 或移开焦点停止。</small>
+      <textarea ref="input" aria-label="仅共享键盘输入" :readonly="!connected" rows="2"
+        :placeholder="connected ? '在这里输入，文字将出现在对方设备上' : '正在等待授权…'"
+        autocapitalize="off" autocomplete="off" :spellcheck="false" @keydown="connected && forwardKey($event)"
+        @compositionend="composed" @beforeinput="insertText" @input="inputFallback" @paste.prevent @blur="stop()" />
+      <button type="button" @mousedown.prevent @click="stop()">停止共享键盘（Esc）</button>
+    </div>
     <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
       @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
       @wheel.prevent="scroll">
@@ -340,6 +423,10 @@ onUnmounted(() => {
         autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
       正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
     </div>
+    <template v-else-if="onlyKeys">
+      <p role="status">已允许 {{ peer?.name }} 使用本机键盘。请点击要输入的位置，鼠标仍由本机控制。</p>
+      <button type="button" @click="stop()">停止接收键盘（Esc）</button>
+    </template>
     <template v-else>
       <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到本机屏幕' + names[side] + '侧外边缘控制 ' + peer?.name }}</p>
       <small v-if="keyboard">键盘共享已开启</small>
@@ -354,7 +441,20 @@ onUnmounted(() => {
 </template>
 <style scoped>
 .sharing-option { display:flex; align-items:center; gap:8px; }
-.sharing-option input { width:18px; height:18px; min-height:0; }
+.sharing-option input[type=checkbox] { appearance:none; width:38px; height:23px; margin-left:auto; padding:3px;
+  background:var(--muted-foreground); border-radius:22px; cursor:pointer; }
+.sharing-option input::before { content:""; display:block; width:17px; height:17px; border-radius:50%; background:var(--card); }
+.sharing-option input:checked { background:var(--primary); }
+.sharing-option input:checked::before { transform:translateX(15px); }
+.sharing-option input:disabled { opacity:.55; }
+.current { margin-left:auto; color:var(--primary); font-size:14px; }
+.directions { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr)); }
+.setting, .directions > div, .typing { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; background:var(--muted); border-radius:14px; padding:14px; }
+.typing { background:var(--accent); }
+.directions > div { grid-template-rows:auto 1fr auto; }
+.directions strong { display:flex; align-items:center; gap:8px; font-size:14px; }
+.directions strong span { min-width:0; color:var(--primary); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+h3 svg, label svg { color:var(--primary); }
 .ime { position:absolute; width:1px; height:1px; min-height:0; opacity:0; pointer-events:none; }
 section { display: grid; gap: 10px; padding-block: 14px; min-width: 0; }
 .row, h3 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
