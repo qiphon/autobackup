@@ -94,7 +94,7 @@ Android 的「相册备份 → 备份权限」还可单独申请以下特殊权�
 | --- | --- | --- |
 | Android | ARM64 | Debug APK、Debug AAB |
 | iOS | ARM64 | 模拟器 App ZIP、未签名的真机 IPA |
-| macOS | Apple Silicon + Intel | Universal DMG |
+| macOS | Apple Silicon + Intel | Universal DMG 和应用内升级用的 `.app.zip` |
 | Windows | x64 | MSI、NSIS 安装程序 |
 | Linux | x64 | DEB、RPM、AppImage |
 
@@ -108,9 +108,11 @@ Android 单文件上传、批量备份和后台自动备份共用 `BaiduClient::
 
 ### GitHub Releases
 
-每次分支推送或手动运行分支构建，都会在成功后自动发布带运行编号的预览版，无需在提交消息中添加标记。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v1.0.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
+分支推送或手动运行分支构建时，首个通过校验的平台会发布带运行编号的预览版，其余平台完成后补到同一个版本。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v1.0.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
 
-五个平台的构建与协议测试全部通过后，流程会验证并上传 APK、AAB、iOS IPA、iOS 模拟器 ZIP、DMG、MSI、EXE、DEB、RPM 和 AppImage，再发布 [GitHub Release](https://github.com/qiphon/autobackup/releases)。Android 包为调试签名，iOS IPA 未签名，桌面包未使用发行签名。各作业仍会上传自己的 Actions 产物。
+协议测试通过后，每个平台只等自己的构建完成。Android 一起校验普通 APK、Preview APK 和 AAB，iOS 一起校验 IPA 和模拟器 ZIP，桌面各自校验上表中的全部产物。单个平台排队或失败不会阻塞其他平台。各平台仍保留自己的 Actions 产物。
+
+同一构建按完成顺序排队写入 [GitHub Release](https://github.com/qiphon/autobackup/releases)。每次补齐一个平台后，流程会回读文件大小和 SHA-256，合并更新 `updates.json`。Android 发布时写入证书指纹和 APK 分块索引。重跑失败的发布任务只补传缺失文件，已有同名安装包的内容不一致时会停止。
 
 ### 自动备份应用配置
 
@@ -153,7 +155,7 @@ cd autobackup
 bash scripts/setup-android-signing.sh
 ```
 
-Windows 使用 EXE，macOS 打开 DMG，Linux 根据系统打开 DEB、RPM 或定位 AppImage。iOS 目前发布未签名 IPA，暂不提供应用内升级。
+Windows 使用 EXE，macOS 首次安装使用 DMG，应用内升级使用签名校验过的 `.app.zip`，Linux 根据系统打开 DEB、RPM 或定位 AppImage。iOS 目前发布未签名 IPA，暂不提供应用内升级。
 
 ### Android 任意文件备份
 
