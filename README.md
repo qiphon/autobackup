@@ -112,6 +112,24 @@ Android 单文件上传、批量备份和后台自动备份共用 `BaiduClient::
 
 在该次运行的 **Artifacts → cross-macos-universal** 下载 `AutoBackup-universal.dmg` 和 `AutoBackup.app.zip`。此构建用于验证，未做 Developer ID 签名或 Apple 公证，不写入 Release 和应用升级渠道。原生 macOS 作业继续验证签名、解压和覆盖安装。交叉编译使用固定摘要的 `rust-cross/cargo-zigbuild` 镜像，使用前请核对其中 macOS SDK 的许可条款。
 
+### Linux ARM64 交叉编译 iOS
+
+`iOS cross-build on Linux ARM64` 随分支推送、版本标签和 Pull Request 独立运行，也支持手动触发。两个 `ubuntu-24.04-arm` 作业分别构建真机和模拟器的 Rust 静态库，嵌入前端，检查 Tauri 入口与 Mach-O 平台。编译 C 依赖时使用 Zig 提供的 Darwin 头文件。
+
+[Tauri 的 iOS 命令仅支持 macOS](https://tauri.app/reference/cli/#ios)。最后一个 `macos-26-intel` 作业用 Xcode 编译 SwiftRs、Tauri、Opener 和权限插件，链接系统框架并封包。**Artifacts → cross-ios-arm64** 包含以下两份测试产物。该工作流不写入 Release，正式发布继续使用原生 iOS 作业。
+
+- `AutoBackup-arm64-unsigned.ipa` 用于真机，安装前需要用匹配的证书和描述文件签名。
+- `AutoBackup-arm64-simulator.zip` 供 Apple Silicon 上的 iOS 模拟器使用，解压后安装其中的 `AutoBackup.app`。
+
+如果 Mac 作业排队，可在 7 天内下载两个 Linux 中间产物，在本机封包，无需重新编译 Rust。在装有 Xcode 的 Mac 上检出对应提交，将 `RUN_ID` 设为该次运行网址中 `/runs/` 后的数字，在仓库根目录执行以下命令。
+
+```bash
+gh run download "$RUN_ID" --pattern 'ios-core-*' --dir target/ios-cross
+python3 .github/scripts/package-ios-cross.py
+```
+
+封包结果位于 `target/ios-bundle/`。只使用可信运行生成的静态库和 Swift 源码。
+
 ### GitHub Releases
 
 分支推送或手动运行分支构建时，首个通过校验的平台会发布带运行编号的预览版，其余平台完成后补到同一个版本。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v1.0.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
