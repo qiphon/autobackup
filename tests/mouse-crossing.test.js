@@ -246,3 +246,47 @@ it("keeps short drags on the remote side and allows release at the boundary", as
   expect(calls("mouse_send").at(-1).packet.buttons).toBe(0);
   expect(view.find(".capture").exists()).toBe(true);
 });
+
+it("can reauthorize keyboard on an existing mouse-only receiver without renewing the old lease", async () => {
+  await click("允许对方");
+  await click("允许对方同时控制键盘");
+  expect(calls("mouse_allow")).toEqual([{link:peers[0].link},{link:peers[0].link,keyboard:true}]);
+  await tick(401);
+  expect(calls("mouse_lease")).toEqual([{stop:false},{stop:false},{stop:false}]);
+  await click("停止共享");
+  expect(calls("mouse_lease").at(-1)).toEqual({stop:true});
+});
+
+it("switches an armed sender to the keyboard endpoint and preserves physical clicks", async () => {
+  await click("开启跨屏");
+  await click("同时开启键盘跨屏");
+  point.x = 1919;
+  await tick(35);
+  expect(calls("mouse_send").every(a=>a.keyboard)).toBe(true);
+  for (const key of ["a"," ","F5","ArrowUp"]) await view.get(".ime").trigger("keydown", {key});
+  await tick(48);
+  expect(calls("mouse_send").slice(2).map(a=>a.packet.stroke)).toMatchObject(
+    ["a"," ","F5","ArrowUp"].map(key=>({key,physical:true})));
+});
+
+it("forwards Windows Ctrl chords reported as Process but never sends IME preedit", async () => {
+  view.unmount();
+  invoke.mockResolvedValueOnce("windows");
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  const input = view.get(".ime").element;
+  const press = options => input.dispatchEvent(new KeyboardEvent("keydown",{key:"Process",keyCode:229,code:"KeyC",...options}));
+  press({ctrlKey:true});
+  press({isComposing:true});
+  press({});
+  input.dispatchEvent(new InputEvent("input",{data:"拼",inputType:"insertCompositionText",isComposing:true}));
+  input.dispatchEvent(new CompositionEvent("compositionend",{data:"拼"}));
+  input.dispatchEvent(new InputEvent("input",{data:"音",inputType:"insertText"}));
+  input.dispatchEvent(new InputEvent("beforeinput",{inputType:"deleteContentBackward",cancelable:true}));
+  await tick(60);
+  expect(calls("mouse_send").flatMap(a=>a.packet?.stroke ?? [])).toMatchObject([
+    {key:"c",primary:true,physical:true},{key:"拼",physical:false},{key:"音",physical:false},{key:"Backspace"}
+  ]);
+});

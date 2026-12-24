@@ -122,7 +122,7 @@ function scroll(event: WheelEvent) {
 
 let changes: number[] = [];
 
-const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, composed} =
+const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
   useSharedInput(selected, platform, stop);
 
 function stop(message = "") {
@@ -152,7 +152,7 @@ function captureKey(event: KeyboardEvent) {
 }
 const input = ref<HTMLTextAreaElement>();
 function restoreFocus() {
-  if (mode.value === "control" && keyboard.value) input.value?.focus({preventScroll:true});
+  if (mode.value === "control" && keyboard.value && !document.hidden) input.value?.focus({preventScroll:true});
 }
 function blur() {
   if (mode.value === "control") stop();
@@ -181,6 +181,18 @@ async function allow() {
     }
     await renew();
   } catch (e) { fail(id, e); }
+}
+
+function enableKeyboard() {
+  if (!peer.value || keyboard.value || (mode.value !== "receive" && mode.value !== "armed")) return;
+  const receive = mode.value === "receive";
+  // Replace the mouse-only subscription or handshake. Do not reuse its permissions.
+  generation++;
+  clearTimeout(timer);
+  mode.value = "idle";
+  keyboard.value = true;
+  if (receive) void allow();
+  else arm();
 }
 
 function arm() {
@@ -309,7 +321,7 @@ onUnmounted(() => {
         <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
       </label>
       <label class="sharing-option"><input type="checkbox" v-model="keyboard" />跨屏共享键盘</label>
-      <small>双方勾选后，控制端跨屏时输入的按键会发送给对方。按 Esc 退出。</small>
+      <small>两台电脑都需勾选。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
       <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
       <button :disabled="!peer" @click="allow">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
       <div class="row">
@@ -317,7 +329,7 @@ onUnmounted(() => {
           <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
           <option value="top">对方在上方</option><option value="bottom">对方在下方</option>
         </select>
-        <button :disabled="!peer" @click="arm">开启跨屏</button>
+        <button :disabled="!peer" @click="arm">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
       </div>
       <small>请先在对方电脑上允许控制。macOS 需要辅助功能权限，Linux 需要 X11。</small>
     </template>
@@ -325,12 +337,16 @@ onUnmounted(() => {
       @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
       @wheel.prevent="scroll">
       <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
-        autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @paste.prevent />
-      正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : "" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+        autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
+      正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
     </div>
     <template v-else>
       <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到本机屏幕' + names[side] + '侧外边缘控制 ' + peer?.name }}</p>
       <small v-if="keyboard">键盘共享已开启</small>
+      <template v-else>
+        <small>当前仅共享鼠标。两端都需开启键盘共享。</small>
+        <button @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
+      </template>
       <button @click="stop()">停止共享鼠标（Esc）</button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>

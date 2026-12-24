@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 pub(super) struct Stroke {
     key: String,
+    #[serde(default)]
+    physical: bool,
     primary: bool,
     shift: bool,
     alt: bool,
@@ -24,6 +26,18 @@ fn named(s: &str) -> Option<Key> {
         "End" => Key::End,
         "PageUp" => Key::PageUp,
         "PageDown" => Key::PageDown,
+        "F1" => Key::F1,
+        "F2" => Key::F2,
+        "F3" => Key::F3,
+        "F4" => Key::F4,
+        "F5" => Key::F5,
+        "F6" => Key::F6,
+        "F7" => Key::F7,
+        "F8" => Key::F8,
+        "F9" => Key::F9,
+        "F10" => Key::F10,
+        "F11" => Key::F11,
+        "F12" => Key::F12,
         _ => return None,
     })
 }
@@ -38,10 +52,21 @@ pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> Result<(), ()> {
         if chars.next().is_some() {
             return Err(());
         }
-        if !s.primary && !s.alt && !s.ctrl {
+        // Text injection (VK_PACKET on Windows) is ignored by many shortcut
+        // handlers. Keep IME commits as text, but send real key clicks for typing.
+        let physical = s.physical
+            && (ch.is_ascii_lowercase() && !s.shift
+                || ch.is_ascii_uppercase() && s.shift
+                || ch.is_ascii_digit() && !s.shift
+                || ch == ' ');
+        if !physical && !s.primary && !s.alt && !s.ctrl {
             return kb.text(&s.key).map_err(|_| ());
         }
-        Key::Unicode(ch.to_ascii_lowercase())
+        if ch == ' ' {
+            Key::Space
+        } else {
+            Key::Unicode(ch.to_ascii_lowercase())
+        }
     };
     let mac = cfg!(target_os = "macos");
     let mut held = Vec::new();
@@ -79,9 +104,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Device(Vec<(Key, Direction)>);
+    struct Device(Vec<(Key, Direction)>, String, bool);
     impl Keyboard for Device {
-        fn fast_text(&mut self, _: &str) -> enigo::InputResult<Option<()>> {
+        fn fast_text(&mut self, text: &str) -> enigo::InputResult<Option<()>> {
+            self.1.push_str(text);
             Ok(Some(()))
         }
         fn raw(&mut self, _: u16, _: Direction) -> enigo::InputResult<()> {
@@ -89,17 +115,47 @@ mod tests {
         }
         fn key(&mut self, key: Key, action: Direction) -> enigo::InputResult<()> {
             self.0.push((key, action));
-            if action == Direction::Click {
+            if self.2 && action == Direction::Click {
                 return Err(enigo::InputError::Simulate("failed"));
             }
             Ok(())
         }
     }
     #[test]
+    fn separates_physical_keys_from_ime_and_legacy_text() {
+        let mut kb = Device::default();
+        let mut s: Stroke = serde_json::from_str(
+            r#"{"key":"a","primary":false,"shift":false,"ctrl":false,"alt":false}"#,
+        )
+        .unwrap();
+        for key in ["a", "中", "🙂"] {
+            s.key = key.into();
+            type_key(&mut kb, &s).unwrap();
+        }
+        assert_eq!(kb.1, "a中🙂");
+        assert!(kb.0.is_empty());
+        s.physical = true;
+        for key in ["a", " ", "F5", "ArrowRight"] {
+            s.key = key.into();
+            type_key(&mut kb, &s).unwrap();
+        }
+        assert_eq!(
+            kb.0,
+            [
+                (Key::Unicode('a'), Direction::Click),
+                (Key::Space, Direction::Click),
+                (Key::F5, Direction::Click),
+                (Key::RightArrow, Direction::Click),
+            ]
+        );
+    }
+    #[test]
     fn failed_shortcut_releases_all_modifiers() {
         let mut kb = Device::default();
+        kb.2 = true;
         let s = Stroke {
             key: "c".into(),
+            physical: true,
             primary: true,
             shift: true,
             ctrl: false,
