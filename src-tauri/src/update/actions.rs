@@ -1,5 +1,70 @@
 use serde::Deserialize;
 
+const MAC: &str = "autobackup-macos-universal.app.zip";
+const WINDOWS: &str = "autobackup-windows-x64.exe";
+
+pub(super) fn artifact_name(package: &str) -> Option<&str> {
+    match package {
+        MAC => Some("autobackup-macos-universal"),
+        WINDOWS => Some("autobackup-windows-x64"),
+        _ => package.strip_suffix(".apk"),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(super) fn extract_installer(
+    reader: impl std::io::Read + std::io::Seek,
+    package: &str,
+    mut output: impl std::io::Write,
+) -> Result<(), String> {
+    use std::io::Read;
+    const INVALID: &str = "Actions 产物不完整或安装包格式错误。";
+    const LIMIT: u64 = 512 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(reader).map_err(|_| INVALID)?;
+    let mut found = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i).map_err(|_| INVALID)?;
+        if entry.enclosed_name().is_none() || entry.is_symlink() {
+            return Err(INVALID.into());
+        }
+        let path = entry.name();
+        let wanted = match package {
+            MAC => path == "AutoBackup.app.zip",
+            WINDOWS => {
+                let file = path.strip_prefix("nsis/").unwrap_or(path);
+                !file.contains(['/', '\\'])
+                    && file.starts_with("AutoBackup_")
+                    && file.ends_with("_x64-setup.exe")
+            }
+            _ => false,
+        };
+        if wanted && found.replace(i).is_some() {
+            return Err("Actions 产物含多个安装包。".into());
+        }
+    }
+    let mut entry = archive
+        .by_index(found.ok_or(INVALID)?)
+        .map_err(|_| INVALID)?;
+    let size = entry.size();
+    if !(4..=LIMIT).contains(&size) {
+        return Err(INVALID.into());
+    }
+    let mut prefix = [0; 4];
+    entry.read_exact(&mut prefix).map_err(|_| INVALID)?;
+    if (package == MAC && prefix != *b"PK\x03\x04")
+        || (package == WINDOWS && !prefix.starts_with(b"MZ"))
+    {
+        return Err(INVALID.into());
+    }
+    // Never use an archive path as a destination, or unpack the companion MSI/DMG.
+    output.write_all(&prefix).map_err(|_| "无法写入安装包。")?;
+    let copied = std::io::copy(&mut entry.take(size - 4 + 1), &mut output).map_err(|_| INVALID)?;
+    if copied != size - 4 {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Runs {
     workflow_runs: Vec<Run>,
@@ -43,7 +108,7 @@ pub(super) struct Choice {
     pub digest: String,
 }
 
-// A desktop failure must not hide a verified Android upload. Only accept artifacts
+// An unrelated job failure must not hide a verified upload. Only accept artifacts
 // belonging to this repository's own CI run, never a PR or similarly named workflow.
 pub(super) fn select(
     runs: &[u8],
@@ -231,6 +296,46 @@ pub(super) fn web_lookup(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{Cursor, Write};
+
+    fn unpack(package: &str, files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, bytes) in files {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let mut output = Vec::new();
+        extract_installer(zip.finish().unwrap(), package, &mut output)?;
+        Ok(output)
+    }
+
+    #[test]
+    fn desktop_artifacts_match_ci_and_only_extract_the_installer() {
+        assert_eq!(artifact_name(MAC), Some("autobackup-macos-universal"));
+        assert_eq!(artifact_name(WINDOWS), Some("autobackup-windows-x64"));
+        assert_eq!(
+            artifact_name("autobackup-android-arm64-preview.apk"),
+            Some("autobackup-android-arm64-preview")
+        );
+        assert_eq!(artifact_name("autobackup-linux-x64.deb"), None);
+        let win = ("nsis/AutoBackup_1.0.0_x64-setup.exe", &b"MZsetup"[..]);
+        let mac = ("AutoBackup.app.zip", &b"PK\x03\x04app"[..]);
+        assert_eq!(
+            unpack(WINDOWS, &[("msi/installer.msi", b"msi"), win]).unwrap(),
+            win.1
+        );
+        assert_eq!(
+            unpack(MAC, &[mac, ("dmg/installer.dmg", b"dmg")]).unwrap(),
+            mac.1
+        );
+        assert!(unpack(WINDOWS, &[mac]).is_err());
+        assert!(unpack(MAC, &[win]).is_err());
+        assert!(unpack(MAC, &[("AutoBackup.app.zip", b"bad data")]).is_err());
+        assert!(unpack(MAC, &[mac, ("../escape", b"bad")]).is_err());
+        assert!(unpack(WINDOWS, &[win, ("nsis/AutoBackup_2_x64-setup.exe", win.1)]).is_err());
+    }
+
     #[test]
     fn throttled_lookup_checks_run_and_variant() {
         let commit = format!("/qiphon/autobackup/commit/{}", "a".repeat(40));

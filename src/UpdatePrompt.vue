@@ -102,8 +102,9 @@ const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean; actionsChannel?: boolean }>();
 const checking = ref(false);
-const channelKey = "autobackup.android.update-channel";
-const channel = ref(localStorage.getItem(channelKey) === "actions" ? "actions" : "release");
+const channelKey = "autobackup.update-channel";
+const savedChannel = localStorage.getItem(channelKey) ?? localStorage.getItem("autobackup.android.update-channel");
+const channel = ref(savedChannel === "actions" ? "actions" : "release");
 function changeChannel(event: Event) {
   const selected = (event.target as HTMLSelectElement).value;
   if (checking.value || downloading.value || resetting.value || finishing.value) return;
@@ -209,15 +210,15 @@ async function install() {
       <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
       <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
       <template v-if="info?.actionsChannel && info.supported">
-        <label for="android-update-channel">升级通道</label>
-        <select id="android-update-channel" :value="channel"
+        <label for="update-channel">升级通道</label>
+        <select id="update-channel" :value="channel"
           :disabled="checking || downloading || resetting || finishing" @change="changeChannel">
           <option value="release">Release（默认）</option>
           <option value="actions">Actions（最新构建）</option>
         </select>
         <small>{{ channel === "actions"
           ? "通过 nightly.link 下载当前分支的完整构建包，其他平台可能尚未通过测试。"
-          : "从 GitHub Release 下载已发布的安装包，支持增量复用。" }}</small>
+          : "从 GitHub Release 下载已发布的安装包。" }}</small>
       </template>
       <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
     </template>

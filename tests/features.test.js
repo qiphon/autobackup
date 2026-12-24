@@ -1915,7 +1915,7 @@ it("Android 默认 Release，切换 Actions 后重新检查并记住选项", asy
     await flushPromises();
     return view;
   };
-  const selector = "#android-update-channel";
+  const selector = "#update-channel";
   const first = await show();
   expect(first.get(selector).element.value).toBe("release");
   expect(first.text()).toContain("v1.2");
@@ -1936,11 +1936,39 @@ it("Android 默认 Release，切换 Actions 后重新检查并记住选项", asy
   expect(second.get(selector).element.disabled).toBe(true);
 });
 
-it("桌面更新设置不显示 Android 升级通道", async () => {
+it.each([
+  ["macOS", "autobackup-macos-universal.app.zip", "升级并重启"],
+  ["Windows", "autobackup-windows-x64.exe", "下载并升级"]
+])("%s 切换 Actions 后保留平台安装方式", async (_, name, button) => {
+  responses.update_info = {version:"1", supported:true, canReset:false, actionsChannel:true};
+  responses.check_update = args => args?.actions ? {tag:"Actions #56",build:"56",size:1024,name} : null;
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  const select = view.get("#update-channel");
+  expect(select.element.value).toBe("release");
+  await select.setValue("actions");
+  await flushPromises();
+  expect(view.text()).toContain("Actions #56");
+  expect(localStorage.getItem("autobackup.update-channel")).toBe("actions");
+  await click(view, button);
+  expect(invoke).toHaveBeenCalledWith("install_update",{build:"56"});
+});
+
+it("保留旧版 Android 通道偏好，切回 Release 后使用新设置", async () => {
+  localStorage.setItem("autobackup.android.update-channel","actions");
+  responses.update_info = {version:"1", supported:true, actionsChannel:true};
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.get("#update-channel").element.value).toBe("actions");
+  await view.get("#update-channel").setValue("release");
+  expect(localStorage.getItem("autobackup.update-channel")).toBe("release");
+});
+
+it("不支持 Actions 的平台不显示通道选择", async () => {
   responses.update_info = { version:"1", supported:true };
   const view = mount(Update, {props:{expanded:true}});
   await flushPromises();
-  expect(view.find("#android-update-channel").exists()).toBe(false);
+  expect(view.find("#update-channel").exists()).toBe(false);
 });
 
 it("Actions 检查失败时清除旧版提示，不能误装 Release", async () => {
@@ -1951,9 +1979,9 @@ it("Actions 检查失败时清除旧版提示，不能误装 Release", async () 
   };
   const view = mount(Update, {props:{expanded:true}});
   await flushPromises();
-  await view.get("#android-update-channel").setValue("actions");
+  await view.get("#update-channel").setValue("actions");
   await flushPromises();
   expect(view.text()).toContain("Actions 请求限流");
   expect(view.text()).not.toContain("下载并升级");
-  expect(view.get("#android-update-channel").element.value).toBe("actions");
+  expect(view.get("#update-channel").element.value).toBe("actions");
 });

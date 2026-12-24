@@ -8,7 +8,6 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-#[cfg(any(target_os = "android", test))]
 mod actions;
 
 const REPOSITORY: &str = "https://github.com/qiphon/autobackup";
@@ -276,13 +275,12 @@ pub fn update_info(app: AppHandle) -> serde_json::Value {
     serde_json::json!({
         "version": app.package_info().version.to_string(),
         "number": option_env!("GITHUB_RUN_NUMBER"),
-        "actionsChannel": cfg!(target_os = "android"),
+        "actionsChannel": package().and_then(actions::artifact_name).is_some(),
         "canReset": cfg!(target_os = "android"),
         "supported": package().is_some()
     })
 }
 
-#[cfg(target_os = "android")]
 fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<Update>, String> {
     const ROOT: &str = "https://api.github.com/repos/qiphon/autobackup/actions";
     let branch = match (
@@ -292,9 +290,7 @@ fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<
         (Some("branch"), Some(name)) => name,
         _ => "feat/multi-cloud-storage",
     };
-    let name = package
-        .strip_suffix(".apk")
-        .ok_or("当前平台不支持 Actions 升级")?;
+    let name = actions::artifact_name(package).ok_or("当前平台不支持 Actions 升级")?;
     let mut url = url::Url::parse(&format!("{ROOT}/workflows/ci.yml/runs"))
         .map_err(|_| "无法生成 Actions 地址")?;
     url.query_pairs_mut()
@@ -339,7 +335,11 @@ fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<
     Ok(choice.map(|a| Update {
         tag: format!("Actions #{}", a.number),
         build: a.build.to_string(),
-        name: format!("{name}.zip"),
+        name: if package.ends_with(".apk") {
+            format!("{name}.zip")
+        } else {
+            package.to_owned()
+        },
         size: a.size,
         digest: a.digest,
         artifact: Some(a.id),
@@ -360,7 +360,7 @@ pub async fn check_update(
         }
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (app, actions);
+    let _ = app;
     #[cfg(target_os = "android")]
     if option_env!("AUTOBACKUP_SIGNER").is_none() {
         return Err(
@@ -377,7 +377,6 @@ pub async fn check_update(
         .unwrap_or(0);
     let update = tauri::async_runtime::spawn_blocking(move || {
         let http = client(12)?;
-        #[cfg(target_os = "android")]
         if actions == Some(true) {
             return check_actions(&http, package, installed);
         }
@@ -449,16 +448,23 @@ pub async fn finish_update(app: AppHandle) -> Result<String, String> {
         .to_owned())
 }
 
+fn download_url(update: &Update) -> String {
+    match update.artifact {
+        Some(id) => actions::artifact_url(id),
+        None => format!(
+            "{REPOSITORY}/releases/download/{}/{}",
+            update.tag, update.name
+        ),
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 fn fetch(
     update: &Update,
     directory: PathBuf,
     downloaded: &std::sync::atomic::AtomicU64,
 ) -> Result<PathBuf, String> {
-    let url = format!(
-        "{REPOSITORY}/releases/download/{}/{}",
-        update.tag, update.name
-    );
+    let url = download_url(update);
     let http = client(3600)?;
     std::fs::create_dir_all(&directory).map_err(|_| "无法创建更新目录。")?;
     let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建更新文件。")?;
@@ -507,6 +513,14 @@ fn fetch(
     if total != update.size || format!("{:x}", hash.finalize()) != update.digest {
         return Err("安装包校验失败，请重新下载。".into());
     }
+    // GitHub attests the outer artifact ZIP. Only unpack it after verification.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    if update.artifact.is_some() {
+        let mut installer =
+            tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建安装包。")?;
+        actions::extract_installer(temp.as_file_mut(), &update.name, installer.as_file_mut())?;
+        temp = installer;
+    }
     let path = directory.join(&update.name);
     temp.persist(&path).map_err(|_| "保存安装包失败。")?;
     Ok(path)
@@ -526,13 +540,7 @@ pub async fn install_update(
         .ok_or("请重新检查更新。")?;
     #[cfg(target_os = "android")]
     {
-        let url = match update.artifact {
-            Some(id) => actions::artifact_url(id),
-            None => format!(
-                "{REPOSITORY}/releases/download/{}/{}",
-                update.tag, update.name
-            ),
-        };
+        let url = download_url(&update);
         let mirror = option_env!("AUTOBACKUP_UPDATE_MIRROR")
             .filter(|base| update.artifact.is_none() && base.starts_with("https://"))
             .map(|base| {
@@ -663,6 +671,24 @@ mod tests {
                 digest: Some(format!("sha256:{}", "b".repeat(64))),
             }],
         }
+    }
+
+    #[test]
+    fn desktop_download_uses_the_selected_source() {
+        let mut update = latest(vec![release(42)], "app.apk", 0).unwrap();
+        update.name = "autobackup-macos-universal.app.zip".into();
+        assert_eq!(
+            download_url(&update),
+            format!(
+                "{REPOSITORY}/releases/download/{}/{}",
+                update.tag, update.name
+            )
+        );
+        update.tag = "Actions #42".into();
+        update.artifact = Some(123);
+        assert_eq!(download_url(&update), actions::artifact_url(123));
+        update.name = "autobackup-windows-x64.exe".into();
+        assert_eq!(download_url(&update), actions::artifact_url(123));
     }
 
     #[test]
