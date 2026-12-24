@@ -106,6 +106,7 @@ function cell(link:string) {
     transform:d?.link === link ? `translate(${d.dx}px,${d.dy}px)` : undefined };
 }
 const mode = ref<"idle" | "receive" | "armed" | "control" | "typing">("idle");
+const enterRequested = ref(false);
 const onlyKeys = ref(false);
 const connected = ref(false);
 const error = ref("");
@@ -136,6 +137,7 @@ function stop(message = "") {
   clearTimeout(timer);
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
   mode.value = "idle";
+  enterRequested.value = false;
   onlyKeys.value = connected.value = false;
   error.value = message;
   buttons = wheel = horizontal = 0;
@@ -192,7 +194,7 @@ async function allow(typing = false) {
 }
 
 function enableKeyboard() {
-  if (!peer.value || keyboard.value || (mode.value !== "receive" && mode.value !== "armed")) return;
+  if (!peer.value || keyboard.value || enterRequested.value || (mode.value !== "receive" && mode.value !== "armed")) return;
   const receive = mode.value === "receive";
   // Replace the mouse-only subscription or handshake. Do not reuse its permissions.
   generation++;
@@ -274,17 +276,24 @@ function arm() {
         if (id !== generation) return;
         const edge = crossing(sample, vertical, forward);
         if (edge?.interior) ready = true;
-        if (ready && edge?.hit) {
-          source = edge.display;
+        // A shared local monitor seam is not an exposed edge. Use the same
+        // serialized handshake for explicit entry without faking a crossing.
+        const direct = enterRequested.value;
+        if (direct || (ready && edge?.hit)) {
+          source = edge?.display ?? sample.displays[0];
+          if (!source || !source[2] || !source[3]) return stop("无法获取本机屏幕尺寸。");
+          enterRequested.value = true;
           overshoot = 0;
           challenge = await invoke<string>("mouse_send", { ...options, link, challenge: "", packet: null });
           if (id !== generation) return;
-          const entry = forward ? 512 : 65023;
-          x = vertical ? edge.offset : entry;
-          y = vertical ? entry : edge.offset;
+          const entry = direct ? 32768 : forward ? 512 : 65023;
+          const offset = direct ? 32768 : edge?.offset ?? 32768;
+          x = vertical ? offset : entry;
+          y = vertical ? entry : offset;
           await position("enter");
           if (id !== generation) return;
           mode.value = "control";
+          enterRequested.value = false;
           await nextTick();
           if (id !== generation) return;
           restoreFocus();
@@ -434,10 +443,13 @@ onUnmounted(() => {
     </template>
     <template v-else>
       <p role="status">{{ mode === "receive" ? '已允许 ' + peer?.name + ' 控制本机鼠标' : '移到本机屏幕' + names[side] + '侧外边缘控制 ' + peer?.name }}</p>
+      <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
+        <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
+      </button>
       <small v-if="keyboard">键盘共享已开启</small>
       <template v-else>
         <small>当前仅共享鼠标。两端都需开启键盘共享。</small>
-        <button @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
+        <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
       </template>
       <button @click="stop()">停止共享鼠标（Esc）</button>
     </template>

@@ -544,6 +544,21 @@ async fn automatic_pairing_requires_mutual_consent_and_renews_both_sessions_afte
     assert_eq!(a_side.screen_key(&link).await.unwrap(), remote.screen_key(&back).await.unwrap());
     a_side.send_message(&link, "自动重连".into()).await.unwrap();
     assert_eq!(remote.messages(&back).await[0].text, "自动重连");
+    // A resumed pairing is a fresh session. Input still needs a local grant,
+    // and the endpoint must use the new session in both directions.
+    let http = a_side.client().unwrap();
+    let pointer = || http.post(format!("{link}/pointer"));
+    assert_eq!(pointer().send().await.unwrap().status(), 403);
+    let mut inbox = remote.allow_pointer(back.clone()).await;
+    let challenge = pointer().send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(Uuid::parse_str(&challenge).is_ok());
+    let next = pointer().body("motion").send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert_ne!(challenge, next);
+    let (expected, body) = inbox.try_recv().unwrap();
+    assert_eq!(expected, challenge);
+    assert_eq!(&body[..], b"motion");
+    drop(inbox);
+    assert_eq!(pointer().send().await.unwrap().status(), 403);
     a_side.reconnect_saved(&[]).await;
     assert_eq!(a_side.connections().await[0].link, link);
     remote.disconnect(&back).await.unwrap();

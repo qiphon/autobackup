@@ -15,6 +15,9 @@ it.each([
   [0, 1079, false, false, 65535, [16, 1079]],
   [0, 0, true, false, 0, [0, 16]],
   [1919, 1080, true, true, 65535, [1919, 1063]],
+  [1919, 1080, false, true, 65535, [1903, 1079]],
+  [0, 1080, false, false, 65535, [16, 1079]],
+  [1920, 0, true, false, 65535, [1919, 16]],
 ])("maps entry and return at %i,%i", (x, y, vertical, forward, offset, result) => {
   const edge = crossing({x, y, displays:[main]}, vertical, forward);
   expect(edge.hit).toBe(true);
@@ -28,6 +31,10 @@ it.each([[0,400,false,false],[-1,400,false,true],[1800,400,false,true],[5000,0,f
   });
 it("allows the exposed part of a partially covered edge", () => {
   expect(crossing({x:-1,y:-150,displays},false,true).hit).toBe(true);
+});
+it("does not open an internal seam at the exact lower corner", () => {
+  const right = [1920,0,1600,1080,1];
+  expect(crossing({x:1919,y:1080,displays:[main,right]},false,true).hit).toBe(false);
 });
 it("allows scaled edges on negative-origin displays", () => {
   const edge = crossing({x:-2557,y:1199,displays},false,false);
@@ -108,6 +115,38 @@ it("does not capture on denied authorization",async () => {
   expect(view.get('[role="alert"]').text()).toBe("未授权");
   expect(calls("mouse_position").every(a => a.mode === "edge")).toBe(true);
 });
+it("enters at the center on explicit request even on an internal seam and preserves clicks", async () => {
+  await click("second");
+  await click("开启跨屏");
+  point.x = 0;
+  await tick(35);
+  expect(calls("mouse_send")).toHaveLength(0);
+  await click("直接进入");
+  await tick(35);
+  expect(calls("mouse_send")).toEqual([
+    {link:peers[1].link,challenge:"",packet:null},
+    {link:peers[1].link,challenge:"first-token",packet:{x:32768,y:32768,buttons:0,wheel:0,horizontal:0}}
+  ]);
+  delta.x = -10;
+  await view.get(".capture").trigger("mousedown",{buttons:1});
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet).toMatchObject({buttons:1,x:32427});
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  await tick(35);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(calls("mouse_send")).toHaveLength(3);
+});
+it("still requires authorization on direct entry and does not retry on the next arm", async () => {
+  handshake = async () => { throw "对方未授权"; };
+  await click("开启跨屏");
+  await click("直接进入");
+  await tick(35);
+  expect(view.get('[role="alert"]').text()).toBe("对方未授权");
+  await click("开启跨屏");
+  await tick(100);
+  expect(calls("mouse_send")).toHaveLength(1);
+  expect(calls("mouse_position").every(a => a.mode === "edge")).toBe(true);
+});
 it("discards a late handshake after Esc",async () => {
   let resolve;
   handshake = () => new Promise(done => { resolve = done; });
@@ -116,6 +155,21 @@ it("discards a late handshake after Esc",async () => {
   resolve("late");
   await tick(100);
   expect(calls("mouse_send")).toHaveLength(1);
+  expect(view.find(".capture").exists()).toBe(false);
+});
+it("serializes direct entry with edge polling and cancels a pending request on Escape", async () => {
+  let resolve;
+  handshake = () => new Promise(done => { resolve = done; });
+  await click("开启跨屏");
+  await click("直接进入");
+  point.x = 1919;
+  await tick(120);
+  expect(calls("mouse_send")).toHaveLength(1);
+  expect(view.findAll("button").find(b => b.text().includes("同时开启键盘")).element.disabled).toBe(true);
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  resolve("late");
+  await tick(35);
+  expect(calls("mouse_position").some(a => a.mode === "enter")).toBe(false);
   expect(view.find(".capture").exists()).toBe(false);
 });
 it.each(["blur","disconnect","Escape"])("stops sending on %s",async reason => {

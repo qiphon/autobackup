@@ -7,9 +7,10 @@ function contains([left, top, w, h]: Display, x: number, y: number) {
 }
 
 export function crossing({ x, y, displays }: Sample, vertical: boolean, forward: boolean) {
-  // A macOS cursor can reach the exact lower boundary of a display.
+  // macOS can report the exclusive lower boundary, including at a corner.
+  // Prefer the actual monitor at an internal seam before clamping either axis.
   const display = displays.find(d => contains(d, x, y)) ??
-    displays.find(d => contains(d, x - Number(!vertical && forward), y - Number(vertical && forward)));
+    displays.find(([left, top, w, h]) => x >= left && x <= left + w && y >= top && y <= top + h);
   if (!display) return;
   const [left, top, w, h, scale] = display;
   const along = vertical ? y - top : x - left;
@@ -18,7 +19,7 @@ export function crossing({ x, y, displays }: Sample, vertical: boolean, forward:
   const distance = forward ? span - 1 - along : along;
   const boundary = (vertical ? top : left) + (forward ? span : -1);
   const internal = displays.some(d => d !== display &&
-    contains(d, vertical ? x : boundary, vertical ? boundary : y));
+    contains(d, vertical ? Math.min(x, left + w - 1) : boundary, vertical ? boundary : Math.min(y, top + h - 1)));
   return {
     display,
     interior: distance > 8 * scale,
