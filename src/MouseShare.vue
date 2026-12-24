@@ -11,7 +11,19 @@ import WindowsAdmin from "./WindowsAdmin.vue";
 type Peer = { name: string; link: string };
 const props = defineProps<{ peers: Peer[]; activeLink?: string }>();
 const emit = defineEmits<{ pick: [link: string] }>();
+const panel = ref<HTMLElement>();
+defineExpose({ panel });
 const platform = ref("");
+const platformError = ref(false);
+async function detectPlatform() {
+  platformError.value = false;
+  try {
+    platform.value = await invoke<string>("screen_platform");
+    platformError.value = !platform.value;
+  } catch {
+    platformError.value = true;
+  }
+}
 const selected = ref(props.activeLink || "");
 const peer = computed(() => props.peers.find(item => item.link === selected.value));
 type Point = { x: number; y: number };
@@ -346,7 +358,7 @@ watch(selected, (link, previous) => {
 watch(() => props.peers, peers => {
   arrange();
   if (!peers.some(p => p.link === selected.value)) {
-    if (mode.value !== "idle") stop("设备已断开。");
+    if (mode.value !== "idle") stop(peers.length ? "原连接已结束，请重新开启键鼠共享。" : "设备已断开。");
     selected.value = peers[0]?.link ?? "";
   }
 }, { immediate: true });
@@ -355,7 +367,7 @@ onMounted(async () => {
   window.addEventListener("keydown", captureKey, true);
   window.addEventListener("focus", restoreFocus);
   window.addEventListener("blur", blur);
-  try { platform.value = await invoke<string>("screen_platform"); } catch { /* unsupported */ }
+  await detectPlatform();
 });
 onUnmounted(() => {
   stop();
@@ -366,7 +378,13 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <section v-if="['macos','windows','linux'].includes(platform)" aria-label="鼠标共享" data-lan-section="键鼠共享">
+  <section v-if="platformError" ref="panel" tabindex="-1" aria-label="键鼠共享" data-lan-section="键鼠共享">
+    <h3><Keyboard :size="19"/>键鼠共享</h3>
+    <small role="status">暂时无法识别本机系统，请重试。</small>
+    <button type="button" @click="detectPlatform">重新检测</button>
+  </section>
+  <section v-else-if="['macos','windows','linux'].includes(platform)" ref="panel" tabindex="-1"
+    aria-label="键鼠共享" data-lan-section="键鼠共享">
     <h3><Keyboard :size="19"/>键鼠共享 <span class="current">{{ peer?.name }}</span></h3>
     <WindowsAdmin v-if="platform === 'windows'" />
     <div class="setting">

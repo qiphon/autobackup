@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { QrcodeSvg } from "qrcode.vue";
-import { QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink } from "@lucide/vue";
+import { QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
 import { manualEndpoint, parsePairCode } from "./lanPairing";
 import BrowserFiles from "./BrowserFiles.vue";
 import BrowserCast from "./BrowserCast.vue";
@@ -40,6 +40,7 @@ const qrVisible = ref(false);
 let revision = 0;
 const pairingForm = ref<HTMLFormElement | null>(null);
 const peer = ref<Connection | null>(null);
+const inputSharing = ref<InstanceType<typeof MouseShare>>();
 const text = ref("");
 const unread = ref(new Set<string>());
 function selectPeer(link: string) {
@@ -48,6 +49,14 @@ function selectPeer(link: string) {
   if (!target) return;
   text.value = "";
   peer.value = target;
+}
+async function openInputSharing(link: string) {
+  selectPeer(link);
+  await nextTick();
+  const panel = inputSharing.value?.panel;
+  if (!panel || peer.value?.link !== link) return;
+  panel.focus({ preventScroll: true });
+  panel.scrollIntoView({ block: "start" });
 }
 async function openConversation(link: string) {
   selectPeer(link);
@@ -481,6 +490,10 @@ onUnmounted(() => clearInterval(timer));
                 <button type="button" :aria-pressed="peer?.link === connection.link" @click="openConversation(connection.link)">
                   <MessageCircle :size="14"/>聊天与共享
                 </button>
+                <button v-if="inputSharing?.panel" type="button" :aria-label="connection.name + ' 键鼠共享'"
+                  @click="openInputSharing(connection.link)">
+                  <Keyboard :size="14"/>键鼠共享
+                </button>
                 <button type="button" :disabled="busy" :aria-label="'断开与' + connection.name + '的连接'" @click="disconnect(connection)">
                   <Unplug :size="14"/>断开
                 </button>
@@ -510,7 +523,10 @@ onUnmounted(() => clearInterval(timer));
           </div>
         </div>
       </div>
-      <MouseShare v-if="peer" :peers="snapshot.connections" :active-link="peer?.link" @pick="selectPeer" />
+      <!-- Re-pairing can replace the session link between polls, clearing the
+           chat selection even though there are still connected devices. -->
+      <MouseShare v-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
+        :active-link="peer?.link" @pick="selectPeer" />
       <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
       <div v-if="snapshot.clipboard !== null" class="paired" data-lan-section="剪贴板">
         <h3>收到的剪贴板文字</h3>

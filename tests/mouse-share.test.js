@@ -72,6 +72,19 @@ it("does not present desktop controls on Android", async () => {
   expect(wrapper.find("button").exists()).toBe(false);
 });
 
+it("allows retry when local platform detection fails without re-pairing or granting control", async () => {
+  invoke.mockRejectedValueOnce("暂时不可用").mockResolvedValueOnce("macos");
+  wrapper = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  const panel = '[data-lan-section="键鼠共享"]';
+  expect(wrapper.get(panel).text()).toContain("重新检测");
+  await wrapper.get(panel + " button").trigger("click");
+  await flushPromises();
+  expect(wrapper.get(panel).text()).toContain("仅共享键盘");
+  expect(wrapper.get(panel).text()).toContain("开启跨屏");
+  expect(invoke.mock.calls).toEqual([["screen_platform"], ["screen_platform"]]);
+});
+
 it("swaps devices, remembers positions and resets the layout", async () => {
   localStorage.clear();
   invoke.mockResolvedValue("macos");
