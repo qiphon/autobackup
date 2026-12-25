@@ -18,6 +18,7 @@
     "browser_file_start": "网页文件发送准备", "browser_file_finish": "网页文件发送收尾",
     "peer_file_start": "设备文件发送准备", "peer_file_finish": "设备文件发送收尾",
     "remember_lan_input": "保存自动配对设备共享选项",
+    "mouse_stream": "Mac 后台跨屏控制",
     "mouse_allow": "授权键鼠控制", "clip_start": "启动剪贴板同步", "open_cast_window": "投屏独立窗口",
     "screen_start": "启动投屏", "screen_stop": "停止投屏", "open_browser": "打开浏览器",
     "browser_bookmarks": "浏览器书签", "retry_browser_download": "重试网页下载", "cancel_browser_download": "取消网页下载",

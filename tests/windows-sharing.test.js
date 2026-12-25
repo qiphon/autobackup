@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
 import App from "../src/App.vue";
@@ -24,6 +24,7 @@ async function click(label, container = view) {
 const tab = label => click(label, view.get(".app-navigation"));
 const panel = () => view.getComponent(MouseShare);
 
+describe.each(["windows", "macos"])("%s persistent LAN sharing", platform => {
 beforeEach(() => {
   vi.useFakeTimers({toFake:["setTimeout","clearTimeout","setInterval","clearInterval"]});
   localStorage.clear();
@@ -33,7 +34,7 @@ beforeEach(() => {
   resume = "off";
   invoke.mockReset().mockImplementation(async (name, args) => {
     switch (name) {
-      case "screen_platform": return "windows";
+      case "screen_platform": return platform;
       case "baidu_auth_status": return {status:"idle"};
       case "lan_resume": return resume;
       case "lan_sharing_status": return {...snapshot};
@@ -55,7 +56,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("keeps Windows receiver and clipboard leases across all tabs, stops on explicit shutdown", async () => {
+it("keeps receiver and clipboard leases across all tabs, stops on explicit shutdown", async () => {
   await launch();
   await tab("局域网互传");
   const original = panel().element;
@@ -253,7 +254,7 @@ it("does not transfer a clipboard grant when picking another device from the lay
   expect(calls("clip_start")).toEqual([{link:peer.link}]);
 });
 
-it("keeps the owner mounted when Windows is still starting the service during a tab switch", async () => {
+it("keeps the owner mounted when the app is still starting the service during a tab switch", async () => {
   snapshot = {name:"本机",enabled:false,devices:[],connections:[],clipboard:null};
   const original = invoke.getMockImplementation();
   let complete;
@@ -268,4 +269,25 @@ it("keeps the owner mounted when Windows is still starting the service during a 
   await flushPromises();
   expect(calls("mouse_allow")).toEqual([{link:peer.link,keyboard:true}]);
   expect(view.get(".sharing-status").text()).toContain("接收键鼠");
+});
+
+it("restores a late authenticated peer and respects revocation while minimized", async () => {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  try {
+    resume = "active";
+    snapshot.connections = [];
+    snapshot.input_preferences = {};
+    await launch();
+    expect(calls("mouse_allow")).toHaveLength(0);
+    snapshot.connections = [peer];
+    snapshot.input_preferences = {[peer.link]:{mode:"typing",clipboard:false}};
+    await tick(2100);
+    expect(calls("mouse_allow")).toEqual([{link:peer.link,keyboard:true,typing:true}]);
+    expect(calls("clip_start")).toHaveLength(0);
+    snapshot.input_preferences = {};
+    await tick(2100);
+    expect(calls("mouse_lease").at(-1)).toEqual({stop:true});
+    expect(calls("mouse_show_error")).toHaveLength(0);
+  } finally { hidden.mockRestore(); }
+});
 });

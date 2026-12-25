@@ -504,63 +504,69 @@ it("keeps a stationary remote cursor still, then sends a one-pixel move and a cl
 function minimizedMac(capture = async () => ({session:7})) {
   vi.spyOn(document,"hidden","get").mockReturnValue(true);
   const normal = invoke.getMockImplementation();
-  const events = {changes:[], wheel:0, horizontal:0, strokes:[], stopped:false};
+  const stream = Promise.withResolvers();
   invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "mouse_stream") return stream.promise;
     if (cmd === "mouse_position") {
       if (args.mode === "enter") return {background:true};
       if (args.mode === "capture") return capture();
-      if (args.mode === "move") return {...delta, events};
+      if (args.mode === "renew") {
+        await new Promise(resolve => setTimeout(resolve,400));
+        return {session:args.session};
+      }
     }
     return normal(cmd,args);
   });
-  return events;
+  return stream;
 }
 afterEach(() => vi.restoreAllMocks());
 
-it("keeps a minimized Mac off the main capture view, forwards authorized input and returns silently", async () => {
-  const events = minimizedMac();
+// Native click, wheel, stroke, drag and return-point assertions live in
+// pointer/stream.rs. No per-frame input should pass through a minimized webview.
+it("hands the acknowledged session to one native stream and returns silently", async () => {
+  const stream = minimizedMac();
   await view.findAll("input")[1].setValue(true);
   await enter();
   expect(view.find(".capture").exists()).toBe(false);
   expect(view.text()).toContain("正在控制 first");
-  expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("mouse_")).map(([,args]) =>
-    args.mode || (args.packet ? "ack" : "handshake"))).toEqual(["edge","edge","handshake","enter","ack","capture"]);
-  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"capture",keyboard:true});
+  expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("mouse_")).map(([cmd,args]) =>
+    args.mode || (cmd === "mouse_stream" ? "stream" : args.packet ? "ack" : "handshake")))
+    .toEqual(["edge","edge","handshake","enter","ack","capture","stream","renew"]);
+  expect(calls("mouse_position").find(a => a.mode === "capture")).toMatchObject({keyboard:true});
+  expect(calls("mouse_stream")).toEqual([{session:7,link:peers[0].link,challenge:"next-token",
+    route:{display:main,vertical:false,forward:true,x:512,y:30368,keyboard:true}}]);
   window.dispatchEvent(new Event("blur"));
-  delta.x = 15;
-  Object.assign(events, {changes:[1,0], wheel:1.5, horizontal:-1, strokes:[{key:"a",physical:true}]});
-  await tick(12);
-  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"move",session:7});
-  expect(calls("mouse_send").at(-1).packet).toMatchObject({buttons:1,wheel:1,horizontal:-1});
-  Object.assign(events, {changes:[], wheel:0, horizontal:0, strokes:[]});
-  delta.x = 0;
-  await tick(12);
-  expect(calls("mouse_send").at(-1).packet.buttons).toBe(0);
-  await tick(12);
-  expect(calls("mouse_send").at(-1).packet.stroke.key).toBe("a");
-  delta.x = -100;
-  await tick(12);
-  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"return",session:7,target:[1903,500]});
+  await tick(1650);
+  expect(calls("mouse_position").filter(a => a.mode === "renew")).toHaveLength(5);
+  expect(calls("mouse_position").filter(a => a.mode === "move")).toHaveLength(0);
+  expect(calls("mouse_send")).toHaveLength(2);
+  expect(calls("mouse_stream")).toHaveLength(1);
+  stream.resolve(true);
+  await flushPromises();
   expect(view.text()).toContain("跨屏待命");
-  await tick(35);
+  await tick(400);
   expect(calls("mouse_position").at(-1)).toEqual({mode:"edge",target:null});
+  expect(calls("mouse_position").filter(a => a.mode === "renew")).toHaveLength(5);
   expect(calls("mouse_show_error")).toHaveLength(0);
 });
 
 it.each(["Escape","switch","unmount"])("releases native control quietly on %s", async reason => {
-  const events = minimizedMac();
+  const stream = minimizedMac();
   await enter();
-  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"capture",keyboard:false});
-  events.strokes = [{key:"a"}];
-  await tick(12);
-  expect(calls("mouse_send")).toHaveLength(2);
+  expect(calls("mouse_position").find(a => a.mode === "capture")).toMatchObject({keyboard:false});
+  expect(calls("mouse_stream")[0].route.keyboard).toBe(false);
   if (reason === "switch") await view.setProps({activeLink:peers[1].link});
   else if (reason === "unmount") view.unmount();
-  else events.stopped = true;
-  await tick(60);
-  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"release",session:7});
+  if (reason === "Escape") stream.resolve(false);
+  else stream.reject("旧会话已结束");
+  await tick(900);
+  const releases = calls("mouse_position").filter(a => a.mode === "release");
+  // Escape is handled inside the native command and already closed the panel.
+  expect(releases).toEqual(reason === "Escape" ? [] : [{mode:"release",target:null,session:7}]);
+  expect(calls("mouse_position").filter(a => a.mode === "renew")).toHaveLength(1);
   expect(calls("mouse_send")).toHaveLength(2);
   expect(calls("mouse_show_error")).toHaveLength(0);
+  if (reason !== "unmount") expect(view.text()).toContain("开启跨屏");
 });
 
 it("disposes a late native session after cancellation without surfacing the main window", async () => {
@@ -574,12 +580,13 @@ it("disposes a late native session after cancellation without surfacing the main
   expect(calls("mouse_show_error")).toHaveLength(0);
 });
 
-it.each(["handshake","ack","move"])("reveals only one error on a minimized Mac after %s fails", async phase => {
+it.each(["handshake","ack","stream","renew"])("reveals only one error on a minimized Mac after %s fails", async phase => {
   minimizedMac();
   const normal = invoke.getMockImplementation();
   invoke.mockImplementation(async (cmd, args) => {
     if ((cmd === "mouse_send" && (args.packet ? "ack" : "handshake") === phase) ||
-        (cmd === "mouse_position" && args.mode === "move" && phase === "move")) throw "鼠标连接中断";
+        (cmd === "mouse_stream" && phase === "stream") ||
+        (cmd === "mouse_position" && args.mode === "renew" && phase === "renew")) throw "鼠标连接中断";
     return normal(cmd,args);
   });
   await enter();
@@ -587,7 +594,7 @@ it.each(["handshake","ack","move"])("reveals only one error on a minimized Mac a
   expect(view.get("[role=alert]").text()).toBe("鼠标连接中断");
   expect(calls("mouse_show_error")).toHaveLength(1);
   const modes = calls("mouse_position").map(args => args.mode);
-  if (phase === "move") expect(modes.at(-1)).toBe("release");
+  if (phase === "stream" || phase === "renew") expect(modes.at(-1)).toBe("release");
   else expect(modes).not.toContain("capture");
 });
 

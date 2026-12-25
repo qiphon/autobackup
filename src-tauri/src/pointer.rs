@@ -2,6 +2,8 @@ mod input;
 #[cfg(target_os = "macos")]
 mod mac;
 mod motion;
+#[cfg(any(target_os = "macos", test))]
+mod stream;
 use crate::{
     cast::{cipher, open, seal},
     lan_sharing::shared,
@@ -254,9 +256,6 @@ pub struct Sample {
     #[cfg(target_os = "macos")]
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<u32>,
-    #[cfg(target_os = "macos")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    events: Option<mac::Events>,
 }
 
 // On macOS Tao reports the global cursor at the primary scale, but a
@@ -338,6 +337,68 @@ fn guard_session(window: WebviewWindow, session: u32) {
     });
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn mouse_stream(
+    window: WebviewWindow,
+    session: u32,
+    link: String,
+    challenge: String,
+    route: stream::Route,
+) -> Result<bool, String> {
+    main_only(&window)?;
+    let result = drive_panel(&window, session, link, challenge, route).await;
+    let target = result.as_ref().ok().copied().flatten();
+    on_main(&window, move |_| mac::finish(session, target)).await??;
+    result.map(|point| point.is_some())
+}
+
+#[cfg(target_os = "macos")]
+async fn drive_panel(
+    window: &WebviewWindow,
+    id: u32,
+    link: String,
+    mut challenge: String,
+    route: stream::Route,
+) -> Result<Option<[f64; 2]>, String> {
+    let keyboard = route.keyboard;
+    let mut state = stream::Stream::new(route)?;
+    let (_, connection) = shared(window.app_handle())
+        .await?
+        .watch_connection(&link)
+        .await
+        .ok_or("设备已断开。")?;
+    // Use a fixed clock instead of waiting another frame after each reply.
+    // Never queue stale motion or send two packets with the same challenge.
+    let mut clock = stream::frame_clock();
+    let mut last = Instant::now();
+    loop {
+        clock.tick().await;
+        if !matches!(connection.has_changed(), Ok(false)) {
+            return Err("设备已断开。".into());
+        }
+        let (dx, dy, events) = on_main(window, move |_| mac::poll(id)).await??;
+        if events.stopped {
+            return Ok(None);
+        }
+        if let Some(packet) = state.update(dx, dy, events, last.elapsed())? {
+            challenge = mouse_send(
+                window.clone(),
+                link.clone(),
+                challenge,
+                Some(packet),
+                Some(keyboard),
+                None,
+            )
+            .await?;
+            last = Instant::now();
+            if let Some(point) = state.return_point() {
+                return Ok(Some(point));
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn mouse_position(
     window: WebviewWindow,
@@ -369,21 +430,19 @@ pub async fn mouse_position(
             return Ok(sample);
         }
         if let Some(id) = session {
-            return on_main(&window, move |_| {
-                match mode.as_str() {
-                    "move" => {
-                        if let Err(error) = mac::poll(id, &mut sample) {
-                            mac::finish(id, None)?;
-                            return Err(error);
-                        }
+            match mode.as_str() {
+                "renew" => {
+                    // Pace the lease in Rust so a throttled JS timer cannot
+                    // stall motion. A late ping cannot renew a newer panel.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    if on_main(&window, move |_| mac::renew(id)).await? {
+                        sample.session = Some(id);
                     }
-                    "return" => mac::finish(id, target)?,
-                    "release" => mac::finish(id, None)?,
-                    _ => return Err("鼠标操作无效".into()),
                 }
-                Ok(sample)
-            })
-            .await?;
+                "release" => on_main(&window, move |_| mac::finish(id, None)).await??,
+                _ => return Err("鼠标操作无效".into()),
+            }
+            return Ok(sample);
         }
     }
     if mode == "edge" {

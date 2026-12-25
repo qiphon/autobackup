@@ -92,7 +92,7 @@ async function openBrowserTab() {
 }
 
 const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
-const windows = ref(false);
+const persistentSharing = ref(false);
 const sharing = ref(false);
 const inputState = ref("");
 const resumeNotice = ref("");
@@ -322,7 +322,7 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
-  void invoke<string>("screen_platform").then(os => { windows.value = os === "windows"; }).catch(() => {});
+  void invoke<string>("screen_platform").then(os => { persistentSharing.value = os === "windows" || os === "macos"; }).catch(() => {});
   void resumeLan();
   window.addEventListener("online", networkReady);
   void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
@@ -397,7 +397,7 @@ onUnmounted(() => {
         <Settings :size="19" aria-hidden="true" />设置
       </button>
     </nav>
-    <button v-if="windows && inputState && (settingsOpen || page !== 'lan')" type="button"
+    <button v-if="persistentSharing && inputState && (settingsOpen || page !== 'lan')" type="button"
       class="sharing-status" @click="settingsOpen = false; page = 'lan'">
       <Network :size="16" aria-hidden="true" />{{ inputState }} · 管理共享
     </button>
@@ -413,10 +413,10 @@ onUnmounted(() => {
           <button data-variant="primary" @click="connectDrive">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
         </section>
       </template>
-      <!-- The Windows control and clipboard leases belong to the sharing
+      <!-- The desktop control and clipboard leases belong to the sharing
            session. Switching pages must not unmount their owner. -->
-      <LanTransfer v-if="page === 'lan' || (windows && sharing)" v-show="page === 'lan'"
-        :visible="page === 'lan' && (!windows || !settingsOpen)" :sync-status="lanSyncStatus"
+      <LanTransfer v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
+        :visible="page === 'lan' && (!persistentSharing || !settingsOpen)" :sync-status="lanSyncStatus"
         :resume-notice="resumeNotice" :waiting="waitingForLan"
         @input-state="inputState = $event" @sharing="sharing = $event" @cancel-resume="cancelResume" @configuration-changed="backupLanName" />
       <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()" @preferences-saved="backupConfiguration()"

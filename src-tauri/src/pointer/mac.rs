@@ -1,6 +1,7 @@
 // The main WKWebView cannot receive clicks, scroll or IME events when it is
 // miniaturized. Use a session-scoped nonactivating panel on the source screen.
 // No global event monitor: only the panel's own events are eligible.
+use super::stream::Events;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
@@ -8,7 +9,6 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, ns_string};
-use serde::Serialize;
 use std::{
     cell::{Cell, RefCell},
     time::{Duration, Instant},
@@ -17,15 +17,6 @@ use std::{
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGWarpMouseCursorPosition(point: NSPoint) -> i32;
-}
-
-#[derive(Default, Serialize)]
-pub(super) struct Events {
-    changes: Vec<u8>,
-    wheel: f64,
-    horizontal: f64,
-    strokes: Vec<super::input::Stroke>,
-    pub(super) stopped: bool,
 }
 
 #[derive(Default)]
@@ -167,7 +158,7 @@ impl State {
 struct Session {
     id: u32,
     panel: Retained<InputPanel>,
-    last_poll: Instant,
+    renewed: Instant,
     scale: f64,
     primary_height: f64,
     center: NSPoint,
@@ -267,7 +258,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<u32, String
     let mut session = Session {
         id,
         panel,
-        last_poll: Instant::now(),
+        renewed: Instant::now(),
         scale,
         primary_height,
         center,
@@ -294,12 +285,31 @@ impl Session {
     }
 }
 
-pub(super) fn poll(id: u32, sample: &mut super::Sample) -> Result<(), String> {
+// Only the owner in the webview may renew the session. The native input
+// loop must never keep its own authorization alive after a crash or reload.
+pub(super) fn renew(id: u32) -> bool {
+    ACTIVE.with_borrow_mut(|slot| {
+        let Some(s) = slot.as_mut().filter(|s| s.id == id) else {
+            return false;
+        };
+        if s.renewed.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        s.renewed = Instant::now();
+        true
+    })
+}
+
+pub(super) fn poll(id: u32) -> Result<(f64, f64, Events), String> {
     ACTIVE.with_borrow_mut(|slot| {
         let s = slot
             .as_mut()
             .filter(|s| s.id == id)
             .ok_or("跨屏控制会话已结束。")?;
+        if s.renewed.elapsed() > Duration::from_secs(2) {
+            return Err("跨屏控制会话已超时。".into());
+        }
+        let (mut x, mut y) = (0., 0.);
         let state = s.panel.ivars();
         let events = state.events.take();
         if !events.stopped {
@@ -311,8 +321,8 @@ pub(super) fn poll(id: u32, sample: &mut super::Sample) -> Result<(), String> {
             }
             let p = NSEvent::mouseLocation();
             if let Some(([dx, dy], recenter)) = s.motion.sample([p.x, p.y]) {
-                sample.x = dx * s.scale;
-                sample.y = -dy * s.scale;
+                x = dx * s.scale;
+                y = -dy * s.scale;
                 if recenter {
                     s.recenter()?;
                 }
@@ -322,10 +332,8 @@ pub(super) fn poll(id: u32, sample: &mut super::Sample) -> Result<(), String> {
                     return Err(super::POSITION_ERROR.into());
                 }
             }
-            s.last_poll = Instant::now();
         }
-        sample.events = Some(events);
-        Ok(())
+        Ok((x, y, events))
     })
 }
 
@@ -342,7 +350,7 @@ pub(super) fn finish(id: u32, target: Option<[f64; 2]>) -> Result<(), String> {
 pub(super) fn expire(id: u32) -> bool {
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(s) = slot.as_ref().filter(|s| s.id == id) {
-            if s.last_poll.elapsed() <= Duration::from_secs(2) {
+            if s.renewed.elapsed() <= Duration::from_secs(2) {
                 return false;
             }
             slot.take();

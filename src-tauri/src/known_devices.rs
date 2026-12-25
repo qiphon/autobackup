@@ -7,6 +7,7 @@ use std::{net::Ipv4Addr, path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Manager};
 
 const LIMIT: usize = 32;
+pub(crate) const RESUME_SHARING: bool = cfg!(any(windows, target_os = "macos"));
 static LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +120,7 @@ pub fn set_resume(
     update(app, |c| {
         c.resume = resume;
         c.interface = interface.map(|i| i.ip);
-        c.interface_name = interface.filter(|_| cfg!(windows)).map(|i| i.name.clone());
+        c.interface_name = interface.filter(|_| RESUME_SHARING).map(|i| i.name.clone());
     })
 }
 
@@ -134,14 +135,14 @@ impl Config {
     fn selection(
         &self,
         interfaces: &[autobackup_lan::network::Interface],
-        windows: bool,
+        persistent: bool,
     ) -> Resume {
         // A browser-only host can have no paired devices. The persisted switch
-        // is authoritative on Windows, including after an in-place update.
-        if !self.resume || (!windows && self.devices.is_empty()) {
+        // is authoritative on Windows and macOS, including after an in-place update.
+        if !self.resume || (!persistent && self.devices.is_empty()) {
             return Resume::Off;
         }
-        if !windows {
+        if !persistent {
             return Resume::Start(self.interface);
         }
         if let Some(ip) = self.interface {
@@ -174,7 +175,7 @@ pub(crate) fn resume_selection(
     app: &AppHandle,
     interfaces: &[autobackup_lan::network::Interface],
 ) -> Result<Resume, String> {
-    update(app, |c| c.selection(interfaces, cfg!(windows)))
+    update(app, |c| c.selection(interfaces, RESUME_SHARING))
 }
 
 #[tauri::command]
@@ -210,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_resumes_shared_hosts_after_upgrade_even_without_devices() {
+    fn desktop_resumes_shared_hosts_after_upgrade_even_without_devices() {
         let network = [adapter("Wi-Fi", "10.0.1.5")];
         let old: Config =
             serde_json::from_str(r#"{"devices":[],"resume":true,"interface":null}"#).unwrap();

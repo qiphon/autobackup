@@ -200,7 +200,7 @@ pub fn run() {
             lan_sharing::lan_answer_pair,
             lan_sharing::lan_sharing_connect,
             lan_sharing::lan_sharing_disconnect,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             lan_sharing::remember_lan_input,
             lan_sharing::lan_scan_pair,
             lan_sharing::lan_messages,
@@ -222,6 +222,8 @@ pub fn run() {
             pointer::mouse_position,
             #[cfg(target_os = "macos")]
             pointer::mouse_show_error,
+            #[cfg(target_os = "macos")]
+            pointer::mouse_stream,
             #[cfg(desktop)]
             pointer::mouse_send,
             cast::screen_platform,

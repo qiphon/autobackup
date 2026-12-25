@@ -156,8 +156,9 @@ const summary = computed(() => {
 watch(summary, text => emit("inputState", text));
 onBeforeUnmount(() => emit("inputState", ""));
 
+const canResume = computed(() => platform.value === "windows" || platform.value === "macos");
 function isTrusted(link: string) {
-  return platform.value === "windows" && Object.prototype.hasOwnProperty.call(props.preferences ?? {}, link);
+  return canResume.value && Object.prototype.hasOwnProperty.call(props.preferences ?? {}, link);
 }
 const trusted = computed(() => isTrusted(selected.value));
 const remembered = ref(false);
@@ -231,7 +232,6 @@ let nativeSession: number | undefined;
 type ControlSample = Sample & {
   background?: boolean;
   session?: number;
-  events?: { stopped: boolean; changes: number[]; wheel: number; horizontal: number; strokes: typeof strokes };
 };
 function releaseInput(session: number) {
   void invoke("mouse_position", { mode:"release", target:null, session }).catch(() => {});
@@ -277,8 +277,8 @@ function stop(message = "", keepClipboard = false) {
 }
 function endTyping() {
   // A focused sender is temporary. Its blur must not revoke a separate
-  // clipboard session when the Windows LAN tab is hidden.
-  if (mode.value === "typing") stop("", platform.value === "windows");
+  // clipboard session when the LAN tab is hidden.
+  if (mode.value === "typing") stop("", canResume.value);
 }
 function escape(event: KeyboardEvent) {
   if (!props.visible && mode.value !== "control" && mode.value !== "checking" && !enterRequested.value) return;
@@ -446,6 +446,24 @@ function arm() {
     challenge = await invoke<string>("mouse_send", { ...options, link, challenge, packet });
     lastSent = performance.now();
   }
+  function returned() {
+    nativeSession = undefined;
+    background.value = false;
+    entryBlurred = false;
+    record("cross_screen", "ok", { step: "return" });
+    strokes.length = 0;
+    mode.value = "armed";
+    ready = false;
+    buttons = wheel = horizontal = 0;
+    changes = [];
+  }
+  async function renewPanel(session: number) {
+    // Rust paces these heartbeats. They own the lease, never the frame clock.
+    while (generation === id && nativeSession === session) {
+      const current = await position("renew");
+      if (current.session !== session) return;
+    }
+  }
   async function tick(delay?: number) {
     let edgeAttempt = false;
     let stage: Step = mode.value === "checking" ? "checking" : "edge";
@@ -515,7 +533,21 @@ function arm() {
           enterRequested.value = false;
           await nextTick();
           if (id !== generation) return;
-          restoreFocus();
+          if (nativeSession !== undefined) {
+            const session = nativeSession;
+            stage = "backgroundInput";
+            const stream = invoke<boolean>("mouse_stream", {
+              session, link, challenge, route:{display:source, vertical, forward, x, y, keyboard:!!options.keyboard},
+            });
+            void renewPanel(session).catch(error => {
+              if (nativeSession === session) fail(id, error);
+            });
+            const back = await stream;
+            if (id !== generation) return;
+            nativeSession = undefined; // The native command closed its own panel.
+            if (!back) return stopByUser();
+            returned();
+          } else restoreFocus();
         }
       } else {
         stage = "control";
@@ -527,17 +559,6 @@ function arm() {
           return;
         }
         edgeAttempt = false;
-        if (background.value) {
-          const events = delta.events;
-          if (!events) throw "后台跨屏输入已中断。";
-          if (events.stopped) return stop();
-          if (changes.length + events.changes.length > 32 || strokes.length + events.strokes.length > 128)
-            return stop("输入积压，已停止控制。");
-          changes.push(...events.changes);
-          wheel = Math.max(-8, Math.min(8, wheel + events.wheel));
-          horizontal = Math.max(-8, Math.min(8, horizontal + events.horizontal));
-          if (options.keyboard) strokes.push(...events.strokes);
-        }
         const axis = vertical ? y : x;
         const remaining = (forward ? axis : 65535 - axis) * (vertical ? source[3] : source[2]) / 65535;
         x = clamp(x + delta.x * 65535 / source[2]);
@@ -563,15 +584,7 @@ function arm() {
           stage = "return";
           await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
           if (id !== generation) return;
-          nativeSession = undefined; // return also releases the native input surface
-          background.value = false;
-          entryBlurred = false;
-          record("cross_screen", "ok", { step: "return" });
-          strokes.length = 0;
-          mode.value = "armed";
-          ready = false;
-          buttons = wheel = horizontal = 0;
-          changes = [];
+          returned();
         }
       }
     } catch (e) {
@@ -669,7 +682,7 @@ onUnmounted(() => {
         </label>
         <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。手动停止共享会取消恢复。</small>
       </div>
-      <small v-if="platform === 'windows' && !trusted && inUse && mode !== 'typing'">
+      <small v-if="canResume && !trusted && inUse && mode !== 'typing'">
         如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
       </small>
       <p v-if="preferenceError" role="alert">{{ preferenceError }}</p>

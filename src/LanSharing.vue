@@ -360,7 +360,10 @@ watch(() => props.visible, visible => {
 onMounted(() => {
   void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
   timer = setInterval(() => {
-    if (!busy.value && !document.hidden) void refresh().catch(() => {
+    // A trusted desktop may reconnect after startup while the app is
+    // minimized. Reconcile both new sessions and revoked grants in that case.
+    const persistent = snapshot.value?.enabled && snapshot.value.input_preferences !== undefined;
+    if (!busy.value && (!document.hidden || persistent)) void refresh().catch(() => {
       if (!busy.value && !problem.value) problem.value = "暂时无法获取设备状态，请检查局域网权限或重新开启共享。";
     });
   }, 1800);

@@ -46,7 +46,7 @@ pub struct Snapshot {
     devices: Vec<Device>,
     known: Vec<known_devices::Known>,
     auto_paired: Vec<Device>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     input_preferences: std::collections::HashMap<String, Option<autobackup_lan::sharing::trust::InputPreference>>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
@@ -127,7 +127,7 @@ pub(crate) async fn start(app: AppHandle, name: Option<String>, local_ip: Option
     let (name, local_ip) = if let Some(name) = name {
         (name.trim().to_owned(), local_ip)
     } else {
-        if cfg!(windows) {
+        if known_devices::RESUME_SHARING {
             interfaces = Some(network::interfaces());
         }
         let selection = known_devices::resume_selection(&app, interfaces.as_deref().unwrap_or_default())?;
@@ -228,7 +228,7 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     let mut active = state.0.lock().await;
     active.take();
     let saved = known_devices::set_resume(&app,false,None);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let saved = saved.and_then(|_| autobackup_lan::sharing::trust::clear_input(&known_devices::trust_path(&app)?));
     drop(active);
     #[cfg(desktop)]
@@ -295,9 +295,9 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         beacon.set_known(known.iter().map(|d| d.ip).filter(|ip| *ip != active.ip).collect());
     }
     let (devices, error) = discover(&app, active).await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let input_preferences = sharing.input_preferences().await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let trust_error = trust_error.or_else(|| input_preferences.as_ref().err().cloned());
     Ok(Snapshot {
         network_changed: !interfaces.iter().any(|i| i.ip == active.ip),
@@ -312,7 +312,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         address: Some(active.address.clone()),
         known,
         auto_paired,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         input_preferences: input_preferences.unwrap_or_default(),
         scanner: cfg!(mobile),
         reconnecting: sharing.reconnecting().await,
@@ -375,19 +375,19 @@ pub async fn lan_sharing_connect(
 #[tauri::command]
 pub async fn lan_sharing_disconnect(app: AppHandle, link: String) -> Result<(), String> {
     let sharing = shared(&app).await?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let saved = match sharing.input_preferences().await {
         Ok(items) if items.contains_key(&link) => sharing.remember_input(&link, None).await,
         Ok(_) => Ok(()),
         Err(error) => Err(error),
     };
     sharing.disconnect(&link).await?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     saved?;
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tauri::command]
 pub async fn remember_lan_input(
     window: tauri::WebviewWindow,
