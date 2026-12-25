@@ -126,7 +126,12 @@ it("identifies an edge handshake failure on macOS without logging peer details o
   const point = {x:500,y:500,displays:[[0,0,1920,1080,1]]};
   native.mockImplementation(async (cmd, args) => {
     if (cmd === "screen_platform") return "macos";
-    if (cmd === "mouse_position") return point;
+    if (cmd === "mouse_position") {
+      // Emulate the native delay so the next edge sample cannot complete
+      // synchronously before the cursor moves.
+      if (args.delay) await new Promise(resolve => setTimeout(resolve, args.delay));
+      return point;
+    }
     if (cmd === "mouse_send" && args.packet === null) throw "对端连接超时 private";
   });
   const view = mount(MouseShare, {props:{peers:[{name:"private",link:"http://192.168.0.4/private"}]}});

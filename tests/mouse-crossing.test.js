@@ -330,6 +330,32 @@ it("renews consent only while the receiver remains available",async () => {
   expect(view.get('[role="alert"]').text()).toContain("辅助功能权限");
 });
 
+it("uses only one native receiver heartbeat at a time and stops immediately on a minimized Mac", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  const normal = invoke.getMockImplementation();
+  const renewals = [];
+  invoke.mockImplementation((cmd, args) => {
+    if (cmd === "mouse_lease" && !args.stop) {
+      const pending = Promise.withResolvers();
+      renewals.push(pending);
+      return pending.promise;
+    }
+    return normal(cmd, args);
+  });
+  await click("允许对方");
+  await tick(1200);
+  expect(renewals).toHaveLength(1);
+  renewals[0].resolve(true);
+  await flushPromises();
+  expect(renewals).toHaveLength(2);
+  await view.setProps({peers:[]});
+  expect(calls("mouse_lease").at(-1)).toEqual({stop:true});
+  renewals[1].resolve(true);
+  await tick(1200);
+  expect(renewals).toHaveLength(2);
+});
+
 it("keeps keyboard local in mouse-only mode", async () => {
   await enter();
   expect(view.find(".ime").exists()).toBe(false);
@@ -519,7 +545,41 @@ function minimizedMac(capture = async () => ({session:7})) {
   });
   return stream;
 }
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it.each([true, false])("uses native edge pacing and one panel while inactive (minimized: %s)", async hidden => {
+  const stream = minimizedMac();
+  vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+  vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  const normal = invoke.getMockImplementation();
+  const edges = [];
+  invoke.mockImplementation((cmd, args) => {
+    if (cmd === "mouse_position" && args.mode === "edge" && args.delay) {
+      const pending = Promise.withResolvers();
+      edges.push(pending);
+      return pending.promise;
+    }
+    return normal(cmd,args);
+  });
+  await click("开启跨屏");
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"edge", delay:16});
+  window.dispatchEvent(new Event("blur"));
+  await tick(1000);
+  expect(edges).toHaveLength(1);
+  edges[0].resolve({...point, x:1919});
+  await flushPromises();
+  expect(calls("mouse_stream")).toHaveLength(1);
+  expect(view.find(".capture").exists()).toBe(false);
+  await tick(1200);
+  expect(calls("mouse_position").filter(a => a.mode === "renew")).toHaveLength(4);
+  expect(calls("mouse_position").some(a => a.mode === "move")).toBe(false);
+  stream.resolve(true);
+  await flushPromises();
+  expect(edges).toHaveLength(2);
+  expect(calls("mouse_show_error")).toHaveLength(0);
+  expect(calls("mouse_stream")).toHaveLength(1);
+});
 
 // Native click, wheel, stroke, drag and return-point assertions live in
 // pointer/stream.rs. No per-frame input should pass through a minimized webview.

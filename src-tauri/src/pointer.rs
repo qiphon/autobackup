@@ -12,13 +12,39 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
 use motion::{Capture, window_offset};
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::{Mutex, mpsc},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use tauri::{Manager, PhysicalPosition, State, WebviewWindow};
+use tokio::sync::watch;
 
 #[derive(Default)]
-pub struct Receiver(Mutex<Option<mpsc::Sender<()>>>);
+pub struct Receiver(Mutex<Option<watch::Sender<Instant>>>);
+
+const LEASE: Duration = Duration::from_secs(2);
+const DRAG_TIMEOUT: Duration = Duration::from_millis(600);
+
+// Wake on input or revocation. A background thread sleeping in a polling loop
+// can miss many frames when the system coalesces timers.
+async fn next_input<T>(
+    lease: &mut watch::Receiver<Instant>,
+    inbox: &mut tokio::sync::mpsc::Receiver<T>,
+    drag: Option<Instant>,
+) -> Option<T> {
+    loop {
+        let expires = *lease.borrow_and_update() + LEASE;
+        let deadline = drag.map_or(expires, |last| expires.min(last + DRAG_TIMEOUT));
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            renewed = lease.changed() => renewed.ok()?,
+            _ = tokio::time::sleep_until(deadline.into()) => return None,
+            packet = inbox.recv() => return packet,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Packet {
@@ -106,52 +132,39 @@ pub async fn mouse_allow(
     } else {
         sharing.allow_input(link, keyboard).await
     };
-    let (tx, lease) = mpsc::channel();
+    let (tx, mut lease) = watch::channel(Instant::now());
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| "鼠标服务不可用")?;
     *state.0.lock().map_err(|_| "鼠标服务不可用")? = Some(tx);
     // Keep the native input handle on one thread. The UI must renew its lease.
     std::thread::spawn(move || {
         let Ok(mut mouse) = Enigo::new(&Settings::default()) else {
             return;
         };
-        let mut renewed = Instant::now();
         let mut last = Instant::now();
         let mut held = 0;
-        loop {
-            match lease.try_recv() {
-                Ok(()) => renewed = Instant::now(),
-                Err(mpsc::TryRecvError::Disconnected) => break,
-                _ => {}
+        while let Some((expected, bytes)) = runtime.block_on(next_input(
+            &mut lease,
+            &mut inbox,
+            (held != 0).then_some(last),
+        )) {
+            let Ok(data) = open(&key, &mut bytes.to_vec()) else {
+                break;
+            };
+            let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data) else {
+                break;
+            };
+            if nonce != expected {
+                break;
             }
-            if renewed.elapsed() > Duration::from_secs(2)
-                || (held != 0 && last.elapsed() > Duration::from_millis(600))
+            if apply(&mut mouse, &mut held, &packet, typing).is_err() {
+                break;
+            }
+            if let Some(stroke) = &packet.stroke
+                && (!keyboard || input::type_key(&mut mouse, stroke).is_err())
             {
                 break;
             }
-            match inbox.try_recv() {
-                Ok((expected, bytes)) => {
-                    let Ok(data) = open(&key, &mut bytes.to_vec()) else {
-                        break;
-                    };
-                    let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data)
-                    else {
-                        break;
-                    };
-                    if nonce != expected {
-                        break;
-                    }
-                    if apply(&mut mouse, &mut held, &packet, typing).is_err() {
-                        break;
-                    }
-                    if let Some(stroke) = &packet.stroke {
-                        if !keyboard || input::type_key(&mut mouse, stroke).is_err() {
-                            break;
-                        }
-                    }
-                    last = Instant::now();
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
-                Err(_) => std::thread::sleep(Duration::from_millis(4)),
-            }
+            last = Instant::now();
         }
         for (bit, button) in BUTTONS {
             if held & bit != 0 {
@@ -163,18 +176,31 @@ pub async fn mouse_allow(
 }
 
 #[tauri::command]
-pub fn mouse_lease(window: WebviewWindow, state: State<'_, Receiver>, stop: bool) -> bool {
+pub async fn mouse_lease(window: WebviewWindow, stop: bool) -> bool {
     if window.label() != "main" {
         return false;
     }
-    let Ok(mut slot) = state.0.lock() else {
-        return false;
+    let renewed = {
+        let state = window.state::<Receiver>();
+        let Ok(mut slot) = state.0.lock() else {
+            return false;
+        };
+        if stop {
+            slot.take();
+            return false;
+        }
+        slot.as_ref().is_some_and(|tx| {
+            let expired = tx.borrow().elapsed() >= LEASE;
+            !expired && tx.send(Instant::now()).is_ok()
+        })
     };
-    if stop {
-        slot.take();
-        return false;
+    // Only the owner can renew. Delay the reply, never the revocation or
+    // the renewal itself, and never hold the receiver lock while sleeping.
+    #[cfg(target_os = "macos")]
+    if renewed {
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    slot.as_ref().is_some_and(|tx| tx.send(()).is_ok())
+    renewed
 }
 
 #[tauri::command]
@@ -362,39 +388,37 @@ async fn drive_panel(
     route: stream::Route,
 ) -> Result<Option<[f64; 2]>, String> {
     let keyboard = route.keyboard;
-    let mut state = stream::Stream::new(route)?;
-    let (_, connection) = shared(window.app_handle())
+    let state = stream::Stream::new(route)?;
+    let (_, mut connection) = shared(window.app_handle())
         .await?
         .watch_connection(&link)
         .await
         .ok_or("设备已断开。")?;
-    // Use a fixed clock instead of waiting another frame after each reply.
-    // Never queue stale motion or send two packets with the same challenge.
-    let mut clock = stream::frame_clock();
-    let mut last = Instant::now();
+    let feed = std::sync::Arc::new(stream::Feed::default());
+    let producer = feed.clone();
+    on_main(window, move |_| mac::attach(id, state, producer)).await??;
     loop {
-        clock.tick().await;
-        if !matches!(connection.has_changed(), Ok(false)) {
-            return Err("设备已断开。".into());
-        }
-        let (dx, dy, events) = on_main(window, move |_| mac::poll(id)).await??;
-        if events.stopped {
+        // No main-window dispatch per frame. Only one authenticated request
+        // may be in flight, even if AppKit has already sampled the next frame.
+        let next = tokio::select! {
+            biased;
+            _ = connection.changed() => return Err("设备已断开。".into()),
+            next = feed.next() => next?,
+        };
+        let Some((packet, target)) = next else {
             return Ok(None);
-        }
-        if let Some(packet) = state.update(dx, dy, events, last.elapsed())? {
-            challenge = mouse_send(
-                window.clone(),
-                link.clone(),
-                challenge,
-                Some(packet),
-                Some(keyboard),
-                None,
-            )
-            .await?;
-            last = Instant::now();
-            if let Some(point) = state.return_point() {
-                return Ok(Some(point));
-            }
+        };
+        challenge = mouse_send(
+            window.clone(),
+            link.clone(),
+            challenge,
+            Some(packet),
+            Some(keyboard),
+            None,
+        )
+        .await?;
+        if target.is_some() {
+            return Ok(target);
         }
     }
 }
@@ -577,6 +601,51 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn receiver_wakes_for_input_and_revocation_wins_over_queued_input() {
+        let (tx, mut lease) = watch::channel(Instant::now());
+        let (send, mut inbox) = tokio::sync::mpsc::channel(2);
+        let (packet, ()) = tokio::join!(next_input(&mut lease, &mut inbox, None), async {
+            tokio::task::yield_now().await;
+            tx.send(Instant::now()).unwrap();
+            send.send(1).await.unwrap();
+        });
+        assert_eq!(packet, Some(1));
+        send.send(2).await.unwrap();
+        drop(tx);
+        assert_eq!(next_input(&mut lease, &mut inbox, None).await, None);
+        assert_eq!(inbox.try_recv(), Ok(2));
+    }
+
+    #[tokio::test]
+    async fn native_worker_wakes_on_input_and_exits_on_stop_without_another_packet() {
+        let (tx, mut lease) = watch::channel(Instant::now());
+        let (send, mut inbox) = tokio::sync::mpsc::channel(1);
+        let (received, ack) = tokio::sync::oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let value = runtime.block_on(next_input(&mut lease, &mut inbox, None));
+            received.send(value).unwrap();
+            runtime.block_on(next_input(&mut lease, &mut inbox, None))
+        });
+        send.send(42).await.unwrap();
+        assert_eq!(ack.await.unwrap(), Some(42));
+        drop(tx);
+        assert_eq!(worker.join().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_and_stale_drag_never_apply_buffered_motion() {
+        let (_tx, mut lease) = watch::channel(Instant::now() - LEASE);
+        let (send, mut inbox) = tokio::sync::mpsc::channel(1);
+        send.send(1).await.unwrap();
+        assert_eq!(next_input(&mut lease, &mut inbox, None).await, None);
+        let (_tx, mut lease) = watch::channel(Instant::now());
+        let drag = Instant::now() - DRAG_TIMEOUT;
+        assert_eq!(next_input(&mut lease, &mut inbox, Some(drag)).await, None);
+        assert_eq!(inbox.try_recv(), Ok(1));
     }
 
     #[test]

@@ -354,7 +354,10 @@ async function allow(typing = false) {
       if (generation !== id) return;
       try {
         if (!await invoke("mouse_lease", { stop: false })) throw "无法接收鼠标，请检查辅助功能权限或重新授权。";
-        if (generation === id) timer = setTimeout(renew, 400);
+        if (generation !== id) return;
+        // macOS paces the reply in Rust, so the WebView can stay minimized.
+        if (platform.value === "macos" && "__TAURI_INTERNALS__" in window) void renew();
+        else timer = setTimeout(renew, 400);
       } catch (e) { fail(id, e); }
     }
     await renew();
@@ -609,10 +612,11 @@ function arm() {
     }
     if (generation === id) {
       const ms = mode.value === "armed" ? 35 : 12;
-      // Hidden WebKit timers can be throttled to one tick a second. Keep one
-      // request in flight and wait inside the native command instead.
-      if (platform.value === "macos" && (document.hidden || background.value) && mode.value !== "checking" && "__TAURI_INTERNALS__" in window)
-        void tick(ms);
+      // WebKit can throttle a visible but inactive window as well as a
+      // minimized one. Keep a single native edge request in flight on Mac,
+      // including when focus changes while we wait for the next sample.
+      if (platform.value === "macos" && mode.value === "armed" && "__TAURI_INTERNALS__" in window)
+        void tick(16);
       else timer = setTimeout(tick, ms);
     }
   }

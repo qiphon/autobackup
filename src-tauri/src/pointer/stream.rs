@@ -1,13 +1,90 @@
-// The minimized Mac's input panel is polled independently of WKWebView.
+// AppKit samples the background input panel independently of WKWebView and HTTP.
 // Only normalized, authorized packets enter the existing encrypted transport.
 use super::{Packet, input::Stroke};
 use serde::Deserialize;
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use tokio::sync::Notify;
 
-pub(super) fn frame_clock() -> tokio::time::Interval {
-    let mut clock = tokio::time::interval(Duration::from_millis(8));
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    clock
+pub(super) const PERIOD: Duration = Duration::from_millis(8);
+
+// One sender owns the challenge chain. Keep just the latest absolute position
+// during a slow reply, but preserve the position and order of discrete input.
+#[derive(Default)]
+pub(super) struct Feed {
+    pending: Mutex<Pending>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct Pending {
+    actions: VecDeque<Packet>,
+    motion: Option<Packet>,
+    buttons: u8,
+    target: Option<[f64; 2]>,
+    ended: Option<Result<(), String>>,
+}
+
+impl Feed {
+    pub fn push(&self, packet: Packet, target: Option<[f64; 2]>) -> bool {
+        let mut q = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if q.ended.is_some() || q.target.is_some() {
+            return false;
+        }
+        let action = packet.buttons != q.buttons
+            || packet.stroke.is_some()
+            || packet.wheel != 0
+            || packet.horizontal != 0;
+        q.buttons = packet.buttons;
+        if target.is_some() {
+            // A deliberate return releases the buttons. Never replay buffered
+            // input after the user has pulled back across the boundary.
+            q.actions.clear();
+            q.target = target;
+            q.motion = Some(packet);
+        } else if action {
+            q.motion = None;
+            if q.actions.len() >= 32 {
+                q.actions.clear();
+                q.ended = Some(Err("输入积压，已停止控制。".into()));
+            } else {
+                q.actions.push_back(packet);
+            }
+        } else {
+            q.motion = Some(packet);
+        }
+        let running = q.ended.is_none() && q.target.is_none();
+        drop(q);
+        self.ready.notify_one();
+        running
+    }
+
+    pub fn close(&self, result: Result<(), String>) {
+        let mut q = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        q.ended.get_or_insert(result);
+        q.actions.clear();
+        q.motion = None;
+        drop(q);
+        self.ready.notify_one();
+    }
+
+    pub async fn next(&self) -> Result<Option<(Packet, Option<[f64; 2]>)>, String> {
+        loop {
+            {
+                let mut q = self.pending.lock().map_err(|_| "鼠标服务不可用")?;
+                if let Some(end) = &q.ended {
+                    return end.clone().map(|()| None);
+                }
+                if let Some(packet) = q.actions.pop_front() {
+                    return Ok(Some((packet, None)));
+                }
+                if let Some(packet) = q.motion.take() {
+                    return Ok(Some((packet, q.target)));
+                }
+            }
+            // notify_one retains a permit if the producer wins this race.
+            self.ready.notified().await;
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -184,17 +261,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frame_clock_drops_missed_ticks_after_a_slow_ack() {
-        let mut clock = frame_clock();
-        assert_eq!(clock.period(), Duration::from_millis(8));
-        assert_eq!(
-            clock.missed_tick_behavior(),
-            tokio::time::MissedTickBehavior::Skip
-        );
-        let start = clock.tick().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        clock.tick().await;
-        assert!(clock.tick().await.duration_since(start) >= Duration::from_millis(48));
+    async fn slow_ack_coalesces_motion_without_replaying_missed_ticks() {
+        assert_eq!(PERIOD, Duration::from_millis(8));
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        let first = state
+            .update(5., 0., Events::default(), PERIOD)
+            .unwrap()
+            .unwrap();
+        assert!(feed.push(first, None));
+        let (sent, _) = feed.next().await.unwrap().unwrap();
+        // Simulate a delayed ACK while 64 more AppKit samples arrive.
+        for _ in 0..64 {
+            let p = state
+                .update(3., 1., Events::default(), PERIOD)
+                .unwrap()
+                .unwrap();
+            assert!(feed.push(p, None));
+        }
+        let (latest, _) = feed.next().await.unwrap().unwrap();
+        assert_eq!((latest.x, latest.y), (sent.x + 64 * 102, sent.y + 64 * 61));
+        assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn slow_ack_keeps_click_coordinates_scroll_and_keystrokes_in_order() {
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        for events in [
+            Events::default(),
+            Events {
+                changes: vec![1],
+                ..Default::default()
+            },
+            Events {
+                changes: vec![0],
+                ..Default::default()
+            },
+            Events {
+                strokes: vec![stroke()],
+                ..Default::default()
+            },
+            Events {
+                wheel: 2.,
+                ..Default::default()
+            },
+            Events::default(),
+        ] {
+            let p = state.update(3., 0., events, PERIOD).unwrap().unwrap();
+            assert!(feed.push(p, None));
+        }
+        for (i, buttons) in [1, 0, 0, 0, 0].into_iter().enumerate() {
+            let (p, target) = feed.next().await.unwrap().unwrap();
+            assert_eq!(p.x, 512 + (i as u16 + 2) * 102);
+            assert_eq!(p.buttons, buttons);
+            assert_eq!(p.stroke.is_some(), i == 2);
+            assert_eq!(p.wheel, if i == 3 { 2 } else { 0 });
+            assert!(target.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_focus_loss_overflow_and_return_discard_pending_input() {
+        for result in [Ok(()), Err("失去焦点".to_owned())] {
+            let feed = Feed::default();
+            let mut state = Stream::new(route()).unwrap();
+            let p = state
+                .update(2., 0., Events::default(), PERIOD)
+                .unwrap()
+                .unwrap();
+            assert!(feed.push(p, None));
+            feed.close(result.clone());
+            feed.close(Ok(()));
+            assert_eq!(
+                feed.next().await.map(|p| p.is_some()),
+                result.map(|_| false)
+            );
+        }
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        for i in 0..33 {
+            let e = Events {
+                strokes: vec![stroke()],
+                ..Default::default()
+            };
+            let p = state.update(0., 0., e, PERIOD).unwrap().unwrap();
+            assert_eq!(feed.push(p, None), i < 32);
+        }
+        assert!(feed.next().await.is_err());
+        let feed = Feed::default();
+        let p = state
+            .update(
+                0.,
+                0.,
+                Events {
+                    changes: vec![1],
+                    ..Default::default()
+                },
+                PERIOD,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(feed.push(p, None));
+        let end = state
+            .update(-200., 0., Events::default(), PERIOD)
+            .unwrap()
+            .unwrap();
+        assert!(!feed.push(end, state.return_point()));
+        let (p, target) = feed.next().await.unwrap().unwrap();
+        assert_eq!((p.buttons, target), (0, Some([1903., 500.])));
     }
 
     #[test]

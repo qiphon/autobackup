@@ -1,17 +1,22 @@
 // The main WKWebView cannot receive clicks, scroll or IME events when it is
 // miniaturized. Use a session-scoped nonactivating panel on the source screen.
 // No global event monitor: only the panel's own events are eligible.
-use super::stream::Events;
+use super::stream::{Events, Feed, PERIOD, Stream};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
     NSEventType as Kind, NSFloatingWindowLevel, NSPanel, NSScreen, NSTextInputClient, NSTextView,
     NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{
+    NSActivityOptions, NSArray, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSTimer, ns_string,
+};
 use std::{
     cell::{Cell, RefCell},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Instant,
 };
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -41,6 +46,22 @@ define_class!(
 
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool { false }
+
+        #[unsafe(method(samplePointer:))]
+        fn sample_pointer(&self, timer: &NSTimer) {
+            ACTIVE.with(|slot| {
+                // A nested AppKit run loop or a timer from a previous crossing
+                // must never borrow or sample a different session's panel.
+                let Ok(mut slot) = slot.try_borrow_mut() else { return };
+                let Some(s) = slot.as_mut() else { return };
+                if !std::ptr::eq(self, &*s.panel) { return; }
+                let sample = s.poll();
+                let Some(sampler) = &mut s.sampler else { return };
+                if !sampler.publish(sample) {
+                    timer.invalidate();
+                }
+            });
+        }
 
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
@@ -155,9 +176,85 @@ impl State {
     }
 }
 
+struct Sampler {
+    timer: Retained<NSTimer>,
+    activity: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    feed: Arc<Feed>,
+    stream: Stream,
+    last: Instant,
+}
+
+impl Sampler {
+    fn publish(&mut self, sample: Result<(f64, f64, Events), String>) -> bool {
+        if matches!(&sample, Ok((_, _, events)) if events.stopped) {
+            self.feed.close(Ok(()));
+            return false;
+        }
+        match sample
+            .and_then(|(dx, dy, events)| self.stream.update(dx, dy, events, self.last.elapsed()))
+        {
+            Ok(Some(packet)) => {
+                self.last = Instant::now();
+                self.feed.push(packet, self.stream.return_point())
+            }
+            Ok(None) => true,
+            Err(error) => {
+                self.feed.close(Err(error));
+                false
+            }
+        }
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.timer.invalidate();
+        self.feed.close(Ok(()));
+        // SAFETY: This is the original activity token and its only end call.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.activity) };
+    }
+}
+
+pub(super) fn attach(id: u32, stream: Stream, feed: Arc<Feed>) -> Result<(), String> {
+    ACTIVE.with_borrow_mut(|slot| {
+        let s = slot
+            .as_mut()
+            .filter(|s| s.id == id && s.sampler.is_none())
+            .ok_or("跨屏控制会话已结束或正在使用。")?;
+        // SAFETY: InputPanel implements samplePointer: with a single NSTimer
+        // argument. Creation, callback and invalidation all run on AppKit.
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                PERIOD.as_secs_f64(),
+                &s.panel,
+                objc2::sel!(samplePointer:),
+                None,
+                true,
+            )
+        };
+        timer.setTolerance(0.);
+        let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                | NSActivityOptions::LatencyCritical,
+            ns_string!("AutoBackup cross-screen pointer control"),
+        );
+        // SAFETY: Install on the current (main) run loop, including tracking modes.
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        s.sampler = Some(Sampler {
+            timer,
+            activity,
+            feed,
+            stream,
+            last: Instant::now(),
+        });
+        Ok(())
+    })
+}
+
 struct Session {
     id: u32,
     panel: Retained<InputPanel>,
+    sampler: Option<Sampler>,
     renewed: Instant,
     scale: f64,
     primary_height: f64,
@@ -182,6 +279,7 @@ fn warp(point: NSPoint) -> Result<(), String> {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.sampler.take();
         self.panel.orderOut(None);
         NSCursor::unhide();
     }
@@ -258,6 +356,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<u32, String
     let mut session = Session {
         id,
         panel,
+        sampler: None,
         renewed: Instant::now(),
         scale,
         primary_height,
@@ -292,7 +391,7 @@ pub(super) fn renew(id: u32) -> bool {
         let Some(s) = slot.as_mut().filter(|s| s.id == id) else {
             return false;
         };
-        if s.renewed.elapsed() > Duration::from_secs(2) {
+        if s.renewed.elapsed() > super::LEASE {
             return false;
         }
         s.renewed = Instant::now();
@@ -300,41 +399,37 @@ pub(super) fn renew(id: u32) -> bool {
     })
 }
 
-pub(super) fn poll(id: u32) -> Result<(f64, f64, Events), String> {
-    ACTIVE.with_borrow_mut(|slot| {
-        let s = slot
-            .as_mut()
-            .filter(|s| s.id == id)
-            .ok_or("跨屏控制会话已结束。")?;
-        if s.renewed.elapsed() > Duration::from_secs(2) {
+impl Session {
+    fn poll(&mut self) -> Result<(f64, f64, Events), String> {
+        if self.renewed.elapsed() > super::LEASE {
             return Err("跨屏控制会话已超时。".into());
         }
         let (mut x, mut y) = (0., 0.);
-        let state = s.panel.ivars();
+        let state = self.panel.ivars();
         let events = state.events.take();
         if !events.stopped {
-            if !s.panel.isKeyWindow() {
+            if !self.panel.isKeyWindow() {
                 return Err("跨屏控制已失去焦点。".into());
             }
             if state.overflow.get() {
                 return Err("输入积压，已停止控制。".into());
             }
             let p = NSEvent::mouseLocation();
-            if let Some(([dx, dy], recenter)) = s.motion.sample([p.x, p.y]) {
-                x = dx * s.scale;
-                y = -dy * s.scale;
+            if let Some(([dx, dy], recenter)) = self.motion.sample([p.x, p.y]) {
+                x = dx * self.scale;
+                y = -dy * self.scale;
                 if recenter {
-                    s.recenter()?;
+                    self.recenter()?;
                 }
-            } else if !s.motion.land([p.x, p.y]) {
-                s.landing_attempts += 1;
-                if s.landing_attempts >= 8 {
+            } else if !self.motion.land([p.x, p.y]) {
+                self.landing_attempts += 1;
+                if self.landing_attempts >= 8 {
                     return Err(super::POSITION_ERROR.into());
                 }
             }
         }
         Ok((x, y, events))
-    })
+    }
 }
 
 pub(super) fn finish(id: u32, target: Option<[f64; 2]>) -> Result<(), String> {
@@ -350,7 +445,7 @@ pub(super) fn finish(id: u32, target: Option<[f64; 2]>) -> Result<(), String> {
 pub(super) fn expire(id: u32) -> bool {
     ACTIVE.with_borrow_mut(|slot| {
         if let Some(s) = slot.as_ref().filter(|s| s.id == id) {
-            if s.renewed.elapsed() <= Duration::from_secs(2) {
+            if s.renewed.elapsed() <= super::LEASE {
                 return false;
             }
             slot.take();
