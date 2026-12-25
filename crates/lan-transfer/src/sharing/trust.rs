@@ -12,6 +12,18 @@ pub(super) struct Trusted {
     pub device: Device,
     pub(super) dial: bool,
     key: String,
+    // Local opt-in only. The remote device cannot request or set this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<InputPreference>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "mode", deny_unknown_fields)]
+pub enum InputPreference {
+    Send { keyboard: bool, clipboard: bool },
+    Receive { keyboard: bool, clipboard: bool },
+    Typing { clipboard: bool },
+    Clipboard,
 }
 
 impl Trusted {
@@ -91,6 +103,14 @@ pub fn forget(file: &FilePath, name: &str, ip: Ipv4Addr) -> Result<(), String> {
     })
 }
 
+pub fn clear_input(file: &FilePath) -> Result<(), String> {
+    edit(file, |entries| {
+        for entry in entries {
+            entry.input = None;
+        }
+    })
+}
+
 impl Sharing {
     pub fn set_trust_file(&self, file: PathBuf) {
         let _ = self.trust_file.set(file);
@@ -110,6 +130,52 @@ impl Sharing {
         .ok()?
     }
 
+    // Resolve preferences from the authenticated peer, never a name, address
+    // or remembered endpoint. Expose only current session links to the host.
+    pub async fn input_preferences(
+        &self,
+    ) -> Result<HashMap<String, Option<InputPreference>>, String> {
+        let peers = self.peers.lock().await;
+        edit(self.trust_path()?, |entries| {
+            let mut result = HashMap::new();
+            for entry in entries {
+                let id = entry.id();
+                if let Some((link, _)) =
+                    peers.iter().find(|(_, p)| p.trust_id.as_ref() == Some(&id))
+                {
+                    result.insert(link.clone(), entry.input);
+                }
+            }
+            result
+        })
+    }
+
+    pub async fn remember_input(
+        &self,
+        link: &str,
+        input: Option<InputPreference>,
+    ) -> Result<(), String> {
+        let peers = self.peers.lock().await;
+        let id = peers
+            .get(link)
+            .and_then(|p| p.trust_id.as_deref())
+            .ok_or("仅支持双方已开启自动配对的设备。")?;
+        edit(self.trust_path()?, |entries| {
+            let selected = entries
+                .iter()
+                .position(|entry| entry.id() == id)
+                .ok_or("自动配对已取消。")?;
+            // There is only one input owner, even if multiple peers reconnect.
+            if input.is_some() {
+                for entry in entries.iter_mut() {
+                    entry.input = None;
+                }
+            }
+            entries[selected].input = input;
+            Ok(())
+        })?
+    }
+
     pub(super) fn save_trust(
         &self,
         peer: &Connection,
@@ -127,22 +193,32 @@ impl Sharing {
             port: url.port().ok_or(STORE_ERROR)?,
         };
         edit(self.trust_path()?, |entries| {
-            let key = if let Some(id) = resumed {
+            let (key, input) = if let Some(id) = resumed {
                 let index = entries
                     .iter()
                     .position(|r| r.id() == id)
                     .ok_or("自动配对已取消。")?;
-                entries.remove(index).key
+                let saved = entries.remove(index);
+                (saved.key, saved.input)
             } else {
-                format!(
+                let key = format!(
                     "{:x}",
                     proof(session, "auto-pair-v1", "", "")
                         .finalize()
                         .into_bytes()
-                )
+                );
+                (key, None)
             };
             entries.retain(|r| r.device.ip != device.ip || r.device.name != device.name);
-            entries.insert(0, Trusted { device, dial, key });
+            entries.insert(
+                0,
+                Trusted {
+                    device,
+                    dial,
+                    key,
+                    input,
+                },
+            );
             entries.truncate(32);
             Ok(entries[0].id())
         })?

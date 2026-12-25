@@ -486,6 +486,52 @@ async fn approve_auto(
 }
 
 #[tokio::test]
+async fn input_preferences_follow_only_the_original_local_pairing() {
+    use sharing::trust::{InputPreference, clear_input, forget};
+    let fixture = Fixture::new();
+    let alice = fixture.0.join("alice.json");
+    let bob = fixture.0.join("bob.json");
+    let input = InputPreference::Receive { keyboard: true, clipboard: true };
+    let previous;
+    {
+        let (left, _) = fixture.device(2).await;
+        let (right, b) = fixture.device(3).await;
+        let a = left.sharing.as_ref().unwrap();
+        let remote = right.sharing.as_ref().unwrap();
+        a.set_trust_file(alice.clone());
+        remote.set_trust_file(bob.clone());
+        assert!(!approve_auto(a, remote, b.clone(), false).await);
+        let temporary = a.connections().await[0].link.clone();
+        assert!(a.remember_input(&temporary, Some(input)).await.is_err());
+        assert!(approve_auto(a, remote, b, true).await);
+        previous = a.connections().await[0].link.clone();
+        assert_eq!(a.input_preferences().await.unwrap()[&previous], None);
+        a.remember_input(&previous, Some(input)).await.unwrap();
+        assert!(remote.input_preferences().await.unwrap().values().all(Option::is_none));
+        assert!(!std::fs::read_to_string(&alice).unwrap().contains("http://"));
+    }
+    let (left, _) = fixture.device(2).await;
+    let (right, b) = fixture.device(3).await;
+    let a = left.sharing.as_ref().unwrap();
+    let remote = right.sharing.as_ref().unwrap();
+    a.set_trust_file(alice.clone());
+    remote.set_trust_file(bob);
+    a.reconnect_saved(&[b.clone()]).await;
+    let current = a.connections().await[0].link.clone();
+    assert_ne!(current, previous);
+    assert_eq!(a.input_preferences().await.unwrap()[&current], Some(input));
+    assert!(a.remember_input(&previous, None).await.is_err());
+    a.remember_input(&current, None).await.unwrap();
+    assert_eq!(a.input_preferences().await.unwrap()[&current], None);
+    a.remember_input(&current, Some(InputPreference::Clipboard)).await.unwrap();
+    clear_input(&alice).unwrap();
+    assert_eq!(a.input_preferences().await.unwrap()[&current], None);
+    forget(&alice, &b.name, b.ip).unwrap();
+    assert!(a.input_preferences().await.unwrap().is_empty());
+    assert!(a.remember_input(&current, Some(input)).await.is_err());
+}
+
+#[tokio::test]
 async fn automatic_pairing_requires_mutual_consent_and_renews_both_sessions_after_restart() {
     let fixture = Fixture::new();
     let alice = fixture.0.join("alice.json");

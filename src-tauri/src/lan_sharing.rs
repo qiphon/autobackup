@@ -46,6 +46,8 @@ pub struct Snapshot {
     devices: Vec<Device>,
     known: Vec<known_devices::Known>,
     auto_paired: Vec<Device>,
+    #[cfg(windows)]
+    input_preferences: std::collections::HashMap<String, Option<autobackup_lan::sharing::trust::InputPreference>>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
     error: Option<String>,
@@ -111,14 +113,32 @@ pub(crate) async fn native<T: serde::de::DeserializeOwned>(
 
 #[tauri::command]
 pub async fn lan_sharing_start(app: AppHandle, name: String, local_ip: Option<std::net::Ipv4Addr>) -> Result<(), String> {
-    let name = name.trim().to_owned();
-    if !valid_name(&name) {
-        return Err("请输入有效的用户名（最多 96 字节）。".into());
-    }
+    start(app, Some(name), local_ip).await.map(|_| ())
+}
+
+pub(crate) async fn start(app: AppHandle, name: Option<String>, local_ip: Option<std::net::Ipv4Addr>) -> Result<&'static str, String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
     if active.is_some() {
-        return Ok(());
+        return Ok("active");
+    }
+    // A delayed startup retry must observe a manual stop, even when they race.
+    let mut interfaces = None;
+    let (name, local_ip) = if let Some(name) = name {
+        (name.trim().to_owned(), local_ip)
+    } else {
+        if cfg!(windows) {
+            interfaces = Some(network::interfaces());
+        }
+        let selection = known_devices::resume_selection(&app, interfaces.as_deref().unwrap_or_default())?;
+        match selection {
+            known_devices::Resume::Off => return Ok("off"),
+            known_devices::Resume::Waiting => return Ok("waiting"),
+            known_devices::Resume::Start(ip) => (saved_name(&app)?.ok_or("暂无本机名称")?, ip),
+        }
+    };
+    if !valid_name(&name) {
+        return Err("请输入有效的用户名（最多 96 字节）。".into());
     }
     #[cfg(target_os = "android")]
     {
@@ -127,7 +147,7 @@ pub async fn lan_sharing_start(app: AppHandle, name: String, local_ip: Option<st
             return Err("请允许局域网访问，再开启共享。".into());
         }
     }
-    let interfaces = network::interfaces();
+    let interfaces = interfaces.unwrap_or_else(network::interfaces);
     let interface = network::select(&interfaces, local_ip)?;
     let ip = interface.ip;
     restore_name(&app, Some(&name))?;
@@ -135,9 +155,9 @@ pub async fn lan_sharing_start(app: AppHandle, name: String, local_ip: Option<st
         .await
         .map_err(|_| "无法开启局域网共享。")?;
     let next = advertise(&app, session, interface, name, local_ip.is_none()).await?;
-    known_devices::set_resume(&app,true,local_ip)?;
+    known_devices::set_resume(&app, true, local_ip.map(|_| interface))?;
     *active = Some(next);
-    Ok(())
+    Ok("active")
 }
 
 async fn advertise(app: &AppHandle, session: Session, interface: &network::Interface, name: String, automatic: bool) -> Result<Active, String> {
@@ -207,12 +227,14 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
     active.take();
+    let saved = known_devices::set_resume(&app,false,None);
+    #[cfg(windows)]
+    let saved = saved.and_then(|_| autobackup_lan::sharing::trust::clear_input(&known_devices::trust_path(&app)?));
     drop(active);
     #[cfg(desktop)]
     for (label, view) in app.webview_windows() {
         if label.starts_with("cast-viewer-") { let _ = view.destroy(); }
     }
-    let saved = known_devices::set_resume(&app,false,None);
     crate::cast::stop(&app).await;
     #[cfg(mobile)]
     {
@@ -273,6 +295,10 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         beacon.set_known(known.iter().map(|d| d.ip).filter(|ip| *ip != active.ip).collect());
     }
     let (devices, error) = discover(&app, active).await;
+    #[cfg(windows)]
+    let input_preferences = sharing.input_preferences().await;
+    #[cfg(windows)]
+    let trust_error = trust_error.or_else(|| input_preferences.as_ref().err().cloned());
     Ok(Snapshot {
         network_changed: !interfaces.iter().any(|i| i.ip == active.ip),
         interfaces,
@@ -286,6 +312,8 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         address: Some(active.address.clone()),
         known,
         auto_paired,
+        #[cfg(windows)]
+        input_preferences: input_preferences.unwrap_or_default(),
         scanner: cfg!(mobile),
         reconnecting: sharing.reconnecting().await,
         devices,
@@ -346,7 +374,31 @@ pub async fn lan_sharing_connect(
 
 #[tauri::command]
 pub async fn lan_sharing_disconnect(app: AppHandle, link: String) -> Result<(), String> {
-    shared(&app).await?.disconnect(&link).await
+    let sharing = shared(&app).await?;
+    #[cfg(windows)]
+    let saved = match sharing.input_preferences().await {
+        Ok(items) if items.contains_key(&link) => sharing.remember_input(&link, None).await,
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    };
+    sharing.disconnect(&link).await?;
+    #[cfg(windows)]
+    saved?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn remember_lan_input(
+    window: tauri::WebviewWindow,
+    link: String,
+    input: Option<autobackup_lan::sharing::trust::InputPreference>,
+) -> Result<(), String> {
+    if window.label() != "main" { return Err("仅主窗口可保存键鼠共享设置。".into()); }
+    let state = window.app_handle().state::<Nearby>();
+    let active = state.0.lock().await;
+    let sharing = active.as_ref().and_then(|a| a.session.sharing.as_ref()).ok_or("共享未开启。")?;
+    sharing.remember_input(&link, input).await
 }
 
 #[tauri::command]

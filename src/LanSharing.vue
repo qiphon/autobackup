@@ -8,11 +8,12 @@ import BrowserFiles from "./BrowserFiles.vue";
 import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
 import MouseShare from "./MouseShare.vue";
+import type { InputPreferences } from "./sharedInput";
 import LanChat from "./LanChat.vue";
 import { copyLanText } from "./lanClipboard";
 import { invoke } from "./diagnostics";
 import { record } from "./operationLog";
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Known = { name: string; ip: string };
 type Device = { name: string; ip: string; port: number };
@@ -24,14 +25,15 @@ type Snapshot = {
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
   auto_paired?: Device[];
+  input_preferences?: InputPreferences;
   invitation?: Known & { id: string; auto_pair?: boolean };
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
   address?: string; scanner?: boolean; reconnecting?: string[];
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
-defineProps<{ syncStatus?: string }>();
-const emit = defineEmits<{ configurationChanged: [] }>();
+const props = withDefaults(defineProps<{ syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 const snapshot = ref<Snapshot | null>(null);
 const name = ref("");
 const localIp = ref("");
@@ -218,11 +220,16 @@ async function refresh(mutation = false) {
   if (fresh.connections.some(item => !previous?.connections.some(old => old.link === item.link)))
     record("lan_connection", "ok", { step: "connected" });
   const firstConnection = !snapshot.value?.connections.length && fresh.connections.length > 0;
+  const restored = fresh.connections.find(c => fresh.input_preferences?.[c.link]);
   snapshot.value = fresh;
+  if (fresh.enabled !== previous?.enabled) emit("sharing", fresh.enabled);
   for (const link of unread.value) {
     if (!fresh.connections.some(item => item.link === link)) unread.value.delete(link);
   }
-  if (firstConnection) peer.value = fresh.connections[0];
+  if (firstConnection) peer.value = restored ?? fresh.connections[0];
+  else if (restored && !previous?.connections.some(c => c.link === restored.link) &&
+    (!inputSharing.value?.inUse || !fresh.connections.some(c => c.link === peer.value?.link)))
+    selectPeer(restored.link);
   if (peer.value) {
     peer.value = fresh.connections.find(item => item.link === peer.value?.link) ?? null;
     if (!peer.value) text.value = "";
@@ -265,15 +272,31 @@ function toggle() {
   void run(async () => {
     if (snapshot.value?.enabled) {
       await invoke("lan_sharing_stop");
+      emit("cancelResume");
       requested.value.clear();
       cancelPairing();
       peer.value = null;
       text.value = "";
     } else {
       name.value = name.value.trim();
-      await invoke("lan_sharing_start", { name: name.value, ...(localIp.value ? { localIp: localIp.value } : {}) });
+      // Keep the owner mounted even if the user switches tabs while starting.
+      emit("sharing", true);
+      try {
+        await invoke("lan_sharing_start", { name: name.value, ...(localIp.value ? { localIp: localIp.value } : {}) });
+      } catch (error) {
+        emit("sharing", false);
+        throw error;
+      }
+      emit("cancelResume");
       if (snapshot.value?.name !== name.value.trim()) emit("configurationChanged");
     }
+  });
+}
+
+function cancelStartup() {
+  void run(async () => {
+    await invoke("lan_sharing_stop");
+    emit("cancelResume");
   });
 }
 
@@ -330,6 +353,10 @@ async function copyReceived() {
   }
 }
 
+watch(() => props.visible, visible => {
+  if (visible && !busy.value) void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
+  if (!visible) qrVisible.value = false;
+});
 onMounted(() => {
   void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
   timer = setInterval(() => {
@@ -364,6 +391,8 @@ onUnmounted(() => clearInterval(timer));
           </button>
         </div>
         <small role="status">{{ syncStatus || "用户名会随配置备份到百度网盘。" }}</small>
+        <small v-if="resumeNotice && !snapshot?.enabled" role="status">{{ resumeNotice }}</small>
+        <button v-if="waiting && !snapshot?.enabled" type="button" :disabled="busy" @click="cancelStartup">取消自动恢复</button>
       </form>
     </FeaturePanel>
 
@@ -410,7 +439,7 @@ onUnmounted(() => clearInterval(timer));
       <div class="local-endpoint">
         <strong>本机地址</strong><code>{{ snapshot.address }}</code>
       </div>
-      <BrowserCast v-if="snapshot.browser_cast" :key="snapshot.browser_cast" :source="snapshot.browser_cast" />
+      <BrowserCast v-if="visible && snapshot.browser_cast" :key="snapshot.browser_cast" :source="snapshot.browser_cast" />
       <InlineDetails v-if="browserUrl" class="browser-room" data-lan-section="浏览器互传">
         <template #title><span class="panel-icon"><Globe :size="19" /></span>浏览器互传与投屏 · {{ snapshot.browser_entries?.length || 0 }} 条记录</template>
         <div class="qr">
@@ -521,7 +550,7 @@ onUnmounted(() => clearInterval(timer));
               <div class="panes">
                 <p v-if="!peer">请选择要聊天与共享的设备。</p>
                 <LanChat v-for="connection in snapshot.connections" v-show="peer?.link === connection.link"
-                  :key="connection.link" :link="connection.link" :name="connection.name" :active="peer?.link === connection.link" :visible="expanded"
+                  :key="connection.link" :link="connection.link" :name="connection.name" :active="peer?.link === connection.link" :visible="visible && expanded"
                   @unread="markUnread(connection.link, $event)" />
                 <InlineDetails v-if="peer" class="paired" :key="peer.link">
                   <template #title><Clipboard :size="15"/>共享剪贴板文字</template>
@@ -546,8 +575,9 @@ onUnmounted(() => clearInterval(timer));
       <!-- Re-pairing can replace the session link between polls, clearing the
            chat selection even though there are still connected devices. -->
       <MouseShare v-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
-        :active-link="peer?.link" @pick="selectPeer" />
-      <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
+        :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
+        @input-state="emit('inputState', $event)" @pick="selectPeer" />
+      <ScreenCast v-if="visible && snapshot.connections.length" :peers="snapshot.connections" />
       <FeaturePanel v-if="snapshot.clipboard !== null" name="lan-clipboard" data-lan-section="剪贴板"
         label="收到的剪贴板文字" :icon="Clipboard">
         <textarea :value="snapshot.clipboard" readonly rows="3" aria-label="收到的剪贴板文字"></textarea>

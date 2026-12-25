@@ -5,10 +5,10 @@ import { invoke } from "./diagnostics";
 import { lanFileSize } from "./lanFileSize";
 import LanSharing from "./LanSharing.vue";
 import LanNavigation from "./LanNavigation.vue";
-import { onMounted, onUnmounted, ref } from "vue";
+import { onMounted, onUnmounted, ref, watch } from "vue";
 
-defineProps<{ syncStatus?: string }>();
-const emit = defineEmits<{ configurationChanged: [] }>();
+const props = withDefaults(defineProps<{ syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 
 type TransferRecord = { id: string; name: string; bytes: number; received_at: number };
 const invitation = ref<string | null>(null);
@@ -67,10 +67,12 @@ async function copy() {
   }
 }
 
+watch(() => props.visible, visible => {
+  if (visible) void action(refresh);
+}, { immediate:true });
 onMounted(() => {
-  void action(refresh);
   timer = setInterval(() => {
-    if (!busy.value && !document.hidden) void refresh().catch(() => {});
+    if (props.visible && !busy.value && !document.hidden) void refresh().catch(() => {});
   }, 2500);
 });
 onUnmounted(() => clearInterval(timer));
@@ -83,7 +85,10 @@ onUnmounted(() => clearInterval(timer));
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
 
-    <LanSharing :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
+    <LanSharing :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
+      @input-state="emit('inputState', $event)"
+      @sharing="emit('sharing', $event)" @cancel-resume="emit('cancelResume')"
+      @configuration-changed="emit('configurationChanged')" />
 
     <div class="transfer-grid">
       <FeaturePanel data-lan-section="接收文件" name="lan-receive" label="接收文件" :icon="Radio" :pinned="!!invitation">

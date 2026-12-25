@@ -1,6 +1,14 @@
 import { ref, watch, type Ref } from "vue";
 import { invoke } from "./diagnostics";
 
+// Only links authenticated by a saved local pairing appear here. A null
+// value is a trusted device without a remembered input grant.
+export type InputPreference =
+  | {mode:"send" | "receive"; keyboard:boolean; clipboard:boolean}
+  | {mode:"typing"; clipboard:boolean}
+  | {mode:"clipboard"};
+export type InputPreferences = Record<string, InputPreference | null>;
+
 export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void, onStroke?: () => void) {
   const keyboard = ref(false);
   const clips = ref(false);
@@ -15,8 +23,8 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     if (clips.value) void invoke("clip_lease", { stop: true }).catch(() => {});
     clips.value = false;
   }
-  function reset() {
-    endClips();
+  function reset(keepClipboard = false) {
+    if (!keepClipboard) endClips();
     keyboard.value = false;
     strokes.length = 0;
   }

@@ -1,20 +1,19 @@
 <script setup lang="ts">
 import FeaturePanel from "./FeaturePanel.vue";
 import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 import { beginTrace, reasonFor, record, type Step } from "./operationLog";
 
 import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
 
-import { useSharedInput } from "./sharedInput";
+import { useSharedInput, type InputPreference, type InputPreferences } from "./sharedInput";
 import WindowsAdmin from "./WindowsAdmin.vue";
 
 type Peer = { name: string; link: string };
-const props = defineProps<{ peers: Peer[]; activeLink?: string }>();
-const emit = defineEmits<{ pick: [link: string] }>();
+const props = withDefaults(defineProps<{ peers: Peer[]; activeLink?: string; visible?: boolean; preferences?: InputPreferences }>(), {visible:true});
+const emit = defineEmits<{ pick: [link: string]; inputState:[status:string] }>();
 const panel = ref<HTMLElement>();
-defineExpose({ panel });
 const platform = ref("");
 const platformError = ref(false);
 async function detectPlatform() {
@@ -144,6 +143,88 @@ let flushKeys: (() => void) | undefined;
 const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
   useSharedInput(selected, platform, stop, () => flushKeys?.());
 
+const inUse = computed(() => mode.value !== "idle" || clips.value);
+defineExpose({ panel, inUse });
+const summary = computed(() => {
+  if (!inUse.value) return "";
+  const parts = [];
+  if (mode.value === "receive") parts.push(onlyKeys.value ? "接收键盘" : keyboard.value ? "接收键鼠" : "接收鼠标");
+  else if (mode.value !== "idle") parts.push(mode.value === "typing" ? "共享键盘" : "跨屏已开启");
+  if (clips.value) parts.push("剪贴板同步中");
+  return [peer.value?.name, ...parts].join(" · ");
+});
+watch(summary, text => emit("inputState", text));
+onBeforeUnmount(() => emit("inputState", ""));
+
+function isTrusted(link: string) {
+  return platform.value === "windows" && Object.prototype.hasOwnProperty.call(props.preferences ?? {}, link);
+}
+const trusted = computed(() => isTrusted(selected.value));
+const remembered = ref(false);
+const preferenceError = ref("");
+const attempted = new Set<string>();
+let saving = Promise.resolve();
+let preferenceRevision = 0;
+function preference(): InputPreference | null {
+  const clipboard = clips.value;
+  if (mode.value === "receive" && onlyKeys.value) return {mode:"typing", clipboard};
+  if (mode.value !== "idle" && mode.value !== "typing")
+    return {mode:mode.value === "receive" ? "receive" : "send", keyboard:keyboard.value, clipboard};
+  return clipboard ? {mode:"clipboard"} : null;
+}
+function remember(enabled: boolean, link = selected.value) {
+  if (!isTrusted(link) || (enabled && link !== selected.value)) return;
+  const input = enabled ? preference() : null;
+  const revision = ++preferenceRevision;
+  remembered.value = !!input;
+  preferenceError.value = "";
+  // Serialize quick changes, especially a stop immediately after opting in.
+  saving = saving.then(async () => {
+    try { await invoke("remember_lan_input", {link, input}); }
+    catch {
+      if (link !== selected.value || revision !== preferenceRevision) return;
+      preferenceError.value = "共享偏好保存失败，请重试或取消该设备的自动配对。";
+      remembered.value = !!props.preferences?.[link];
+    }
+  });
+}
+function stopByUser() {
+  if (remembered.value) remember(false);
+  stop();
+}
+async function changeClipboard() {
+  const link = selected.value;
+  await toggleClips();
+  if (link === selected.value && remembered.value) remember(true);
+}
+function startSharing(direction: "receive" | "typing" | "send") {
+  if (direction === "send") arm();
+  else void allow(direction === "typing");
+  if (remembered.value) remember(true);
+}
+// Restore once per newly authenticated link. Polls must not re-enable an
+// explicit stop. Never synthesize key presses or resume a focused text field.
+watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]) => {
+  if (link !== previous) {
+    preferenceError.value = "";
+    remembered.value = false;
+  }
+  if (!allowed) {
+    if (remembered.value) stop();
+    remembered.value = false;
+    return;
+  }
+  if (attempted.has(link)) return;
+  attempted.add(link);
+  const saved = props.preferences?.[link];
+  if (!saved || inUse.value || !peer.value) return;
+  remembered.value = true;
+  if (saved.mode === "receive" || saved.mode === "send") keyboard.value = saved.keyboard;
+  if (saved.mode === "receive" || saved.mode === "typing") void allow(saved.mode === "typing");
+  else if (saved.mode === "send") arm();
+  if (saved.mode === "clipboard" || saved.clipboard) void toggleClips();
+}, {flush:"post"});
+
 let crossingTrace: ReturnType<typeof beginTrace> | undefined;
 const background = ref(false);
 let nativeSession: number | undefined;
@@ -169,7 +250,7 @@ async function revealError() {
   await nextTick();
   if (id === generation && error.value) errorNotice.value?.scrollIntoView?.({block:"nearest"});
 }
-function stop(message = "") {
+function stop(message = "", keepClipboard = false) {
   const showError = message && ["armed","checking","control","receive"].includes(mode.value) && !onlyKeys.value &&
     (background.value || reasonFor(message) !== "focus");
   if (mode.value !== "idle") {
@@ -183,7 +264,7 @@ function stop(message = "") {
   generation++;
   endCapture();
   flushKeys = undefined;
-  reset();
+  reset(keepClipboard);
   clearTimeout(timer);
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
   mode.value = "idle";
@@ -194,11 +275,18 @@ function stop(message = "") {
   buttons = wheel = horizontal = 0;
   changes = [];
 }
+function endTyping() {
+  // A focused sender is temporary. Its blur must not revoke a separate
+  // clipboard session when the Windows LAN tab is hidden.
+  if (mode.value === "typing") stop("", platform.value === "windows");
+}
 function escape(event: KeyboardEvent) {
+  if (!props.visible && mode.value !== "control" && mode.value !== "checking" && !enterRequested.value) return;
   if (event.key === "Escape" && (mode.value !== "idle" || clips.value)) {
     event.preventDefault();
     event.stopImmediatePropagation();
-    stop();
+    if (mode.value === "typing") endTyping();
+    else stopByUser();
   }
 }
 function captureKey(event: KeyboardEvent) {
@@ -210,6 +298,7 @@ function captureKey(event: KeyboardEvent) {
       target === document.documentElement || target === input.value) forwardKey(event);
 }
 const input = ref<HTMLTextAreaElement>();
+const captureSurface = ref<HTMLElement>();
 let entryBlurred = false;
 let activationUntil = 0;
 function hasInput() {
@@ -219,7 +308,9 @@ function activating() {
   return performance.now() < activationUntil && !hasInput();
 }
 function restoreFocus() {
-  if (mode.value === "control" && !background.value && keyboard.value && !document.hidden) input.value?.focus({preventScroll:true});
+  if (mode.value !== "control" || background.value || document.hidden) return;
+  if (keyboard.value) input.value?.focus({preventScroll:true});
+  else if (!props.visible) captureSurface.value?.focus({preventScroll:true});
 }
 function focused() {
   entryBlurred = false;
@@ -236,7 +327,7 @@ function blur() {
     return;
   }
   if (mode.value === "control") stop("控制窗口已失去焦点，跨屏已停止。");
-  else if (mode.value === "typing") stop();
+  else endTyping();
 }
 function button(event: MouseEvent) {
   restoreFocus();
@@ -255,6 +346,10 @@ async function allow(typing = false) {
   error.value = "";
   try {
     await invoke("mouse_allow", { link: selected.value, ...(keyboard.value ? { keyboard: true } : {}), ...(typing ? { typing:true } : {}) });
+    if (generation !== id) {
+      if (mode.value !== "receive") void invoke("mouse_lease", { stop:true }).catch(() => {});
+      return;
+    }
     async function renew() {
       if (generation !== id) return;
       try {
@@ -276,6 +371,7 @@ function enableKeyboard() {
   keyboard.value = true;
   if (receive) void allow();
   else arm();
+  if (remembered.value) remember(true);
 }
 
 // Focus is the boundary for keyboard-only sharing. No global key hooks or
@@ -299,7 +395,7 @@ async function typeRemote() {
     sending = true;
     try {
       while (generation === id && strokes.length) {
-        if (document.hidden || document.activeElement !== input.value) return stop();
+        if (document.hidden || document.activeElement !== input.value) return endTyping();
         challenge = await send(strokes.shift());
       }
     } catch (e) { fail(id, e); }
@@ -311,7 +407,7 @@ async function typeRemote() {
   try {
     challenge = await send();
     if (id !== generation) return;
-    if (document.hidden || document.activeElement !== input.value) return stop();
+    if (document.hidden || document.activeElement !== input.value) return endTyping();
     connected.value = true;
     record("keyboard_session", "ok", { step:"handshake" });
     flushKeys = pump;
@@ -509,16 +605,25 @@ function arm() {
   }
   void tick();
 }
+watch(() => props.visible, visible => {
+  if (!visible && mode.value === "typing") endTyping();
+  else if (mode.value === "control") void nextTick(restoreFocus);
+});
 watch(() => props.activeLink, link => {
   if (!link || link === selected.value || !props.peers.some(p => p.link === link)) return;
-  stop();
+  if (props.peers.some(p => p.link === selected.value)) stopByUser();
+  else stop();
   selected.value = link;
 });
 watch(selected, (link, previous) => {
-  if (link && link !== props.activeLink && props.peers.some(p => p.link === previous)) emit("pick", link);
+  if (link && link !== props.activeLink && props.peers.some(p => p.link === previous)) {
+    if (remembered.value) remember(false, previous);
+    emit("pick", link);
+  }
 });
 watch(() => props.peers, peers => {
   arrange();
+  for (const link of attempted) if (!peers.some(p => p.link === link)) attempted.delete(link);
   if (!peers.some(p => p.link === selected.value)) {
     if (mode.value !== "idle") stop(peers.length ? "原连接已结束，请重新开启键鼠共享。" : "设备已断开。");
     selected.value = peers[0]?.link ?? "";
@@ -553,11 +658,21 @@ onUnmounted(() => {
       <WindowsAdmin v-if="platform === 'windows'" />
       <div class="setting">
         <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
-          <input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="toggleClips" />
+          <input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="changeClipboard" />
         </label>
         <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
       </div>
       <p v-if="clipError" role="alert">{{ clipError }}</p>
+      <div v-if="trusted && (remembered || (inUse && mode !== 'typing'))" class="setting">
+        <label class="sharing-option">重启或升级后恢复当前共享
+          <input type="checkbox" :checked="remembered" @change="remember(!remembered)" />
+        </label>
+        <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。手动停止共享会取消恢复。</small>
+      </div>
+      <small v-if="platform === 'windows' && !trusted && inUse && mode !== 'typing'">
+        如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
+      </small>
+      <p v-if="preferenceError" role="alert">{{ preferenceError }}</p>
       <template v-if="mode === 'idle'">
         <div class="directions">
           <div>
@@ -568,7 +683,7 @@ onUnmounted(() => {
           <div>
             <strong><span>{{ peer?.name }}</span> <ArrowRight :size="16"/> 本机</strong>
             <small>先在此允许，再让对方选择「仅共享键盘」。</small>
-            <button type="button" :disabled="!peer" @click="allow(true)">仅允许键盘输入</button>
+            <button type="button" :disabled="!peer" @click="startSharing('typing')">仅允许键盘输入</button>
           </div>
         </div>
         <h3><MousePointer2 :size="18"/>鼠标跨屏</h3>
@@ -593,13 +708,13 @@ onUnmounted(() => {
           <small>两台电脑都需开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
         </div>
         <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
-        <button :disabled="!peer" @click="allow()">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
+        <button :disabled="!peer" @click="startSharing('receive')">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
         <div class="row">
           <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
             <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
             <option value="top">对方在上方</option><option value="bottom">对方在下方</option>
           </select>
-          <button :disabled="!peer" @click="arm">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
+          <button :disabled="!peer" @click="startSharing('send')">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
         </div>
         <small>请先在对方电脑上允许控制。macOS 需要辅助功能权限，Linux 需要 X11。</small>
       </template>
@@ -609,24 +724,26 @@ onUnmounted(() => {
         <textarea ref="input" aria-label="仅共享键盘输入" :readonly="!connected" rows="2"
           :placeholder="connected ? '在这里输入，文字将出现在对方设备上' : '正在等待授权…'"
           autocapitalize="off" autocomplete="off" :spellcheck="false" @keydown="connected && forwardKey($event)"
-          @compositionend="composed" @beforeinput="insertText" @input="inputFallback" @paste.prevent @blur="stop()" />
-        <button type="button" @mousedown.prevent @click="stop()">停止共享键盘（Esc）</button>
+          @compositionend="composed" @beforeinput="insertText" @input="inputFallback" @paste.prevent @blur="endTyping" />
+        <button type="button" @mousedown.prevent @click="endTyping">停止共享键盘（Esc）</button>
       </div>
       <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
       <template v-else-if="mode === 'control' && background">
         <p role="status">正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回</p>
-        <button type="button" @click="stop()">停止跨屏（Esc）</button>
+        <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>
-      <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
-        @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
-        @wheel.prevent="scroll">
-        <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
-          autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
-        正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
-      </div>
+      <Teleport v-else-if="mode === 'control'" to="body" :disabled="visible">
+        <div ref="captureSurface" tabindex="-1" class="capture" role="status" @contextmenu.prevent
+          @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
+          @wheel.prevent="scroll">
+          <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
+            autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
+          正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+        </div>
+      </Teleport>
       <template v-else-if="onlyKeys">
         <p role="status">已允许 {{ peer?.name }} 使用本机键盘。请点击要输入的位置，鼠标仍由本机控制。</p>
-        <button type="button" @click="stop()">停止接收键盘（Esc）</button>
+        <button type="button" @click="stopByUser">停止接收键盘（Esc）</button>
       </template>
       <template v-else>
         <p v-if="mode === 'receive'" role="status">已允许 {{ peer?.name }} 控制本机鼠标</p>
@@ -643,7 +760,7 @@ onUnmounted(() => {
           <small>当前仅共享鼠标。两端都需开启键盘共享。</small>
           <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
         </template>
-        <button @click="stop()">停止共享鼠标（Esc）</button>
+        <button @click="stopByUser">停止共享鼠标（Esc）</button>
       </template>
       <p v-if="error" ref="errorNotice" role="alert">{{ error }}</p>
     </section>

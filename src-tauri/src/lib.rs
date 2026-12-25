@@ -200,6 +200,8 @@ pub fn run() {
             lan_sharing::lan_answer_pair,
             lan_sharing::lan_sharing_connect,
             lan_sharing::lan_sharing_disconnect,
+            #[cfg(windows)]
+            lan_sharing::remember_lan_input,
             lan_sharing::lan_scan_pair,
             lan_sharing::lan_messages,
             lan_sharing::lan_send_message,

@@ -17,10 +17,13 @@ pub struct Known {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Config {
     devices: Vec<Known>,
     resume: bool,
     interface: Option<Ipv4Addr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interface_name: Option<String>,
 }
 
 pub fn validate(devices: &[Known]) -> Result<(), String> {
@@ -43,7 +46,10 @@ pub fn path(app: &AppHandle) -> Result<PathBuf, String> {
 
 // This file never goes through the configuration export/restore path.
 pub fn trust_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_local_data_dir().map_err(|_| "无法定位本机配对配置。")?;
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "无法定位本机配对配置。")?;
     #[cfg(target_os = "android")]
     let dir = dir.join("no_backup");
     Ok(dir.join("lan-trust-v1.json"))
@@ -108,22 +114,72 @@ pub fn saved(app: &AppHandle) -> Result<Vec<Known>, String> {
 pub fn set_resume(
     app: &AppHandle,
     resume: bool,
-    interface: Option<Ipv4Addr>,
+    interface: Option<&autobackup_lan::network::Interface>,
 ) -> Result<(), String> {
     update(app, |c| {
         c.resume = resume;
-        c.interface = interface;
+        c.interface = interface.map(|i| i.ip);
+        c.interface_name = interface.filter(|_| cfg!(windows)).map(|i| i.name.clone());
     })
 }
 
-#[tauri::command]
-pub async fn lan_resume(app: AppHandle) -> Result<(), String> {
-    let (resume, interface) = update(&app, |c| (c.resume && !c.devices.is_empty(), c.interface))?;
-    if resume {
-        let name = crate::lan_sharing::saved_name(&app)?.ok_or("暂无本机名称")?;
-        crate::lan_sharing::lan_sharing_start(app, name, interface).await?;
+#[derive(Debug, PartialEq)]
+pub(crate) enum Resume {
+    Off,
+    Waiting,
+    Start(Option<Ipv4Addr>),
+}
+
+impl Config {
+    fn selection(
+        &self,
+        interfaces: &[autobackup_lan::network::Interface],
+        windows: bool,
+    ) -> Resume {
+        // A browser-only host can have no paired devices. The persisted switch
+        // is authoritative on Windows, including after an in-place update.
+        if !self.resume || (!windows && self.devices.is_empty()) {
+            return Resume::Off;
+        }
+        if !windows {
+            return Resume::Start(self.interface);
+        }
+        if let Some(ip) = self.interface {
+            // Never fall through to another adapter when the selected one is
+            // offline. Old installations only have an IP, not an adapter name.
+            let selected = interfaces.iter().find(|i| {
+                i.ip == ip
+                    && self
+                        .interface_name
+                        .as_ref()
+                        .is_none_or(|name| name == &i.name)
+            });
+            let selected = selected.or_else(|| {
+                let name = self.interface_name.as_ref().filter(|s| !s.is_empty())?;
+                let mut matching = interfaces.iter().filter(|i| &i.name == name);
+                let first = matching.next()?;
+                matching.next().is_none().then_some(first)
+            });
+            return selected.map_or(Resume::Waiting, |i| Resume::Start(Some(i.ip)));
+        }
+        if interfaces.is_empty() {
+            Resume::Waiting
+        } else {
+            Resume::Start(None)
+        }
     }
-    Ok(())
+}
+
+pub(crate) fn resume_selection(
+    app: &AppHandle,
+    interfaces: &[autobackup_lan::network::Interface],
+) -> Result<Resume, String> {
+    update(app, |c| c.selection(interfaces, cfg!(windows)))
+}
+
+#[tauri::command]
+pub async fn lan_resume(app: AppHandle) -> Result<&'static str, String> {
+    crate::lan_sharing::start(app, None, None).await
 }
 
 #[tauri::command]
@@ -145,6 +201,44 @@ pub fn forget_lan_device(app: AppHandle, device: Known) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn adapter(name: &str, ip: &str) -> autobackup_lan::network::Interface {
+        autobackup_lan::network::Interface {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            prefix: 24,
+        }
+    }
+
+    #[test]
+    fn windows_resumes_shared_hosts_after_upgrade_even_without_devices() {
+        let network = [adapter("Wi-Fi", "10.0.1.5")];
+        let old: Config =
+            serde_json::from_str(r#"{"devices":[],"resume":true,"interface":null}"#).unwrap();
+        assert_eq!(old.selection(&[], true), Resume::Waiting);
+        assert_eq!(old.selection(&network, true), Resume::Start(None));
+        assert_eq!(old.selection(&network, false), Resume::Off);
+        let off: Config =
+            serde_json::from_str(r#"{"devices":[{"name":"PC","ip":"10.0.1.8"}]}"#).unwrap();
+        assert_eq!(off.selection(&network, true), Resume::Off);
+        assert_eq!(Config::default().selection(&[], true), Resume::Off);
+    }
+
+    #[test]
+    fn pinned_adapter_waits_and_follows_dhcp_without_changing_networks() {
+        let mut saved: Config =
+            serde_json::from_str(r#"{"devices":[],"resume":true,"interface":"10.0.1.5"}"#).unwrap();
+        let ethernet = adapter("Ethernet", "10.0.1.5");
+        let wifi = adapter("Wi-Fi", "10.0.1.25");
+        assert_eq!(saved.selection(&[wifi.clone()], true), Resume::Waiting);
+        saved.interface_name = Some("Wi-Fi".into());
+        assert_eq!(saved.selection(&[ethernet.clone()], true), Resume::Waiting);
+        assert_eq!(
+            saved.selection(&[ethernet, wifi.clone()], true),
+            Resume::Start(Some(wifi.ip))
+        );
+        saved.resume = false;
+        assert_eq!(saved.selection(&[wifi], true), Resume::Off);
+    }
     #[test]
     fn reopens_config_without_saving_the_pairing_link() {
         let dir = tempfile::tempdir().unwrap();

@@ -92,6 +92,43 @@ async function openBrowserTab() {
 }
 
 const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
+const windows = ref(false);
+const sharing = ref(false);
+const inputState = ref("");
+const resumeNotice = ref("");
+const waitingForLan = ref(false);
+let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+let resumeAttempt = 0;
+let resumeGeneration = 0;
+function cancelResume() {
+  resumeGeneration++;
+  clearTimeout(resumeTimer);
+  waitingForLan.value = false;
+  resumeNotice.value = "";
+}
+async function resumeLan() {
+  clearTimeout(resumeTimer);
+  const id = ++resumeGeneration;
+  try {
+    const state = await invoke<string>("lan_resume");
+    if (id !== resumeGeneration) return;
+    if (state === "waiting") {
+      waitingForLan.value = true;
+      resumeNotice.value = "正在等待原局域网连接，网络就绪后将自动恢复共享。";
+      resumeTimer = setTimeout(resumeLan, Math.min(30000, 1500 * 2 ** Math.min(5, resumeAttempt++)));
+      return;
+    }
+    if (state === "active") sharing.value = true;
+    cancelResume();
+  } catch {
+    if (id !== resumeGeneration) return;
+    waitingForLan.value = false;
+    resumeNotice.value = "局域网共享未能恢复，请检查网络和权限后重新开启。";
+  }
+}
+function networkReady() {
+  if (waitingForLan.value) void resumeLan();
+}
 watch(() => settingsOpen.value ? "settings" as const : page.value, step => {
   record("navigation", "ok", { step });
 });
@@ -285,7 +322,9 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
-  void invoke("lan_resume").catch(() => { /* Retry manually on the LAN page. */ });
+  void invoke<string>("screen_platform").then(os => { windows.value = os === "windows"; }).catch(() => {});
+  void resumeLan();
+  window.addEventListener("online", networkReady);
   void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
   window.addEventListener("autobackup-back", back);
   window.addEventListener("autobackup-exit", requestExit);
@@ -312,6 +351,8 @@ onMounted(() => {
   }, 1000);
 });
 onUnmounted(() => {
+  cancelResume();
+  window.removeEventListener("online", networkReady);
   window.removeEventListener("autobackup-back", back);
   window.removeEventListener("autobackup-exit", requestExit);
   clearInterval(statusTimer);
@@ -356,6 +397,10 @@ onUnmounted(() => {
         <Settings :size="19" aria-hidden="true" />设置
       </button>
     </nav>
+    <button v-if="windows && inputState && (settingsOpen || page !== 'lan')" type="button"
+      class="sharing-status" @click="settingsOpen = false; page = 'lan'">
+      <Network :size="16" aria-hidden="true" />{{ inputState }} · 管理共享
+    </button>
     <h1 v-if="settingsOpen" class="page-title">设置</h1>
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen" class="page">
@@ -368,7 +413,12 @@ onUnmounted(() => {
           <button data-variant="primary" @click="connectDrive">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
         </section>
       </template>
-      <LanTransfer v-if="page === 'lan'" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
+      <!-- The Windows control and clipboard leases belong to the sharing
+           session. Switching pages must not unmount their owner. -->
+      <LanTransfer v-if="page === 'lan' || (windows && sharing)" v-show="page === 'lan'"
+        :visible="page === 'lan' && (!windows || !settingsOpen)" :sync-status="lanSyncStatus"
+        :resume-notice="resumeNotice" :waiting="waitingForLan"
+        @input-state="inputState = $event" @sharing="sharing = $event" @cancel-resume="cancelResume" @configuration-changed="backupLanName" />
       <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()" @preferences-saved="backupConfiguration()"
         :sync-status="backupRunning ? '正在备份配置…' : backupError || (backupPath ? '已备份到百度网盘。' : '')" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
       <main v-show="page === 'backup'" class="workspace">
@@ -514,6 +564,9 @@ onUnmounted(() => {
 <style scoped>
 .settings-stack { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .page-title { margin-bottom: 16px; }
+.sharing-status { margin-bottom: 12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+  background: var(--accent); color: var(--accent-foreground); }
+.sharing-status svg { flex: none; }
 .home-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .exit-dialog { width: min(90vw, 360px); margin: auto; color: var(--foreground); }
 .exit-dialog::backdrop { background: rgb(0 0 0 / 50%); }
