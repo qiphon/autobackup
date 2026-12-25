@@ -14,15 +14,18 @@ import java.util.UUID
 
 private const val PREFIX = "autobackup-browser-"
 
-private fun deleteProfile(name: String) {
-    try { ProfileStore.getInstance().deleteProfile(name) }
-    catch (_: IllegalStateException) { /* Loaded profiles are retried after a process restart. */ }
+private fun deleteProfile(name: String): String = try {
+    if (ProfileStore.getInstance().deleteProfile(name)) "requested" else "ok"
+} catch (_: IllegalStateException) {
+    "deferred" // Retried in beginBrowserSession after the next process start.
+} catch (_: Exception) {
+    "error"
 }
 
 internal fun WebView.beginBrowserSession(): String? {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
     val store = ProfileStore.getInstance()
-    store.allProfileNames.filter { it.startsWith(PREFIX) }.forEach(::deleteProfile)
+    store.allProfileNames.filter { it.startsWith(PREFIX) }.forEach { deleteProfile(it) }
     val name = PREFIX + UUID.randomUUID()
     WebViewCompat.setProfile(this, name)
     return name
@@ -50,96 +53,212 @@ internal fun browserOrigin(url: String): String? {
     return "${uri.scheme}://$host" + if (uri.port >= 0) ":${uri.port}" else ""
 }
 
+private typealias Report = (String, String) -> Unit
+
+// One callback per category, including when an OEM WebView never calls back.
+// A late completion can still update the log after a timeout.
+private fun awaitResult(step: String, report: Report): (String) -> Unit {
+    val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    val timeout = Runnable { report(step, "timedOut") }
+    handler.postDelayed(timeout, 5000)
+    return { state ->
+        handler.removeCallbacks(timeout)
+        report(step, state)
+    }
+}
+
+private fun removeCookies(cookies: CookieManager, report: Report, after: () -> Unit = {}) {
+    val done = awaitResult("cookies", report)
+    try {
+        cookies.removeAllCookies {
+            // A false callback also means the jar was already empty.
+            done(runCatching {
+                cookies.flush()
+                if (cookies.hasCookies()) "partial" else "verified"
+            }.getOrDefault("error"))
+            after()
+        }
+    } catch (_: Exception) {
+        done("error")
+        after()
+    }
+}
+
+internal fun WebView.endBrowserSession(profile: String?, origins: Set<String>, report: Report = { _, _ -> }) {
+    try {
+        cleanSession(profile, origins, report)
+    } catch (_: Exception) {
+        report("session", "error")
+        runCatching { destroy() }
+    }
+}
+
 @Suppress("DEPRECATION")
-internal fun WebView.endBrowserSession(profile: String?, origins: Set<String>) {
+private fun WebView.cleanSession(profile: String?, origins: Set<String>, report: Report) {
+    fun clear(step: String, vararg tasks: () -> Unit) {
+        val results = tasks.map { runCatching(it).isSuccess }
+        report(step, when {
+            results.all { it } -> if (step == "session") "ok" else "requested"
+            results.any { it } -> "partial"
+            else -> "error"
+        })
+    }
     val isolated = profile?.let { WebViewCompat.getProfile(this) }
     val cookies = isolated?.cookieManager ?: CookieManager.getInstance()
     val storage = isolated?.webStorage ?: WebStorage.getInstance()
     val geo = isolated?.geolocationPermissions ?: GeolocationPermissions.getInstance()
     val modern = WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)
-    stopLoading()
-    clearHistory()
-    clearFormData()
-    clearCache(true)
-    clearSslPreferences()
-    WebViewDatabase.getInstance(context).apply {
-        clearFormData()
-        clearHttpAuthUsernamePassword()
-        clearUsernamePassword()
-    }
-    WebView.clearClientCertPreferences {}
+    clear("webview", { stopLoading() }, { clearHistory() }, { clearFormData() },
+        { clearCache(true) }, { clearSslPreferences() })
+    clear("credentials", { WebViewDatabase.getInstance(context).clearFormData() },
+        { WebViewDatabase.getInstance(context).clearHttpAuthUsernamePassword() },
+        { WebViewDatabase.getInstance(context).clearUsernamePassword() })
+    val certs = awaitResult("certificates", report)
+    runCatching { WebView.clearClientCertPreferences { certs("ok") } }.onFailure { certs("error") }
+
     if (profile != null) {
-        geo.clearAll()
-        destroy()
+        clear("location", { geo.clearAll() })
+        clear("session", { destroy() })
+        val finish = { report("profile", deleteProfile(profile)) }
         if (modern) {
-            // Includes HttpOnly cookies, network cache, IndexedDB, WebSQL, DOM
-            // storage, CacheStorage and service workers across every origin.
-            WebStorageCompat.deleteBrowsingData(storage) { deleteProfile(profile) }
-        } else {
-            storage.deleteAllData()
-            cookies.removeAllCookies { cookies.flush(); deleteProfile(profile) }
+            val done = awaitResult("profileStorage", report)
+            try {
+                WebStorageCompat.deleteBrowsingData(storage) {
+                    done("ok")
+                    if (runCatching { cookies.hasCookies() }.getOrDefault(true)) {
+                        removeCookies(cookies, report, finish)
+                    } else {
+                        report("cookies", "verified")
+                        finish()
+                    }
+                }
+                return
+            } catch (_: Exception) { done("error") }
         }
+        // This is safe only for an isolated profile, never for the app store.
+        report("webStorage", runCatching { storage.deleteAllData(); "requested" }.getOrDefault("error"))
+        removeCookies(cookies, report, finish)
         return
     }
 
+    val current = url?.let(::browserOrigin)
     val sites = origins.toMutableSet()
-    url?.let(::browserOrigin)?.let(sites::add)
-    cookies.removeAllCookies { cookies.flush() }
-    fun clearSite(site: String) {
-        geo.clear(site)
-        if (modern) {
-            try { WebStorageCompat.deleteBrowsingDataForSite(storage, site) {} }
-            catch (_: IllegalArgumentException) { storage.deleteOrigin(site) }
-        } else storage.deleteOrigin(site)
+    current?.let(sites::add)
+    removeCookies(cookies, report)
+    if (sites.isNotEmpty()) {
+        clear("location", { sites.forEach { geo.clear(it) } })
     }
-    sites.forEach(::clearSite)
-    // Include old WebSQL origins, even after a redirect or a process restart.
-    // The default WebView profile also contains the Tauri application's settings.
-    if (!modern) storage.getOrigins { known ->
-        known?.keys?.filterIsInstance<String>()?.mapNotNull(::browserOrigin)
-            ?.filterNot { it in sites }?.forEach(::clearSite)
-    }
-    if (modern || url?.let(::browserOrigin) == null) {
-        destroy()
-        return
-    }
-    // Old WebStorage.deleteOrigin only handles WebSQL on some devices.
-    // Give the active document a bounded opportunity to clear the remaining stores.
-    val handler = android.os.Handler(android.os.Looper.getMainLooper())
-    var ended = false
-    val finish = Runnable {
-        if (!ended) {
-            ended = true
-            destroy()
+    if (modern && sites.isNotEmpty()) {
+        val done = awaitResult("siteStorage", report)
+        var pending = sites.size
+        var failed = false
+        fun complete() {
+            pending--
+            if (pending == 0) done(if (failed) "partial" else "ok")
+        }
+        for (site in sites) {
+            try {
+                WebStorageCompat.deleteBrowsingDataForSite(storage, site) { complete() }
+            } catch (_: Exception) {
+                failed = true
+                runCatching { storage.deleteOrigin(site) }
+                complete()
+            }
+        }
+        if (!failed) {
+            clear("session", { destroy() })
+            return
         }
     }
-    // evaluateJavascript returns before promises settle. Never expose a native
-    // bridge to a remote page, or let a blocked database hold the WebView open.
+    // Old providers may support only WebSQL here. Never deleteAllData on
+    // the shared profile, which also contains the main application's settings.
+    if (!modern) {
+        val done = awaitResult("webStorage", report)
+        var failed = false
+        fun remove(site: String) {
+            runCatching { storage.deleteOrigin(site) }.onFailure { failed = true }
+        }
+        sites.forEach(::remove)
+        try {
+            storage.getOrigins { known ->
+                known?.keys?.filterIsInstance<String>()?.mapNotNull(::browserOrigin)
+                    ?.filterNot { it in sites }?.forEach(::remove)
+                done(if (failed) "partial" else "requested")
+            }
+        } catch (_: Exception) { done("partial") }
+    }
+    report("legacy", "unconfirmed")
+    if (current == null) clear("session", { destroy() })
+    else clearDocument(report)
+}
+
+private fun WebView.clearDocument(report: Report) {
+    val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    val stores = listOf("localStorage", "sessionStorage", "indexedDB", "cacheStorage", "workers")
+    var ended = false
+    fun finish(state: String? = null) {
+        if (ended) return
+        ended = true
+        handler.removeCallbacksAndMessages(null)
+        if (state != null) report("document", state)
+        report("session", runCatching { destroy(); "ok" }.getOrDefault("error"))
+    }
+    // No bridge is exposed to the page. Treat returned data as untrusted.
     fun checkCompletion() {
         if (ended) return
-        evaluateJavascript("window.__abStorageCleared === true") { done ->
-            if (done == "true") finish.run()
-            else if (!ended) handler.postDelayed({ checkCompletion() }, 50)
-        }
+        try {
+            evaluateJavascript("window.__abStorageCleared === true ? window.__abStorageResults : null") { raw ->
+                if (ended) return@evaluateJavascript
+                if (raw == null || raw == "null") {
+                    handler.postDelayed({ checkCompletion() }, 50)
+                    return@evaluateJavascript
+                }
+                val results = runCatching { org.json.JSONArray(raw.take(160)) }.getOrNull()
+                stores.forEachIndexed { index, step ->
+                    val status = results?.optString(index)
+                    report(step, when (status) {
+                        "ok", "error", "blocked", "unavailable", "partial" -> status
+                        else -> "unconfirmed"
+                    })
+                }
+                finish()
+            }
+        } catch (_: Exception) { finish("error") }
     }
-    handler.postDelayed(finish, 1000)
-    evaluateJavascript(LEGACY_CLEANUP) { checkCompletion() }
+    handler.postDelayed({ finish("timedOut") }, 1000)
+    try { evaluateJavascript(LEGACY_CLEANUP) { checkCompletion() } }
+    catch (_: Exception) { finish("error") }
 }
 
 private const val LEGACY_CLEANUP = """
 (() => {
   window.__abStorageCleared = false;
-  const attempt = work => Promise.resolve().then(work).catch(() => {});
+  const attempt = work => Promise.resolve().then(work).catch(() => "error");
+  const clear = storage => {
+    if (!storage) return "unavailable";
+    storage.clear();
+    return storage.length === 0 ? "ok" : "partial";
+  };
   const removeDB = name => new Promise(resolve => {
     const request = indexedDB.deleteDatabase(name);
-    request.onsuccess = request.onerror = request.onblocked = resolve;
+    request.onsuccess = () => resolve("ok");
+    request.onerror = () => resolve("error");
+    request.onblocked = () => resolve("blocked");
   });
+  const results = list => list.includes("blocked") ? "blocked"
+    : list.every(value => value === "ok" || value === true) ? "ok" : "partial";
   Promise.all([
-    attempt(() => localStorage.clear()),
-    attempt(() => sessionStorage.clear()),
-    attempt(() => indexedDB.databases().then(dbs => Promise.all(dbs.map(db => removeDB(db.name))))),
-    attempt(() => caches.keys().then(keys => Promise.all(keys.map(key => caches.delete(key))))),
-    attempt(() => navigator.serviceWorker.getRegistrations().then(list => Promise.all(list.map(r => r.unregister()))))
-  ]).then(() => { window.__abStorageCleared = true; });
+    attempt(() => clear(localStorage)),
+    attempt(() => clear(sessionStorage)),
+    attempt(() => typeof indexedDB === "undefined" || !indexedDB || !indexedDB.databases ? "unavailable"
+      : indexedDB.databases().then(dbs => Promise.all(dbs.map(db => removeDB(db.name)))).then(results)),
+    attempt(() => typeof caches === "undefined" || !caches ? "unavailable"
+      : caches.keys().then(keys => Promise.all(keys.map(key => caches.delete(key)))).then(results)),
+    attempt(() => !navigator.serviceWorker ? "unavailable"
+      : navigator.serviceWorker.getRegistrations().then(list => Promise.all(list.map(r => r.unregister()))).then(results))
+  ]).then(statuses => {
+    window.__abStorageResults = statuses;
+    window.__abStorageCleared = true;
+  });
 })()
 """

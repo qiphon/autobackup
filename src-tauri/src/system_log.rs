@@ -28,6 +28,17 @@ pub async fn write_system_log(
 }
 
 #[tauri::command]
+pub async fn clear_system_log(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("无权访问日志".into());
+    }
+    log_store::clear(&directory(&app)?).map_err(|_| "无法清除全部系统日志".to_owned())
+}
+
+#[tauri::command]
 pub async fn read_system_log(
     app: tauri::AppHandle,
     webview: tauri::Webview,

@@ -43,12 +43,18 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
         | "视频解码失败"
         | "打开视频失败"
         | "渲染器初始化失败" => "错误",
-        "partial" | "retry" | "paused" => "警告",
+        "partial" | "retry" | "paused" | "unconfirmed" | "deferred" | "timedOut" | "blocked"
+        | "unavailable" => "警告",
         _ => "操作",
     };
     let mut parts = vec![format!("[{level}] {name}")];
     if let Some(step) = &details.step {
-        parts.push(label("steps", step)?.to_owned());
+        let group = if event == "browser_cleanup" {
+            "browserCleanup"
+        } else {
+            "steps"
+        };
+        parts.push(label(group, step)?.to_owned());
     }
     parts.push(status.to_owned());
     if let Some(code) = &details.reason {
@@ -75,6 +81,22 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
     }
     // event has already been matched against an exact key above.
     Some(format!("{} [{}]", parts.join(" · "), event))
+}
+
+// The event channel also carries download URLs and cookies. Only accept
+// fixed cleanup codes, never a free-form message or a site name.
+pub(crate) fn browser_cleanup(dir: Option<&Path>, step: &str, state: &str) {
+    if let Some(dir) = dir {
+        let _ = append(
+            dir,
+            "browser_cleanup",
+            state,
+            &Details {
+                step: Some(step.into()),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 pub(crate) fn append(
@@ -191,6 +213,29 @@ impl DownloadTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_distinguishes_requests_from_verified_results_and_rejects_raw_input() {
+        let root = std::env::temp_dir().join(format!("ab-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (step, state) in [
+            ("desktop", "requested"),
+            ("cookies", "verified"),
+            ("indexedDB", "blocked"),
+            ("https://private/", "ok"),
+            ("cookies", "private"),
+            ("open", "ok"),
+        ] {
+            browser_cleanup(Some(&root), step, state);
+        }
+        let lines = log_store::page(&root, 0).unwrap().0;
+        assert_eq!(lines.lines().count(), 3);
+        assert!(lines.contains("已提交清理请求"));
+        assert!(lines.contains("Cookie（含 HttpOnly） · 复查未发现残留"));
+        assert!(lines.contains("[警告] 浏览器退出清理 · 当前网页 IndexedDB · 数据库被占用"));
+        assert!(!lines.contains("private"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn worker_records_only_known_stages_once_per_minute() {

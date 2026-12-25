@@ -117,6 +117,7 @@ pub fn run() {
             restart_as_admin,
             system_log::write_system_log,
             system_log::read_system_log,
+            system_log::clear_system_log,
             baidu_auth::baidu_auth_status,
             bt::bt_tasks,
             browser::open_browser,

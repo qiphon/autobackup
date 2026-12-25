@@ -20,10 +20,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("classifies all registered IPC commands except the log reader and writer", () => {
+it("classifies all registered IPC commands except log management itself", () => {
   const handlers = readFileSync("src-tauri/src/lib.rs", "utf8").split("generate_handler![")[1].split("])")[0];
   const names = handlers.split("\n").map(line => line.trim().split("::").pop().replace(/,$/, ""))
-    .filter(name => /^\w+$/.test(name) && !["read_system_log", "write_system_log"].includes(name));
+    .filter(name => /^\w+$/.test(name) && !["read_system_log", "write_system_log", "clear_system_log"].includes(name));
   expect([...Object.keys(catalog.commands), ...Object.keys(catalog.monitors)].sort()).toEqual(names.sort());
 });
 

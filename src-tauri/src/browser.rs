@@ -1,4 +1,5 @@
 use crate::browser_download::{allowed_url, download};
+use crate::log_event::browser_cleanup;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
@@ -50,11 +51,11 @@ fn forget_retry_cookies(items: &mut [Download]) {
     }
 }
 
-fn browser_closed(app: &AppHandle) {
+fn browser_closed(app: &AppHandle, log_dir: Option<&std::path::Path>) {
     use tauri::Emitter;
-    if let Ok(mut tasks) = app.state::<BrowserDownloads>().records.lock() {
-        forget_retry_cookies(&mut tasks);
-    }
+    let result = app.state::<BrowserDownloads>().records.lock()
+        .map(|mut tasks| forget_retry_cookies(&mut tasks)).is_ok();
+    browser_cleanup(log_dir, "retryCookies", if result { "ok" } else { "error" });
     let _ = app.emit_to("main", "browser-closed", ());
 }
 
@@ -420,7 +421,9 @@ pub async fn open_browser(
         #[derive(serde::Deserialize)]
         struct Request {
             tools: Option<String>,
-            url: String,
+            step: Option<String>,
+            state: Option<String>,
+            url: Option<String>,
             name: Option<String>,
             cookie: Option<String>,
             user_agent: Option<String>,
@@ -428,25 +431,26 @@ pub async fn open_browser(
         let downloads = app.state::<BrowserDownloads>();
         let channel = downloads.channel.get_or_init(|| {
             let handle = app.clone();
+            let log_dir = crate::system_log::directory(&app).ok();
             tauri::ipc::Channel::new(move |message| {
-                if let Ok(request) = message.deserialize::<Request>()
-                    && let Ok(url) = Url::parse(&request.url)
-                {
-                    if request.tools.as_deref() == Some("closed") {
-                        browser_closed(&handle);
-                        return Ok(());
+                let Ok(request) = message.deserialize::<Request>() else { return Ok(()) };
+                match request.tools.as_deref() {
+                    Some("closed") => browser_closed(&handle, log_dir.as_deref()),
+                    Some("cleanup") => {
+                        if let (Some(step), Some(state)) = (request.step, request.state) {
+                            browser_cleanup(log_dir.as_deref(), &step, &state);
+                        }
                     }
-                    if request.tools.as_deref() == Some("open") {
-                        show_tools(&handle, &url);
-                        return Ok(());
+                    action @ (None | Some("open")) => {
+                        if let Some(url) = request.url.as_deref().and_then(|s| Url::parse(s).ok()) {
+                            if action.is_some() {
+                                show_tools(&handle, &url);
+                            } else {
+                                queue_download(handle.clone(), url, request.name, request.cookie, request.user_agent);
+                            }
+                        }
                     }
-                    queue_download(
-                        handle.clone(),
-                        url,
-                        request.name,
-                        request.cookie,
-                        request.user_agent,
-                    );
+                    _ => {}
                 }
                 Ok(())
             })
@@ -626,13 +630,24 @@ pub async fn open_browser(
             .map_err(|_| "无法创建浏览器窗口。")?;
         let owner = app.clone();
         let browser_label = browser.label().to_owned();
+        let log_dir = crate::system_log::directory(&app).ok();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let requested = AtomicBool::new(false);
         browser.on_window_event(move |event| match event {
             tauri::WindowEvent::CloseRequested { .. } => {
-                if let Some(view) = owner.get_webview_window(&browser_label) {
-                    let _ = view.clear_all_browsing_data();
-                }
+                // Tauri dispatches a request without forwarding the platform's
+                // completion callback. Do not report this as a verified wipe.
+                let submitted = owner.get_webview_window(&browser_label)
+                    .is_some_and(|view| view.clear_all_browsing_data().is_ok());
+                requested.store(true, Ordering::Relaxed);
+                browser_cleanup(log_dir.as_deref(), "desktop", if submitted { "requested" } else { "error" });
             }
-            tauri::WindowEvent::Destroyed => browser_closed(&owner),
+            tauri::WindowEvent::Destroyed => {
+                if !requested.load(Ordering::Relaxed) {
+                    browser_cleanup(log_dir.as_deref(), "desktop", "unconfirmed");
+                }
+                browser_closed(&owner, log_dir.as_deref());
+            }
             _ => {}
         });
     }

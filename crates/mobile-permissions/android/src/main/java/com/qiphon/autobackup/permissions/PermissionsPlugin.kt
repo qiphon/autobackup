@@ -560,11 +560,19 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 if (browserMenu === menu) browserMenu = null
                 menu.close()
                 frame.removeView(web)
-                web.endBrowserSession(profile, origins)
-                args.downloads.send(JSObject().apply {
-                    put("tools", "closed")
-                    put("url", args.url)
-                })
+                // Closing the UI and finishing asynchronous storage deletion
+                // are separate events. Never include the page URL in either.
+                val channel = args.downloads
+                runCatching { channel.send(JSObject().apply { put("tools", "closed") }) }
+                web.endBrowserSession(profile, origins) { step, state ->
+                    runCatching {
+                        channel.send(JSObject().apply {
+                            put("tools", "cleanup")
+                            put("step", step)
+                            put("state", state)
+                        })
+                    }
+                }
             }
             dialog.window?.let { window ->
                 androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)

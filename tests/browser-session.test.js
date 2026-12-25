@@ -23,6 +23,7 @@ it("clears both DOM stores, cache storage and workers even if one database is bl
   expect(session.__abStorageCleared).toBe(false);
   blocked.onblocked();
   await vi.waitFor(() => expect(session.__abStorageCleared).toBe(true));
+  expect(session.__abStorageResults).toEqual(["ok", "ok", "blocked", "ok", "ok"]);
   expect([localStorage.length,sessionStorage.length]).toEqual([0,0]);
   expect(db.deleteDatabase).toHaveBeenCalledWith("site");
   expect(caches.delete.mock.calls).toEqual([["images"],["assets"]]);
@@ -36,4 +37,24 @@ it("tolerates unavailable storage APIs on older WebViews", async () => {
   run(session, null, {clear}, {}, {}, undefined);
   await vi.waitFor(() => expect(session.__abStorageCleared).toBe(true));
   expect(clear).toHaveBeenCalledOnce();
+  expect(session.__abStorageResults).toEqual(["unavailable", "partial", "unavailable", "unavailable", "unavailable"]);
+});
+
+it("reports separate failure, refusal and success results without database or cookie data", async () => {
+  const session = {};
+  const run = new Function("window", "localStorage", "sessionStorage", "indexedDB", "navigator", "caches", cleanup);
+  const db = {
+    databases: async () => [{name:"private"}],
+    deleteDatabase: () => {
+      const request = {};
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    }
+  };
+  run(session, {clear(){ throw Error("private"); }}, {clear(){}, length:0}, db,
+    {serviceWorker:{getRegistrations:async () => [{unregister:async () => false}]}},
+    {keys:async () => ["private"], delete:async () => { throw Error("private"); }});
+  await vi.waitFor(() => expect(session.__abStorageCleared).toBe(true));
+  expect(session.__abStorageResults).toEqual(["error","ok","ok","error","partial"]);
+  expect(JSON.stringify(session)).not.toContain("private");
 });

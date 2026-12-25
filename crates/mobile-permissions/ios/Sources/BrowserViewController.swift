@@ -56,14 +56,27 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     func clearSession() {
         guard !closed else { return }
         closed = true
-        try? downloads.send(["tools": "closed", "url": address.absoluteString])
+        let channel = downloads
+        try? channel.send(["tools": "closed"])
         loadingObservation = nil
         web.navigationDelegate = nil
         web.uiDelegate = nil
         web.stopLoading()
         web.configuration.userContentController.removeAllUserScripts()
-        web.configuration.websiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-                                                       modifiedSince: Date.distantPast, completionHandler: {})
+        let store = web.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        func report(_ state: String) {
+            try? channel.send(["tools": "cleanup", "step": "webkit", "state": state])
+        }
+        report("start")
+        let timeout = DispatchWorkItem { report("timedOut") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+        store.removeData(ofTypes: types, modifiedSince: Date.distantPast) {
+            store.fetchDataRecords(ofTypes: types) { records in
+                timeout.cancel()
+                report(records.isEmpty ? "verified" : "partial")
+            }
+        }
     }
 
     func styleDot() {

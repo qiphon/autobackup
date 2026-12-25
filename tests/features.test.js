@@ -1575,6 +1575,44 @@ it("设置按需打开本机日志，支持翻页、刷新和关闭", async () =
   expect(view.find("#system-log").exists()).toBe(false);
 });
 
+it("一键清除同时清空日志内容和旧页游标，不阻止读取新日志", async () => {
+  const view = await render(App);
+  await click(view, "设置");
+  responses.read_system_log = ["3 原记录\n", 20];
+  await click(view, "打开系统日志");
+  let finish;
+  responses.clear_system_log = () => new Promise(resolve => { finish = resolve; });
+  await click(view, "一键清除日志");
+  expect(view.get(".clear-logs").element.disabled).toBe(true);
+  expect(view.get("#system-log pre").text()).toContain("原记录");
+  expect(view.findAll("#system-log button").every(b => b.element.disabled)).toBe(true);
+  finish();
+  await flushPromises();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "clear_system_log")).toHaveLength(1);
+  expect(view.get("#system-log pre").text()).toBe("");
+  expect(view.get("#system-log").text()).toContain("已清除全部系统日志");
+  expect(view.get("#system-log").text()).not.toContain("查看更早日志");
+  responses.read_system_log = ["5 浏览器退出清理 · Cookie\n", null];
+  await click(view, "刷新日志");
+  expect(view.get("#system-log pre").text()).toContain("浏览器退出清理");
+  expect(view.get("#system-log").text()).not.toContain("已清除全部系统日志");
+});
+
+it("清除失败时保留内容与翻页功能，隐藏原始错误", async () => {
+  const view = await render(App);
+  await click(view, "设置");
+  responses.read_system_log = ["3 原记录\n", 20];
+  responses.clear_system_log = () => Promise.reject("private path");
+  await click(view, "打开系统日志");
+  await click(view, "一键清除日志");
+  const panel = view.get("#system-log");
+  expect(panel.text()).toContain("未能清除全部日志");
+  expect(panel.text()).toContain("原记录");
+  expect(panel.text()).toContain("查看更早日志");
+  expect(panel.text()).not.toContain("private path");
+  expect(panel.get(".clear-logs").element.disabled).toBe(false);
+});
+
 it("诊断日志关联配对阶段、耗时和状态，跳过正常轮询，不传递配对码或原始错误", async () => {
   const { invoke: traced } = await import("../src/diagnostics");
   vi.stubGlobal("__TAURI_INTERNALS__", {});
