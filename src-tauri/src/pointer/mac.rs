@@ -1,6 +1,7 @@
-// The main WKWebView cannot receive clicks, scroll or IME events when it is
-// miniaturized. Use a session-scoped nonactivating panel on the source screen.
-// No global event monitor: only the panel's own events are eligible.
+/**
+ * @Description 主窗口最小化或失焦时，仅通过当前会话的非激活面板采集跨屏输入。
+ * @FilePath src-tauri/src/pointer/mac.rs
+ */
 use super::stream::{Events, Feed, PERIOD, Stream};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
@@ -9,6 +10,9 @@ use objc2_app_kit::{
     NSEventType as Kind, NSFloatingWindowLevel, NSPanel, NSScreen, NSTextInputClient, NSTextView,
     NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
+use objc2_core_graphics::{
+    CGAssociateMouseAndMouseCursorPosition, CGError, CGWarpMouseCursorPosition,
+};
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
     NSSize, NSTimer, ns_string,
@@ -16,13 +20,8 @@ use objc2_foundation::{
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGWarpMouseCursorPosition(point: NSPoint) -> i32;
-}
 
 #[derive(Default)]
 struct State {
@@ -48,19 +47,8 @@ define_class!(
         fn can_become_main(&self) -> bool { false }
 
         #[unsafe(method(samplePointer:))]
-        fn sample_pointer(&self, timer: &NSTimer) {
-            ACTIVE.with(|slot| {
-                // A nested AppKit run loop or a timer from a previous crossing
-                // must never borrow or sample a different session's panel.
-                let Ok(mut slot) = slot.try_borrow_mut() else { return };
-                let Some(s) = slot.as_mut() else { return };
-                if !std::ptr::eq(self, &*s.panel) { return; }
-                let sample = s.poll();
-                let Some(sampler) = &mut s.sampler else { return };
-                if !sampler.publish(sample) {
-                    timer.invalidate();
-                }
-            });
+        fn sample_pointer(&self, _timer: &NSTimer) {
+            self.sample(false);
         }
 
         #[unsafe(method(sendEvent:))]
@@ -69,6 +57,11 @@ define_class!(
             let kind = event.r#type();
             if self.isKeyWindow() {
                 match kind {
+                    Kind::MouseMoved | Kind::LeftMouseDragged | Kind::RightMouseDragged |
+                    Kind::OtherMouseDragged => {
+                        self.sample(true);
+                        return;
+                    }
                     Kind::KeyDown => {
                         if event.keyCode() == 53 {
                             state.events.borrow_mut().stopped = true;
@@ -105,6 +98,34 @@ define_class!(
         }
     }
 );
+
+impl InputPanel {
+    /**
+     * 移动和拖动事件直接触发采样，定时器负责补采、保活和失焦检查。
+     * 两个入口共用同一位置基准，防止重复计入位移或把回中当成反向移动。
+     */
+    fn sample(&self, motion_event: bool) {
+        ACTIVE.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return;
+            };
+            let Some(s) = slot.as_mut() else { return };
+            let Some(sampler) = &s.sampler else { return };
+            if !std::ptr::eq(self, &*s.panel) || !sampler.timer.isValid() {
+                return;
+            }
+            if motion_event && sampler.last.elapsed() < PERIOD / 2 {
+                return;
+            }
+            let sample = s.poll();
+            if let Some(sampler) = &mut s.sampler
+                && !sampler.publish(sample)
+            {
+                sampler.timer.invalidate();
+            }
+        });
+    }
+}
 
 impl State {
     fn key(&self, event: &NSEvent, field: &NSTextView) {
@@ -260,7 +281,7 @@ struct Session {
     primary_height: f64,
     center: NSPoint,
     motion: super::Capture,
-    landing_attempts: u8,
+    warped_at: Instant,
 }
 
 thread_local! {
@@ -268,13 +289,16 @@ thread_local! {
     static NEXT: Cell<u32> = const { Cell::new(0) };
 }
 
+/**
+ * 回中及回屏后立即恢复鼠标关联，避免系统短暂停止响应物理移动。
+ * 非激活面板可能无法更改关联，此时保留已生效的定位结果。
+ */
 fn warp(point: NSPoint) -> Result<(), String> {
-    // SAFETY: Quartz takes screen coordinates in global logical points.
-    if unsafe { CGWarpMouseCursorPosition(point) } == 0 {
-        Ok(())
-    } else {
-        Err(super::POSITION_ERROR.into())
+    if CGWarpMouseCursorPosition(point) != CGError::Success {
+        return Err(super::POSITION_ERROR.into());
     }
+    let _ = CGAssociateMouseAndMouseCursorPosition(true);
+    Ok(())
 }
 
 impl Drop for Session {
@@ -328,6 +352,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<u32, String
         backing: NSBackingStoreType::Buffered, defer: false]
     };
     panel.setHasShadow(false);
+    panel.setAcceptsMouseMovedEvents(true);
     panel.setBecomesKeyOnlyIfNeeded(false);
     panel.setOpaque(false);
     // A completely clear pixel is click-through on macOS.
@@ -362,7 +387,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<u32, String
         primary_height,
         center,
         motion,
-        landing_attempts: 0,
+        warped_at: Instant::now(),
     };
     session.recenter()?;
     ACTIVE.with_borrow_mut(|slot| *slot = Some(session));
@@ -379,7 +404,7 @@ impl Session {
         // that jump as a physical movement back to the original screen.
         let p = NSEvent::mouseLocation();
         self.motion.land([p.x, p.y]);
-        self.landing_attempts = 0;
+        self.warped_at = Instant::now();
         Ok(())
     }
 }
@@ -399,6 +424,21 @@ pub(super) fn renew(id: u32) -> bool {
     })
 }
 
+/** 用实际等待时间判断回中超时，避免高频移动事件提前耗尽重试次数。 */
+fn panel_motion(
+    motion: &mut super::Capture,
+    point: [f64; 2],
+    since_warp: Duration,
+) -> Result<([f64; 2], bool), String> {
+    if let Some(sample) = motion.sample(point) {
+        return Ok(sample);
+    }
+    if !motion.land(point) && since_warp >= PERIOD * 8 {
+        return Err(super::POSITION_ERROR.into());
+    }
+    Ok(([0., 0.], false))
+}
+
 impl Session {
     fn poll(&mut self) -> Result<(f64, f64, Events), String> {
         if self.renewed.elapsed() > super::LEASE {
@@ -415,17 +455,12 @@ impl Session {
                 return Err("输入积压，已停止控制。".into());
             }
             let p = NSEvent::mouseLocation();
-            if let Some(([dx, dy], recenter)) = self.motion.sample([p.x, p.y]) {
-                x = dx * self.scale;
-                y = -dy * self.scale;
-                if recenter {
-                    self.recenter()?;
-                }
-            } else if !self.motion.land([p.x, p.y]) {
-                self.landing_attempts += 1;
-                if self.landing_attempts >= 8 {
-                    return Err(super::POSITION_ERROR.into());
-                }
+            let ([dx, dy], recenter) =
+                panel_motion(&mut self.motion, [p.x, p.y], self.warped_at.elapsed())?;
+            x = dx * self.scale;
+            y = -dy * self.scale;
+            if recenter {
+                self.recenter()?;
             }
         }
         Ok((x, y, events))
@@ -452,4 +487,47 @@ pub(super) fn expire(id: u32) -> bool {
         }
         true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_events_and_timer_share_one_anchor_through_repeated_warps() {
+        let mut motion = super::super::Capture::new([610, 290], [350, 250], 1.);
+        let center = [960., 540.];
+        let idle = Ok(([0., 0.], false));
+        assert!(motion.land(center));
+        for delta in [[270., 0.], [-270., 0.], [0., 190.], [0., -190.]] {
+            let edge = [center[0] + delta[0], center[1] + delta[1]];
+            assert_eq!(panel_motion(&mut motion, edge, PERIOD), Ok((delta, true)));
+            for ms in 0..64 {
+                assert_eq!(
+                    panel_motion(&mut motion, edge, Duration::from_millis(ms)),
+                    idle
+                );
+            }
+            assert_eq!(panel_motion(&mut motion, center, PERIOD * 8), idle);
+            let next = [center[0] + 1., center[1] - 1.];
+            assert_eq!(
+                panel_motion(&mut motion, next, PERIOD * 9),
+                Ok(([1., -1.], false))
+            );
+            assert_eq!(panel_motion(&mut motion, next, PERIOD * 10), idle);
+            assert_eq!(
+                panel_motion(&mut motion, center, PERIOD * 11),
+                Ok(([-1., 1.], false))
+            );
+        }
+    }
+
+    #[test]
+    fn stalled_warp_expires_even_without_motion_events() {
+        let mut motion = super::super::Capture::new([610, 290], [350, 250], 1.);
+        assert_eq!(
+            panel_motion(&mut motion, [1919., 540.], Duration::from_millis(64)),
+            Err(super::super::POSITION_ERROR.into())
+        );
+    }
 }
