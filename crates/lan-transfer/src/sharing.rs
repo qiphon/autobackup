@@ -885,15 +885,18 @@ pub(crate) async fn clips(
 enum Channel { Mouse, Keyboard, Typing, Clipboard }
 
 async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: Bytes, channel: Channel) -> Result<String, HttpError> {
+    use tokio::sync::mpsc::error::TrySendError;
+
     crate::authorize_data(&receiver, &token).await?;
     let denied = (StatusCode::FORBIDDEN, "未允许鼠标共享");
     let sharing = receiver.sharing.as_ref().ok_or(denied)?;
     let link = sharing.granted_link(&token).await?;
-    let mut slot = match channel {
-        Channel::Clipboard => sharing.clips.lock().await,
-        _ => sharing.pointer.lock().await,
+    let subscription = match channel {
+        Channel::Clipboard => &sharing.clips,
+        _ => &sharing.pointer,
     };
-    let session = slot.as_mut().ok_or(denied)?;
+    let mut slot = subscription.lock().await;
+    let session = slot.as_ref().ok_or(denied)?;
     // A keyboard-only grant is deliberately separate from mouse+keyboard.
     if (channel != session.channel && !(channel == Channel::Mouse && session.channel == Channel::Keyboard))
         || session.link != link
@@ -902,13 +905,36 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
     {
         return Err(denied);
     }
-    if !body.is_empty() {
-        session
-            .tx
-            .try_send((session.challenge.clone(), body))
-            .map_err(|_| denied)?;
-        session.challenge = uuid::Uuid::new_v4().to_string();
+    if body.is_empty() {
+        return Ok(session.challenge.clone());
     }
+    let tx = session.tx.clone();
+    let challenge = session.challenge.clone();
+    let permit = match tx.try_reserve() {
+        Ok(permit) => permit,
+        Err(TrySendError::Full(_)) if matches!(channel, Channel::Mouse | Channel::Keyboard) => {
+            // A trackpad burst can briefly outrun native input injection. Let the
+            // sender's single outstanding request absorb that delay, well inside
+            // its 450 ms deadline. Never block a new grant or skip a challenge.
+            drop(slot);
+            let permit = tokio::time::timeout(Duration::from_millis(120), tx.reserve())
+                .await
+                .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "接收端输入繁忙"))?
+                .map_err(|_| denied)?;
+            slot = subscription.lock().await;
+            if sharing.granted_link(&token).await? != link {
+                return Err(denied);
+            }
+            authorized(&receiver, &receiver.token)?;
+            permit
+        }
+        Err(_) => return Err(denied),
+    };
+    let session = slot.as_mut().filter(|s| {
+        s.tx.same_channel(&tx) && !tx.is_closed() && s.challenge == challenge
+    }).ok_or(denied)?;
+    permit.send((challenge, body));
+    session.challenge = uuid::Uuid::new_v4().to_string();
     Ok(session.challenge.clone())
 }
 
@@ -1097,6 +1123,85 @@ mod tests {
         net::TcpListener,
         sync::{Semaphore, watch},
     };
+
+    async fn input_pair() -> (Receiver, SocketAddr, String, String) {
+        let token = random_token();
+        let grant = random_token();
+        let source = "192.168.1.3:8081".parse().unwrap();
+        let link = format!("http://{source}/{}", random_token());
+        let sharing = Arc::new(Sharing::new("本机".into(), format!("http://192.168.1.2:8080/{token}")));
+        let peer = Connection { name: "电脑".into(), link: link.clone() };
+        sharing.remember(peer, grant.clone(), [1; 32], false, None).await.unwrap();
+        let receiver = Receiver {
+            token,
+            directory: PathBuf::new(),
+            stop: watch::channel(false).1,
+            slots: Arc::new(Semaphore::new(4)),
+            sharing: Some(sharing),
+        };
+        (receiver, source, grant, link)
+    }
+
+    #[tokio::test]
+    async fn trackpad_burst_waits_for_injection_and_preserves_challenge_order() {
+        let (receiver, source, grant, link) = input_pair().await;
+        let sharing = receiver.sharing.as_ref().unwrap();
+        for channel in [Channel::Mouse, Channel::Keyboard] {
+            let mut inbox = sharing.allow_input(link.clone(), channel == Channel::Keyboard).await;
+            let send = |body| deliver(receiver.clone(), source, grant.clone(), body, channel);
+            let mut expected = std::collections::VecDeque::new();
+            let mut challenge = send(Bytes::new()).await.unwrap();
+            while inbox.capacity() > 0 {
+                let body = Bytes::from(vec![inbox.capacity() as u8]);
+                expected.push_back((challenge, body.clone()));
+                challenge = send(body).await.unwrap();
+            }
+            // Poll the next request while the queue is full, then make room.
+            let body = Bytes::from_static(b"scroll");
+            let (reply, ()) = tokio::join!(biased; send(body.clone()), async {
+                assert_eq!(send(Bytes::new()).await.unwrap(), challenge);
+                assert_eq!(inbox.try_recv().unwrap(), expected.pop_front().unwrap());
+            });
+            let next = reply.unwrap();
+            assert_ne!(next, challenge);
+            assert_eq!(send(Bytes::new()).await.unwrap(), next);
+            expected.push_back((challenge, body));
+            for packet in expected {
+                assert_eq!(inbox.try_recv().unwrap(), packet);
+            }
+            assert!(inbox.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_pointer_input_cannot_outlive_its_grant_or_connection() {
+        let (receiver, source, grant, link) = input_pair().await;
+        let sharing = receiver.sharing.as_ref().unwrap();
+        let send = |body| deliver(receiver.clone(), source, grant.clone(), body, Channel::Mouse);
+        for disconnect in [false, true] {
+            let mut inbox = sharing.allow_pointer(link.clone()).await;
+            while inbox.capacity() > 0 {
+                send(Bytes::from_static(b"motion")).await.unwrap();
+            }
+            let challenge = send(Bytes::new()).await.unwrap();
+            let error = send(Bytes::from_static(b"stalled")).await.unwrap_err();
+            assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(send(Bytes::new()).await.unwrap(), challenge);
+
+            let mut replacement = None;
+            let (reply, ()) = tokio::join!(biased; send(Bytes::from_static(b"stale")), async {
+                if disconnect {
+                    sharing.remove_peer(&link).await.unwrap();
+                } else {
+                    replacement = Some(sharing.allow_pointer(link.clone()).await);
+                }
+                inbox.try_recv().unwrap();
+            });
+            assert_eq!(reply.unwrap_err().0, if disconnect { StatusCode::GONE } else { StatusCode::FORBIDDEN });
+            assert_eq!(inbox.len(), inbox.max_capacity() - 1);
+            assert!(replacement.is_none_or(|rx| rx.is_empty()));
+        }
+    }
 
     #[tokio::test]
     async fn screen_access_requires_registered_peer_and_matching_address() {

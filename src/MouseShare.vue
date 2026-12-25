@@ -127,7 +127,45 @@ let generation = 0;
 let timer: ReturnType<typeof setTimeout>;
 let buttons = 0;
 let wheel = 0, horizontal = 0;
+// Some WebViews report trackpad pinch as Ctrl + pixel wheel.
+// Keep one accumulated delta while the previous packet awaits its reply.
+let zoomDelta = 0;
+let zoomStarted = false;
+let zoomIdle: ReturnType<typeof setTimeout> | undefined;
+function resetZoom() {
+  clearTimeout(zoomIdle);
+  zoomIdle = undefined;
+  zoomStarted = false;
+  zoomDelta = 0;
+}
+function takeZoom(back: boolean) {
+  if (back) {
+    const cancel = zoomStarted;
+    resetZoom();
+    return cancel ? {kind:"zoom", phase:"cancel", delta:0} : undefined;
+  }
+  if (zoomDelta && !zoomStarted) {
+    zoomStarted = true;
+    return {kind:"zoom", phase:"begin", delta:0};
+  }
+  if (zoomDelta) {
+    const delta = zoomDelta;
+    zoomDelta = 0;
+    return {kind:"zoom", phase:"change", delta};
+  }
+  if (zoomStarted && zoomIdle === undefined) {
+    zoomStarted = false;
+    return {kind:"zoom", phase:"end", delta:0};
+  }
+}
 function scroll(event: WheelEvent) {
+  if (mode.value !== "control" || background.value || document.hidden) return;
+  if (event.ctrlKey && event.deltaMode === 0 && event.deltaY) {
+    zoomDelta = Math.max(-1, Math.min(1, zoomDelta - event.deltaY / 100));
+    clearTimeout(zoomIdle);
+    zoomIdle = setTimeout(() => { zoomIdle = undefined; }, 120);
+    return;
+  }
   // Accumulate trackpad fractions instead of turning each tiny delta into a line.
   const lines = (delta: number) => event.deltaMode === 0
     ? Math.max(-1, Math.min(1, delta / 40))
@@ -228,10 +266,12 @@ watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]
 
 let crossingTrace: ReturnType<typeof beginTrace> | undefined;
 const background = ref(false);
+const gestureTapUnavailable = ref(false);
 let nativeSession: number | undefined;
 type ControlSample = Sample & {
   background?: boolean;
   session?: number;
+  gestureTap?: boolean;
 };
 function releaseInput(session: number) {
   void invoke("mouse_position", { mode:"release", target:null, session }).catch(() => {});
@@ -272,6 +312,7 @@ function stop(message = "", keepClipboard = false) {
   onlyKeys.value = connected.value = false;
   error.value = message;
   if (showError) void revealError();
+  resetZoom();
   buttons = wheel = horizontal = 0;
   changes = [];
 }
@@ -302,7 +343,7 @@ const captureSurface = ref<HTMLElement>();
 let entryBlurred = false;
 let activationUntil = 0;
 function hasInput() {
-  return Boolean(buttons || changes.length || strokes.length || wheel || horizontal);
+  return Boolean(buttons || changes.length || strokes.length || wheel || horizontal || zoomDelta || zoomStarted);
 }
 function activating() {
   return performance.now() < activationUntil && !hasInput();
@@ -441,8 +482,9 @@ function arm() {
       ...(mode === "capture" ? { keyboard: !!options.keyboard } : {}),
       ...(nativeSession !== undefined ? { session: nativeSession } : {}) });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
-  async function send() {
+  async function send(gesture?: ReturnType<typeof takeZoom>) {
     const packet = { x, y, buttons, wheel: Math.trunc(wheel) || 0, horizontal: Math.trunc(horizontal) || 0,
+      ...(gesture ? {gesture} : {}),
       ...(strokes.length && !changes.length ? {stroke:strokes.shift()} : {}) };
     wheel -= packet.wheel;
     horizontal -= packet.horizontal;
@@ -457,6 +499,7 @@ function arm() {
     strokes.length = 0;
     mode.value = "armed";
     ready = false;
+    resetZoom();
     buttons = wheel = horizontal = 0;
     changes = [];
   }
@@ -522,10 +565,11 @@ function arm() {
           if (id !== generation) return;
           if (background.value) {
             stage = "backgroundInput";
-            const { session } = await position("capture");
+            const { session, gestureTap } = await position("capture");
             if (!session) throw "无法启动后台跨屏控制。";
             if (id !== generation) return releaseInput(session);
             nativeSession = session;
+            gestureTapUnavailable.value = gestureTap === false;
           } else if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
           crossingTrace?.("ok", "control");
           crossingTrace = undefined;
@@ -574,13 +618,14 @@ function arm() {
         else overshoot += Math.max(0, outward - remaining);
         const back = overshoot >= (buttons ? 64 : 6) * source[4];
         if (back) strokes.length = 0;
-        const pending = changes.length || strokes.length || Math.trunc(wheel) || Math.trunc(horizontal);
+        const gesture = takeZoom(back);
+        const pending = changes.length || strokes.length || Math.trunc(wheel) || Math.trunc(horizontal) || gesture;
         buttons = back ? 0 : changes.shift() ?? buttons;
         // Keep the receiver lease alive while dragging, without driving the
         // remote pointer at the polling rate when the source is stationary.
         if (back || delta.x || delta.y || pending || (buttons && performance.now() - lastSent >= 200)) {
           activationUntil = 0;
-          await send();
+          await send(gesture);
         }
         if (id !== generation) return;
         if (back) {
@@ -722,9 +767,9 @@ onUnmounted(() => {
         </label>
         <div class="setting">
           <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" v-model="keyboard" /></label>
-          <small>两台电脑都需开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+          <small>键盘输入和需要快捷键的手势都需双方开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
         </div>
-        <small>允许后，对方可以移动鼠标、点击和滚动本机桌面。仅授权可信设备。</small>
+        <small>允许后，对方可以移动鼠标、点击、滚动和使用触控板手势。仅授权可信设备。</small>
         <button :disabled="!peer" @click="startSharing('receive')">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
         <div class="row">
           <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
@@ -747,12 +792,13 @@ onUnmounted(() => {
       <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
       <template v-else-if="mode === 'control' && background">
         <p role="status">正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回</p>
+        <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请在 macOS「隐私与安全性」的「辅助功能」中允许 AutoBackup，再重新跨屏。</small>
         <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>
       <Teleport v-else-if="mode === 'control'" to="body" :disabled="visible">
         <div ref="captureSurface" tabindex="-1" class="capture" role="status" @contextmenu.prevent
           @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
-          @wheel.prevent="scroll">
+          @wheel.stop.prevent="scroll">
           <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
             autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
           正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
@@ -805,7 +851,7 @@ section[tabindex] { display: grid; gap: 10px; min-width: 0; }
 .row > * { flex: 1 1 120px; }
 small { color: var(--muted-foreground); }
 [role=alert] { color: var(--destructive); }
-.capture { position: fixed; inset: 0; z-index: 9999; background: var(--background); color: var(--foreground); display: grid; place-items: center; cursor: none; text-align: center; padding: 20px; user-select: none; }
+.capture { position: fixed; inset: 0; z-index: 9999; background: var(--background); color: var(--foreground); display: grid; place-items: center; cursor: none; text-align: center; padding: 20px; user-select: none; overflow: hidden; overscroll-behavior: none; touch-action: none; }
 .layout { min-width:0; padding:12px; border-radius:16px; border:1px solid var(--border); background:linear-gradient(135deg, color-mix(in srgb,#669eff 14%,var(--background)),var(--muted)); }
 header { display:flex; align-items:center; justify-content:space-between; }
 .scroll { overflow:auto; }

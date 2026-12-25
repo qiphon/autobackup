@@ -1,7 +1,8 @@
 /**
- * @Description 主窗口最小化或失焦时，仅通过当前会话的非激活面板采集跨屏输入。
+ * @Description 使用当前会话的非激活面板统一采集前台和后台跨屏输入。
  * @FilePath src-tauri/src/pointer/mac.rs
  */
+use super::quartz;
 use super::stream::{Events, Feed, PERIOD, Stream};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
@@ -83,9 +84,18 @@ define_class!(
                         events.changes.push(next);
                         return;
                     }
+                    Kind::Magnify | Kind::SmartMagnify | Kind::Swipe => {
+                        // Local fallback when Accessibility is not available.
+                        if let Some(gesture) = quartz::local(event) {
+                            state.events.borrow_mut().gesture(gesture);
+                        }
+                        return;
+                    }
                     Kind::ScrollWheel => {
-                        let unit = if event.hasPreciseScrollingDeltas() { 40. } else { 1. };
+                        let precise = event.hasPreciseScrollingDeltas();
+                        let unit = if precise { 40. } else { 1. };
                         let mut events = state.events.borrow_mut();
+                        events.precise |= precise;
                         events.wheel -= event.scrollingDeltaY() / unit;
                         events.horizontal -= event.scrollingDeltaX() / unit;
                         return;
@@ -282,6 +292,8 @@ struct Session {
     center: NSPoint,
     motion: super::Capture,
     warped_at: Instant,
+    tap: Option<quartz::Tap>,
+    dock: Option<u8>,
 }
 
 thread_local! {
@@ -303,13 +315,14 @@ fn warp(point: NSPoint) -> Result<(), String> {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.tap.take();
         self.sampler.take();
         self.panel.orderOut(None);
         NSCursor::unhide();
     }
 }
 
-pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<u32, String> {
+pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool), String> {
     ACTIVE.with_borrow_mut(|slot| slot.take());
     let screens = NSScreen::screens(mtm);
     let primary = screens.firstObject().ok_or("没有主屏幕")?;
@@ -388,10 +401,53 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<u32, String
         center,
         motion,
         warped_at: Instant::now(),
+        tap: quartz::Tap::install(),
+        dock: None,
     };
     session.recenter()?;
+    let has_tap = session.tap.is_some();
     ACTIVE.with_borrow_mut(|slot| *slot = Some(session));
-    Ok(id)
+    Ok((id, has_tap))
+}
+
+pub(super) fn restore_tap() {
+    ACTIVE.with(|slot| {
+        if let Ok(slot) = slot.try_borrow()
+            && let Some(tap) = slot.as_ref().and_then(|s| s.tap.as_ref())
+        {
+            tap.enable();
+        }
+    });
+}
+
+pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
+    ACTIVE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(s) = slot.as_mut() else { return false };
+        if s.tap.is_none()
+            || !s.panel.isKeyWindow()
+            || s.renewed.elapsed() >= super::LEASE
+            || s.sampler
+                .as_ref()
+                .is_none_or(|sampler| !sampler.timer.isValid())
+        {
+            return false;
+        }
+        let Ok(mut events) = s.panel.ivars().events.try_borrow_mut() else {
+            return false;
+        };
+        if events.stopped {
+            return false;
+        }
+        if let Some(gesture) = quartz::decode(event, &mut s.dock) {
+            events.gesture(gesture);
+        }
+        // Consume the entire gesture family, including begin/end wrappers, so
+        // the local Dock cannot take focus mid-swipe.
+        true
+    })
 }
 
 impl Session {

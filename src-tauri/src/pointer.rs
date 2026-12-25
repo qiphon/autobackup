@@ -1,7 +1,10 @@
+mod gesture;
 mod input;
 #[cfg(target_os = "macos")]
 mod mac;
 mod motion;
+#[cfg(target_os = "macos")]
+mod quartz;
 #[cfg(any(target_os = "macos", test))]
 mod stream;
 use crate::{
@@ -56,6 +59,13 @@ pub struct Packet {
     horizontal: i8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stroke: Option<input::Stroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gesture: Option<gesture::Gesture>,
+    // Keep line deltas for receivers without pixel scrolling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pixels: Option<[i16; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gesture_keys: bool,
 }
 
 fn pointer_cipher(secret: &[u8; 32]) -> ring::aead::LessSafeKey {
@@ -79,6 +89,7 @@ const BUTTONS: [(u8, Button); 3] = [(1, Button::Left), (2, Button::Right), (4, B
 fn apply(
     mouse: &mut impl Mouse,
     held: &mut u8,
+    last_position: &mut Option<(u16, u16)>,
     packet: &Packet,
     typing: bool,
 ) -> enigo::InputResult<()> {
@@ -86,9 +97,18 @@ fn apply(
     if typing {
         return Ok(());
     }
-    let (w, h) = mouse.main_display()?;
-    let pixel = |v: u16, size: i32| (i64::from(v) * i64::from(size - 1) / 65535) as i32;
-    mouse.move_mouse(pixel(packet.x, w), pixel(packet.y, h), Coordinate::Abs)?;
+    // A synthetic mouse-moved event between every two gesture frames
+    // interrupts some native gesture recognizers.
+    let position = (packet.x, packet.y);
+    if *last_position != Some(position)
+        || *held != packet.buttons
+        || (packet.gesture.is_none() && packet.pixels.is_none())
+    {
+        let (w, h) = mouse.main_display()?;
+        let pixel = |v: u16, size: i32| (i64::from(v) * i64::from(size - 1) / 65535) as i32;
+        mouse.move_mouse(pixel(packet.x, w), pixel(packet.y, h), Coordinate::Abs)?;
+        *last_position = Some(position);
+    }
     for (bit, button) in BUTTONS {
         if (*held ^ packet.buttons) & bit != 0 {
             mouse.button(
@@ -101,6 +121,12 @@ fn apply(
             )?;
             *held ^= bit;
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(pixels) = packet.pixels
+        && quartz::scroll(pixels)
+    {
+        return Ok(());
     }
     if packet.horizontal != 0 {
         mouse.scroll(i32::from(packet.horizontal.clamp(-8, 8)), Axis::Horizontal)?;
@@ -142,11 +168,26 @@ pub async fn mouse_allow(
         };
         let mut last = Instant::now();
         let mut held = 0;
-        while let Some((expected, bytes)) = runtime.block_on(next_input(
-            &mut lease,
-            &mut inbox,
-            (held != 0).then_some(last),
-        )) {
+        let mut last_position = None;
+        let mut playback = gesture::Playback::default();
+        loop {
+            let next = next_input(&mut lease, &mut inbox, (held != 0).then_some(last));
+            // A sender may exit on Escape without a final packet. Finish the
+            // gesture independently of the receiver's longer-lived grant.
+            let item = if let Some(deadline) = playback.deadline() {
+                match runtime
+                    .block_on(async { tokio::time::timeout_at(deadline.into(), next).await })
+                {
+                    Ok(item) => item,
+                    Err(_) => {
+                        playback.cancel();
+                        continue;
+                    }
+                }
+            } else {
+                runtime.block_on(next)
+            };
+            let Some((expected, bytes)) = item else { break };
             let Ok(data) = open(&key, &mut bytes.to_vec()) else {
                 break;
             };
@@ -156,8 +197,11 @@ pub async fn mouse_allow(
             if nonce != expected {
                 break;
             }
-            if apply(&mut mouse, &mut held, &packet, typing).is_err() {
+            if apply(&mut mouse, &mut held, &mut last_position, &packet, typing).is_err() {
                 break;
+            }
+            if !typing && let Some(gesture) = packet.gesture {
+                playback.apply(&mut mouse, gesture, keyboard && packet.gesture_keys);
             }
             if let Some(stroke) = &packet.stroke
                 && (!keyboard || input::type_key(&mut mouse, stroke).is_err())
@@ -166,6 +210,7 @@ pub async fn mouse_allow(
             }
             last = Instant::now();
         }
+        playback.cancel();
         for (bit, button) in BUTTONS {
             if held & bit != 0 {
                 let _ = mouse.button(button, Direction::Release);
@@ -237,7 +282,8 @@ pub async fn mouse_send(
         .client()?
         .post(format!("{link}/{endpoint}"))
         .timeout(timeout);
-    if let Some(packet) = packet {
+    if let Some(mut packet) = packet {
+        packet.gesture_keys = packet.gesture.is_some() && keyboard.unwrap_or(false) && !typing;
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
         request = request.body(seal(&key, json)?);
     }
@@ -250,6 +296,8 @@ pub async fn mouse_send(
                 "请确认双方已升级，并在对方设备上选择「仅允许键盘输入」。"
             } else if err.is_timeout() {
                 "跨屏连接超时，请检查两台设备的网络。"
+            } else if err.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
+                "对方设备处理输入超时，请稍后重试。"
             } else if err.status() == Some(reqwest::StatusCode::FORBIDDEN) {
                 if keyboard.unwrap_or(false) {
                     "请在对方电脑上允许控制鼠标和键盘。旧版不支持键盘时，请改用仅鼠标模式。"
@@ -282,6 +330,9 @@ pub struct Sample {
     #[cfg(target_os = "macos")]
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<u32>,
+    #[cfg(target_os = "macos")]
+    #[serde(rename = "gestureTap", skip_serializing_if = "Option::is_none")]
+    gesture_tap: Option<bool>,
 }
 
 // On macOS Tao reports the global cursor at the primary scale, but a
@@ -445,11 +496,12 @@ pub async fn mouse_position(
             tokio::time::sleep(Duration::from_millis(ms.min(35))).await;
         }
         if mode == "capture" {
-            let id = on_main(&window, move |mtm| {
+            let (id, gesture_tap) = on_main(&window, move |mtm| {
                 mac::start(mtm, keyboard.unwrap_or(false))
             })
             .await??;
             guard_session(window.clone(), id);
+            sample.gesture_tap = Some(gesture_tap);
             sample.session = Some(id);
             return Ok(sample);
         }
@@ -491,10 +543,11 @@ pub async fn mouse_position(
     let mut slot = anchor.0.lock().await;
     if mode == "enter" {
         *slot = None;
-        // A minimized or inactive Mac must never be activated by a crossing.
-        // Defer creating the input surface until the receiver acknowledges entry.
+        // Use the same AppKit surface in the foreground and background. WebKit
+        // otherwise consumes pinch/navigation and loses focus on a Dock swipe.
+        // The caller creates the panel only after the first authenticated ACK.
         #[cfg(target_os = "macos")]
-        if window.is_minimized().map_err(fail)? || !focused(&window)? {
+        {
             sample.background = true;
             return Ok(sample);
         }
@@ -576,6 +629,8 @@ mod tests {
     struct MockMouse {
         pos: (i32, i32),
         presses: Vec<Direction>,
+        moves: usize,
+        keys: Vec<(enigo::Key, Direction)>,
         scroll: i32,
         horizontal: i32,
     }
@@ -587,6 +642,7 @@ mod tests {
             Ok(self.pos)
         }
         fn move_mouse(&mut self, x: i32, y: i32, _: Coordinate) -> enigo::InputResult<()> {
+            self.moves += 1;
             self.pos = (x, y);
             Ok(())
         }
@@ -601,6 +657,135 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    impl enigo::Keyboard for MockMouse {
+        fn fast_text(&mut self, _: &str) -> enigo::InputResult<Option<()>> {
+            unreachable!()
+        }
+        fn raw(&mut self, _: u16, _: Direction) -> enigo::InputResult<()> {
+            unreachable!()
+        }
+        fn key(&mut self, key: enigo::Key, direction: Direction) -> enigo::InputResult<()> {
+            self.keys.push((key, direction));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn old_packets_and_unknown_gestures_are_safe_and_stationary_frames_do_not_move_the_mouse() {
+        use gesture::{Gesture, Phase};
+        let mut mouse = MockMouse::default();
+        let mut last = None;
+        let mut p: Packet =
+            serde_json::from_str(r#"{"x":100,"y":50,"wheel":0,"buttons":0}"#).unwrap();
+        assert!(p.gesture.is_none() && p.pixels.is_none() && !p.gesture_keys);
+        assert!(serde_json::to_value(&p).unwrap().get("gesture").is_none());
+        apply(&mut mouse, &mut 0, &mut last, &p, false).unwrap();
+        p.gesture = Some(Gesture::Zoom {
+            phase: Phase::Change,
+            delta: 0.02,
+        });
+        for _ in 0..50 {
+            apply(&mut mouse, &mut 0, &mut last, &p, false).unwrap();
+        }
+        assert_eq!(mouse.moves, 1);
+        p.x += 500;
+        apply(&mut mouse, &mut 0, &mut last, &p, false).unwrap();
+        assert_eq!(mouse.moves, 2);
+        let unknown: Gesture = serde_json::from_str(r#"{"kind":"newGesture","value":5}"#).unwrap();
+        assert!(unknown.bounded().is_none());
+        assert!(
+            Gesture::Dock {
+                phase: Phase::End,
+                motion: 7,
+                progress: 1.,
+                velocity: 1.
+            }
+            .bounded()
+            .is_none()
+        );
+        assert!(
+            Gesture::Zoom {
+                phase: Phase::Change,
+                delta: f64::NAN
+            }
+            .bounded()
+            .is_none()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shortcut_fallback_respects_consent_and_commits_only_completed_swipes() {
+        use enigo::Key;
+        use gesture::{Gesture, Phase::*};
+        let mut m = MockMouse::default();
+        let mut player = gesture::Playback::default();
+        let zoom = |phase, delta| Gesture::Zoom { phase, delta };
+        let dock = |phase, progress| Gesture::Dock {
+            phase,
+            motion: 1,
+            progress,
+            velocity: 0.,
+        };
+        for g in [
+            zoom(Begin, 0.),
+            zoom(Change, 0.3),
+            zoom(End, 0.),
+            Gesture::SmartZoom,
+            dock(Begin, 0.),
+            dock(End, -0.7),
+        ] {
+            player.apply(&mut m, g, false);
+        }
+        assert!(m.keys.is_empty());
+        assert_eq!(m.scroll, 0);
+        for g in [
+            zoom(Begin, 0.),
+            zoom(Change, 0.08),
+            zoom(Change, 0.08),
+            zoom(End, 0.),
+        ] {
+            player.apply(&mut m, g, true);
+        }
+        assert_eq!(m.scroll, -1);
+        assert_eq!(
+            m.keys,
+            [
+                (Key::Control, Direction::Press),
+                (Key::Control, Direction::Release)
+            ]
+        );
+        m.keys.clear();
+        for g in [
+            dock(Begin, 0.),
+            dock(Cancel, -0.7),
+            dock(Begin, 0.),
+            dock(End, 0.02),
+            dock(Begin, 0.),
+            Gesture::Cancel,
+            dock(End, 0.9),
+        ] {
+            player.apply(&mut m, g, true);
+        }
+        assert!(player.deadline().is_none());
+        assert!(m.keys.is_empty());
+        player.apply(&mut m, dock(Begin, 0.), true);
+        assert!(player.deadline().is_some());
+        player.apply(&mut m, dock(Change, -0.6), true);
+        player.apply(&mut m, dock(End, -0.7), true);
+        assert_eq!(
+            m.keys,
+            [
+                (Key::Control, Direction::Press),
+                (Key::Meta, Direction::Press),
+                (Key::LeftArrow, Direction::Click),
+                (Key::Meta, Direction::Release),
+                (Key::Control, Direction::Release)
+            ]
+        );
+        assert!(player.deadline().is_none());
     }
 
     #[tokio::test]
@@ -656,6 +841,7 @@ mod tests {
             apply(
                 &mut m,
                 &mut held,
+                &mut None,
                 &Packet {
                     x: 65535,
                     y: 0,
@@ -663,6 +849,9 @@ mod tests {
                     wheel: 1,
                     horizontal: -2,
                     stroke: None,
+                    gesture: None,
+                    pixels: None,
+                    gesture_keys: false,
                 },
                 false,
             )
@@ -686,11 +875,48 @@ mod tests {
             wheel: 8,
             horizontal: -8,
             stroke: None,
+            gesture: None,
+            pixels: None,
+            gesture_keys: false,
         };
-        apply(&mut m, &mut held, &packet, true).unwrap();
+        apply(&mut m, &mut held, &mut None, &packet, true).unwrap();
         assert_eq!(m.pos, (0, 0));
         assert!(m.presses.is_empty());
         assert_eq!((held, m.scroll, m.horizontal), (0, 0, 0));
+    }
+
+    #[test]
+    fn encrypted_gesture_packet_fits_the_existing_lan_limit() {
+        let key = pointer_cipher(&[7; 32]);
+        let challenge = uuid::Uuid::new_v4().to_string();
+        let packet = Packet {
+            x: 65535,
+            y: 65535,
+            buttons: 7,
+            wheel: -8,
+            horizontal: -8,
+            pixels: Some([-320, 320]),
+            gesture: Some(gesture::Gesture::Dock {
+                phase: gesture::Phase::Change,
+                motion: 2,
+                progress: -0.12345678912345678,
+                velocity: -98.12345678912345,
+            }),
+            gesture_keys: true,
+            stroke: None,
+        };
+        let json = serde_json::to_string(&(&challenge, &packet)).unwrap();
+        let mut sealed = seal(&key, json).unwrap();
+        assert!(sealed.len() <= 512);
+        let (nonce, decoded): (String, Packet) =
+            serde_json::from_str(&open(&key, &mut sealed).unwrap()).unwrap();
+        assert_eq!(nonce, challenge);
+        assert!(matches!(
+            decoded.gesture,
+            Some(gesture::Gesture::Dock { motion: 2, .. })
+        ));
+        assert!(decoded.gesture_keys);
+        assert_eq!(decoded.pixels, packet.pixels);
     }
 
     #[test]

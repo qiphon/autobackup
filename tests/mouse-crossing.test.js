@@ -444,6 +444,75 @@ it("accumulates two-axis trackpad deltas without amplifying tiny movements", asy
   expect(calls("mouse_send").at(-1).packet).toMatchObject({horizontal:-1,wheel:2});
 });
 
+it.each([["windows",false],["linux",true]])("forwards %s pinch without local zoom or changing keyboard consent (%s)", async (platform,keyboard) => {
+  view.unmount();
+  invoke.mockResolvedValueOnce(platform);
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  if (keyboard) await view.findAll("input")[1].setValue(true);
+  const local = new WheelEvent("wheel",{cancelable:true,bubbles:true,ctrlKey:true,deltaY:50});
+  view.element.dispatchEvent(local);
+  expect(local.defaultPrevented).toBe(false);
+  await enter();
+  const surface = view.get(".capture").element;
+  function wheel(options) {
+    const event = new WheelEvent("wheel",{cancelable:true,bubbles:true,ctrlKey:true,...options});
+    surface.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  }
+  const ack = Promise.withResolvers();
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation((cmd,args) => args?.packet?.gesture?.phase === "begin" ? ack.promise : normal(cmd,args));
+  wheel({deltaY:-5});
+  await tick(12);
+  for (let i=0; i<100; i++) wheel({deltaY:-0.2});
+  await tick(80);
+  expect(calls("mouse_send")).toHaveLength(3);
+  ack.resolve("pinch-token");
+  await tick(12);
+  expect(calls("mouse_send").at(-1).challenge).toBe("pinch-token");
+  wheel({deltaY:15});
+  await tick(200);
+  const sent = calls("mouse_send").slice(2);
+  expect(sent.map(a=>a.packet.gesture)).toEqual([
+    {kind:"zoom",phase:"begin",delta:0},
+    {kind:"zoom",phase:"change",delta:expect.closeTo(0.25)},
+    {kind:"zoom",phase:"change",delta:-0.15},
+    {kind:"zoom",phase:"end",delta:0}
+  ]);
+  expect(sent.every(a=>!!a.keyboard === keyboard && !a.packet.stroke && !a.packet.horizontal && !a.packet.wheel)).toBe(true);
+  wheel({deltaMode:1,deltaY:2});
+  wheel({ctrlKey:false,deltaX:-40});
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet).toMatchObject({wheel:2,horizontal:-1});
+  expect(calls("mouse_send").at(-1).packet.gesture).toBeUndefined();
+});
+
+it.each(["return","Escape","blur"])("does not leak an unfinished pinch into the next crossing after %s", async reason => {
+  await enter();
+  await view.get(".capture").trigger("wheel",{ctrlKey:true,deltaY:15});
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.gesture.phase).toBe("begin");
+  if (reason === "return") {
+    delta.x = -100;
+    await tick(12);
+    expect(calls("mouse_send").at(-1).packet.gesture).toEqual({kind:"zoom",phase:"cancel",delta:0});
+    delta.x = 0;
+  } else {
+    window.dispatchEvent(reason === "blur" ? new Event("blur") : new KeyboardEvent("keydown",{key:"Escape"}));
+    await tick(12);
+    expect(calls("mouse_send")).toHaveLength(3);
+  }
+  point.x = 1500;
+  if (reason !== "return") await click("开启跨屏");
+  await tick(35);
+  point.x = 1919;
+  await tick(300);
+  expect(view.find(".capture").exists()).toBe(true);
+  expect(calls("mouse_send").flatMap(a=>a.packet?.gesture?.phase ?? [])).toEqual(
+    reason === "return" ? ["begin","cancel"] : ["begin"]);
+});
+
 it("does not bounce back at the first edge pixel, then returns on a continued push", async () => {
   await enter();
   delta.x = -16;
@@ -546,6 +615,21 @@ function minimizedMac(capture = async () => ({session:7})) {
   return stream;
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it.each([false,true,undefined])("keeps native control active and explains unavailable gesture capture (tap: %s)", async gestureTap => {
+  const stream = minimizedMac(async () => ({session:7,gestureTap}));
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  await enter();
+  window.dispatchEvent(new Event("blur"));
+  await tick(450);
+  expect(view.text()).toContain("正在控制 first");
+  expect(view.text().includes("部分多指手势无法转发")).toBe(gestureTap === false);
+  expect(view.find("[role=alert]").exists()).toBe(false);
+  expect(calls("mouse_stream")).toHaveLength(1);
+  stream.resolve(true);
+  await flushPromises();
+  expect(view.text()).not.toContain("部分多指手势无法转发");
+});
 
 it.each([true, false])("uses native edge pacing and one panel while inactive (minimized: %s)", async hidden => {
   const stream = minimizedMac();

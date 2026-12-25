@@ -1,6 +1,6 @@
 // AppKit samples the background input panel independently of WKWebView and HTTP.
 // Only normalized, authorized packets enter the existing encrypted transport.
-use super::{Packet, input::Stroke};
+use super::{Packet, gesture::Gesture, input::Stroke};
 use serde::Deserialize;
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tokio::sync::Notify;
@@ -17,21 +17,55 @@ pub(super) struct Feed {
 
 #[derive(Default)]
 struct Pending {
-    actions: VecDeque<Packet>,
+    actions: VecDeque<Queued>,
     motion: Option<Packet>,
     buttons: u8,
     target: Option<[f64; 2]>,
     ended: Option<Result<(), String>>,
 }
 
+struct Queued {
+    packet: Packet,
+    discrete: bool,
+}
+
+// Never merge across a click, key, gesture boundary or a change of gesture.
+// Keep the latest coordinates and cap any delayed scroll to one normal packet.
+fn merge_tail(prev: &mut Packet, next: &Packet) -> bool {
+    if prev.pixels.is_some() != next.pixels.is_some() {
+        return false;
+    }
+    match (&mut prev.gesture, next.gesture) {
+        (Some(a), Some(b)) => {
+            if !a.merge(b) {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
+    }
+    if let (Some(a), Some(b)) = (&mut prev.pixels, next.pixels) {
+        for i in 0..2 {
+            a[i] = a[i].saturating_add(b[i]).clamp(-320, 320);
+        }
+    }
+    prev.x = next.x;
+    prev.y = next.y;
+    prev.wheel = prev.wheel.saturating_add(next.wheel).clamp(-8, 8);
+    prev.horizontal = prev.horizontal.saturating_add(next.horizontal).clamp(-8, 8);
+    true
+}
+
 impl Feed {
-    pub fn push(&self, packet: Packet, target: Option<[f64; 2]>) -> bool {
+    pub fn push(&self, mut packet: Packet, target: Option<[f64; 2]>) -> bool {
         let mut q = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if q.ended.is_some() || q.target.is_some() {
             return false;
         }
-        let action = packet.buttons != q.buttons
-            || packet.stroke.is_some()
+        let discrete = packet.buttons != q.buttons || packet.stroke.is_some();
+        let action = discrete
+            || packet.pixels.is_some()
+            || packet.gesture.is_some()
             || packet.wheel != 0
             || packet.horizontal != 0;
         q.buttons = packet.buttons;
@@ -43,11 +77,23 @@ impl Feed {
             q.motion = Some(packet);
         } else if action {
             q.motion = None;
-            if q.actions.len() >= 32 {
-                q.actions.clear();
-                q.ended = Some(Err("输入积压，已停止控制。".into()));
-            } else {
-                q.actions.push_back(packet);
+            let merged = !discrete
+                && q.actions
+                    .back_mut()
+                    .is_some_and(|last| !last.discrete && merge_tail(&mut last.packet, &packet));
+            if !merged {
+                if q.actions.len() >= 32 {
+                    // Interleaved scroll, swipe and pinch can defeat adjacent
+                    // merging. Discard stale gesture history, never a key or click.
+                    q.actions.retain(|p| p.discrete);
+                    packet.gesture = Some(Gesture::Cancel);
+                }
+                if q.actions.len() < 32 {
+                    q.actions.push_back(Queued { packet, discrete });
+                } else if discrete {
+                    q.actions.clear();
+                    q.ended = Some(Err("输入积压，已停止控制。".into()));
+                }
             }
         } else {
             q.motion = Some(packet);
@@ -74,7 +120,7 @@ impl Feed {
                 if let Some(end) = &q.ended {
                     return end.clone().map(|()| None);
                 }
-                if let Some(packet) = q.actions.pop_front() {
+                if let Some(Queued { packet, .. }) = q.actions.pop_front() {
                     return Ok(Some((packet, None)));
                 }
                 if let Some(packet) = q.motion.take() {
@@ -102,8 +148,31 @@ pub(super) struct Events {
     pub changes: Vec<u8>,
     pub wheel: f64,
     pub horizontal: f64,
+    pub precise: bool,
     pub strokes: Vec<Stroke>,
+    pub gestures: VecDeque<Gesture>,
     pub stopped: bool,
+}
+
+// Gesture changes can arrive faster than both the sampler and the network.
+fn queue_gesture(queue: &mut VecDeque<Gesture>, gesture: Gesture) {
+    if let Some(g) = gesture.bounded()
+        && !queue.back_mut().is_some_and(|last| last.merge(g))
+    {
+        if queue.len() >= 32 {
+            // Abandon a pathological gesture sequence without losing the session.
+            queue.clear();
+            queue.push_back(Gesture::Cancel);
+        } else {
+            queue.push_back(g);
+        }
+    }
+}
+
+impl Events {
+    pub fn gesture(&mut self, gesture: Gesture) {
+        queue_gesture(&mut self.gestures, gesture);
+    }
 }
 
 pub(super) struct Stream {
@@ -113,6 +182,7 @@ pub(super) struct Stream {
     buttons: u8,
     changes: VecDeque<u8>,
     strokes: VecDeque<Stroke>,
+    gestures: VecDeque<Gesture>,
     wheel: f64,
     horizontal: f64,
 }
@@ -130,6 +200,7 @@ impl Stream {
             buttons: 0,
             changes: VecDeque::new(),
             strokes: VecDeque::new(),
+            gestures: VecDeque::new(),
             wheel: 0.,
             horizontal: 0.,
         })
@@ -172,11 +243,21 @@ impl Stream {
             return Err("输入积压，已停止控制。".into());
         }
         self.changes.extend(events.changes);
+        for gesture in events.gestures {
+            queue_gesture(&mut self.gestures, gesture);
+        }
         if self.route.keyboard {
             self.strokes.extend(events.strokes);
         }
         self.wheel = (self.wheel + events.wheel).clamp(-8., 8.);
         self.horizontal = (self.horizontal + events.horizontal).clamp(-8., 8.);
+        let pixels = events
+            .precise
+            .then(|| {
+                [events.horizontal, events.wheel]
+                    .map(|lines| (lines * 40.).round().clamp(-320., 320.) as i16)
+            })
+            .filter(|delta| *delta != [0, 0]);
         let route = &mut self.route;
         let [_, _, w, h, scale] = route.display;
         let (axis, span, delta) = if route.vertical {
@@ -206,6 +287,8 @@ impl Stream {
             && dy == 0.
             && self.changes.is_empty()
             && self.strokes.is_empty()
+            && self.gestures.is_empty()
+            && pixels.is_none()
             && wheel == 0
             && horizontal == 0
             && (self.buttons == 0 || elapsed < Duration::from_millis(200))
@@ -223,6 +306,13 @@ impl Stream {
         } else {
             self.strokes.pop_front()
         };
+        let gesture = if self.returning {
+            Some(Gesture::Cancel)
+        } else if stroke.is_none() {
+            self.gestures.pop_front()
+        } else {
+            None
+        };
         Ok(Some(Packet {
             x: route.x,
             y: route.y,
@@ -230,6 +320,9 @@ impl Stream {
             wheel,
             horizontal,
             stroke,
+            gesture,
+            pixels,
+            gesture_keys: false,
         }))
     }
 }
@@ -282,6 +375,110 @@ mod tests {
         let (latest, _) = feed.next().await.unwrap().unwrap();
         assert_eq!((latest.x, latest.y), (sent.x + 64 * 102, sent.y + 64 * 61));
         assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn scroll_burst_keeps_sub_line_pixels_and_never_fills_the_click_queue() {
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        // More than 32 precise samples arrive during one delayed reply.
+        for i in 0..128 {
+            let events = Events {
+                wheel: 0.025,
+                horizontal: -0.05,
+                precise: true,
+                changes: if i == 64 { vec![1] } else { vec![] },
+                ..Default::default()
+            };
+            let packet = state.update(0., 0., events, PERIOD).unwrap().unwrap();
+            assert_eq!(packet.pixels, Some([-2, 1]));
+            assert!(feed.push(packet, None));
+        }
+        let mut lines = [0, 0];
+        for (buttons, pixels) in [(0, [-128, 64]), (1, [-2, 1]), (1, [-126, 63])] {
+            let (p, _) = feed.next().await.unwrap().unwrap();
+            assert_eq!((p.buttons, p.pixels), (buttons, Some(pixels)));
+            lines[0] += p.horizontal;
+            lines[1] += p.wheel;
+        }
+        assert_eq!(lines, [-6, 3]); // fallback for older and non-Mac peers
+        assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pinch_and_dock_coalesce_only_changes_and_return_cancels_the_gesture() {
+        use super::super::gesture::Phase::*;
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        let zoom = |phase, delta| Gesture::Zoom { phase, delta };
+        let dock = |phase, progress| Gesture::Dock {
+            phase,
+            motion: 2,
+            progress,
+            velocity: 0.,
+        };
+        let mut send = |g| {
+            let mut events = Events::default();
+            events.gesture(g);
+            let packet = state.update(0., 0., events, PERIOD).unwrap().unwrap();
+            assert!(feed.push(packet, None));
+        };
+        send(zoom(Begin, 0.));
+        for _ in 0..64 {
+            send(zoom(Change, 1. / 128.));
+        }
+        send(zoom(End, 0.));
+        send(dock(Begin, 0.));
+        for i in 1..=64 {
+            send(dock(Change, -(i as f64) / 128.));
+        }
+        send(dock(Cancel, 0.));
+        for g in [
+            zoom(Begin, 0.),
+            zoom(Change, 0.5),
+            zoom(End, 0.),
+            dock(Begin, 0.),
+            dock(Change, -0.5),
+            dock(Cancel, 0.),
+        ] {
+            let (p, _) = feed.next().await.unwrap().unwrap();
+            assert_eq!(p.gesture, Some(g));
+            assert!(p.stroke.is_none());
+        }
+        let mut events = Events::default();
+        events.gesture(zoom(Begin, 0.));
+        for _ in 0..200 {
+            events.gesture(zoom(Change, 0.001));
+        }
+        assert_eq!(events.gestures.len(), 2);
+        let p = state.update(-500., 0., events, PERIOD).unwrap().unwrap();
+        assert_eq!(p.gesture, Some(Gesture::Cancel));
+        assert!(state.return_point().is_some());
+    }
+
+    #[tokio::test]
+    async fn mixed_gesture_overload_keeps_keys_and_button_transitions() {
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        for i in 0..130 {
+            let mut events = Events::default();
+            match i {
+                0 => events.changes.push(1),
+                30 => events.strokes.push(stroke()),
+                129 => events.changes.push(0),
+                n if n % 2 == 0 => events.gesture(Gesture::SmartZoom),
+                _ => events.wheel = 1.,
+            }
+            let packet = state.update(0., 0., events, PERIOD).unwrap().unwrap();
+            assert!(feed.push(packet, None));
+        }
+        let mut actions = vec![];
+        while let Ok(Ok(Some((p, _)))) = tokio::time::timeout(PERIOD, feed.next()).await {
+            if p.stroke.is_some() || p.buttons == 0 || actions.is_empty() {
+                actions.push((p.buttons, p.stroke.is_some()));
+            }
+        }
+        assert_eq!(actions, [(1, false), (1, true), (0, false)]);
     }
 
     #[tokio::test]
