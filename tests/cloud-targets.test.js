@@ -1,18 +1,32 @@
 // @vitest-environment jsdom
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
 import CloudTargets from "../src/CloudTargets.vue";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: vi.fn() }));
 
+afterEach(() => localStorage.removeItem("autobackup.panel.targets"));
+
+async function openAddTarget() {
+  const view = mount(CloudTargets,{props:{folder:"AutoBackup"}, attachTo:document.body});
+  await flushPromises();
+  const heading = view.get("button[aria-expanded]");
+  expect(heading.attributes("aria-expanded")).toBe("false");
+  await heading.trigger("click");
+  expect(heading.attributes("aria-expanded")).toBe("true");
+  const add = view.findAll("button").find(button => button.text() === "添加云盘");
+  expect(add.isVisible()).toBe(true);
+  await add.trigger("click");
+  expect(view.get("form").isVisible()).toBe(true);
+  return view;
+}
+
 it("keeps credentials out of account rows and pauses only the selected target", async () => {
   const entry = { id:"a", label:"NAS", enabled:true, directory:"/photos", provider:"webdav" };
   invoke.mockResolvedValueOnce({items:[]}).mockResolvedValueOnce({items:[entry]})
     .mockResolvedValueOnce({items:[{...entry,enabled:false}]}).mockResolvedValueOnce({items:[]});
-  const view = mount(CloudTargets,{props:{folder:"AutoBackup"}});
-  await flushPromises();
-  await view.get("button").trigger("click");
+  const view = await openAddTarget();
   const inputs = view.findAll("input");
   const values = ["NAS","https://host/dav/","user","test-password","/photos"];
   for (const [i, input] of inputs.entries()) await input.setValue(values[i]);
@@ -32,11 +46,10 @@ it("keeps credentials out of account rows and pauses only the selected target", 
 
 it("uses the app folder for another Baidu account and clears the previous password", async () => {
   invoke.mockResolvedValueOnce({items:[]}).mockResolvedValueOnce({pin:"ABC",code:"private-code"});
-  const view = mount(CloudTargets,{props:{folder:"AutoBackup"}});
-  await flushPromises();
-  await view.get("button").trigger("click");
+  const view = await openAddTarget();
   await view.get("input[type=password]").setValue("unused");
   await view.get("select").setValue("baidu");
+  expect(view.find("input[type=password]").exists()).toBe(false);
   expect(view.get('input[pattern="/.*"]').element.value).toBe("/apps/AutoBackup");
   await view.get("form").trigger("submit");
   await flushPromises();
@@ -58,7 +71,7 @@ it("uses the app folder for another Baidu account and clears the previous passwo
     invoke.mockResolvedValueOnce({items:[{id:"b",label:"家庭云盘",provider:"baidu",directory:"/apps/AutoBackup",enabled:true}]});
     await view.get("form").trigger("submit");
     await flushPromises();
-    expect(invoke).toHaveBeenLastCalledWith("cloud_targets",{request:expect.objectContaining({action:"finish",code:"private-code",provider:"baidu",label:"家庭云盘",directory:"/apps/AutoBackup"})});
+    expect(invoke).toHaveBeenLastCalledWith("cloud_targets",{request:expect.objectContaining({action:"finish",code:"private-code",provider:"baidu",label:"家庭云盘",directory:"/apps/AutoBackup",secret:""})});
     expect(view.text()).toContain("已保存");
   } finally { delete navigator.clipboard; view.unmount(); }
 });
