@@ -181,6 +181,7 @@ pub fn run() {
             lan::lan_status,
             lan::lan_history,
             lan::lan_send,
+            lan::lan_image_preview,
             lan::lan_download,
             known_devices::lan_resume,
             known_devices::restore_lan_devices,

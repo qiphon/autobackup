@@ -229,7 +229,7 @@ async fn upload_page(
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:; frame-ancestors 'none'"),
     ], Html(include_str!("send.html"))).into_response())
 }
 
@@ -402,6 +402,53 @@ pub async fn received_file(directory: &Path, id: &str) -> io::Result<(PathBuf, R
     Ok((path, record))
 }
 
+/// Preview only a completed local receipt. The webview handles image decoding.
+pub async fn image_preview(directory: &Path, id: &str) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 20 * 1024 * 1024;
+
+    let (path, record) = received_file(directory, id).await?;
+    if !(1..=LIMIT).contains(&record.bytes) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (_, extension) = record.name.trim_end().rsplit_once('.').ok_or(io::ErrorKind::InvalidData)?;
+    let matches_header: fn(&[u8]) -> bool = match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => |b| b.len() > 4 && b.starts_with(b"\xff\xd8\xff"),
+        "png" => |b| b.len() >= 33 && b.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+        "gif" => |b| b.len() > 13 && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")),
+        "bmp" => |b| b.len() >= 26 && b.starts_with(b"BM"),
+        "webp" => |b| {
+            b.len() > 20 && b.starts_with(b"RIFF")
+                && matches!(b.get(8..16), Some(b"WEBPVP8 " | b"WEBPVP8L" | b"WEBPVP8X"))
+        },
+        "avif" => avif_header,
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    // Detect truncation or growth between the metadata check and the actual read.
+    let mut bytes = Vec::with_capacity(record.bytes as usize + 1);
+    fs::File::open(path).await?
+        .take(record.bytes + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 != record.bytes || !matches_header(&bytes) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+fn avif_header(bytes: &[u8]) -> bool {
+    let Some((size, rest)) = bytes.split_first_chunk::<4>() else { return false };
+    let size = u32::from_be_bytes(*size) as usize;
+    if !rest.starts_with(b"ftyp") || size >= bytes.len() {
+        return false;
+    }
+    // In the ftyp box, brands follow the box header, skipping the minor version.
+    let Some(payload) = bytes.get(8..size) else { return false };
+    payload.len() >= 8 && payload.len().is_multiple_of(4)
+        && payload.chunks_exact(4).enumerate()
+            .any(|(index, brand)| index != 1 && matches!(brand, b"avif" | b"avis"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +463,56 @@ mod tests {
             .unwrap()
             .unwrap();
         response
+    }
+
+    // A single black pixel with a two-entry color table.
+    pub(super) const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\
+        ,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+    #[test]
+    fn avif_requires_a_brand_inside_a_complete_file_type_box() {
+        assert!(avif_header(b"\0\0\0\x14ftypmif1\0\0\0\0avif...."));
+        assert!(avif_header(b"\0\0\0\x10ftypavis\0\0\0\0...."));
+        assert!(!avif_header(b"\0\0\0\x10ftypmif1avif....")); // minor version
+        assert!(!avif_header(b"\0\0\0\x10ftypmif1\0\0\0\0avif")); // next box
+        assert!(!avif_header(b"\0\0\0\x18ftypavif\0\0\0\0")); // truncated
+        assert!(!avif_header(b"\0\0\0\x10ftypavif\0\0\0\0")); // no image data
+    }
+
+    #[tokio::test]
+    async fn image_preview_only_reads_complete_received_images_with_matching_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let id = Uuid::new_v4().simple().to_string();
+        let folder = directory.join(&id);
+        let path = folder.join("data");
+        fs::create_dir(&folder).await.unwrap();
+        fs::write(&path, GIF).await.unwrap();
+        let save = |name: &str, bytes| {
+            let record = Record { id: id.clone(), name: name.into(), bytes, received_at: 1 };
+            std::fs::write(folder.join("record.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+        assert!(image_preview(directory, &id).await.is_err());
+        save("照片.GiF", GIF.len() as u64);
+        assert_eq!(image_preview(directory, &id).await.unwrap(), GIF);
+        assert!(image_preview(directory, &format!("../{id}")).await.is_err());
+        assert!(image_preview(directory, path.to_str().unwrap()).await.is_err());
+        for name in ["image.jpg", "image.gif.txt", "image.svg", "../image.gif"] {
+            save(name, GIF.len() as u64);
+            assert!(image_preview(directory, &id).await.is_err(), "{name}");
+        }
+        save("image.gif", GIF.len() as u64);
+        fs::write(&path, vec![0; GIF.len()]).await.unwrap();
+        assert!(image_preview(directory, &id).await.is_err());
+        fs::write(&path, GIF).await.unwrap();
+        save("image.gif", GIF.len() as u64 + 1);
+        assert!(image_preview(directory, &id).await.is_err());
+        let oversized = 20 * 1024 * 1024 + 1;
+        let file = fs::OpenOptions::new().write(true).open(&path).await.unwrap();
+        file.set_len(oversized).await.unwrap();
+        save("image.gif", oversized);
+        assert!(image_preview(directory, &id).await.is_err());
+        assert!(received_file(directory, &id).await.is_ok());
     }
 
     #[tokio::test]
@@ -436,6 +533,11 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let page = http(address, "GET /test-token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+        let headers = String::from_utf8_lossy(&page);
+        assert!(headers.lines().any(|line| {
+            line.starts_with("content-security-policy:") && line.contains("img-src blob:;")
+        }));
         let wrong = http(address, "PUT /wrong/files/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
         assert!(wrong.starts_with(b"HTTP/1.1 404"));
         let traversal = http(address, "PUT /test-token/files/a%2Fb HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;

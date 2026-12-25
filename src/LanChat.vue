@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import LanPhoto from "./LanPhoto.vue";
+import { useSentPhotos } from "./lanPhoto";
 import { television } from "./tvNavigation";
 import { ChevronDown, Copy, Download, File, MessageCircle, Paperclip, Send } from "@lucide/vue";
 import { copyLanText } from "./lanClipboard";
@@ -36,7 +38,8 @@ function keydown(event: KeyboardEvent) {
   if (!event.repeat) void send();
 }
 const clock = new Intl.DateTimeFormat(undefined, {hour:"2-digit",minute:"2-digit"});
-type Message = { mine: boolean; text: string; timestamp?: number; file_bytes?: number; file_id?: string };
+type Message = { mine: boolean; text: string; timestamp?: number; file_bytes?: number; file_id?: string; sent_id?: string };
+const { photos, remember } = useSentPhotos();
 const messages = ref<Message[]>([]);
 const saving = ref("");
 const actionStatus = ref("");
@@ -149,12 +152,16 @@ onUnmounted(() => { revision++; clearInterval(timer); clearTimeout(noticeTimer);
       <div :id="historyId" v-show="expanded" class="history">
         <div ref="log" role="log" aria-label="聊天记录" :tabindex="messages.length ? -1 : 0">
           <p v-if="!messages.length && !offline" class="empty">{{ loaded ? "暂无消息" : "正在加载…" }}</p>
-          <div v-for="(item,i) in messages" :key="i" class="bubble" :class="{mine:item.mine}">
+          <div v-for="(item,i) in messages" :key="item.file_id ?? item.sent_id ?? i" class="bubble" :class="{mine:item.mine}">
             <div class="content"><div class="sender">{{ item.mine ? "我" : name }}
               <time v-if="item.timestamp">{{ clock.format(item.timestamp) }}</time>
             </div>
             <div v-if="item.file_bytes != null" class="attachment">
-              <File :size="17"/><span class="file-name" :title="item.text">{{ item.text }}</span>
+              <LanPhoto :name="item.text" :bytes="item.file_bytes"
+                :source="item.mine ? photos.get(item.sent_id ?? '') : item.file_id">
+                <File :size="17"/>
+              </LanPhoto>
+              <span class="file-name" :title="item.text">{{ item.text }}</span>
               <span>{{ lanFileSize(item.file_bytes) }}{{ item.mine ? ' · 已送达' : '' }}</span>
             </div>
             <template v-else>{{ item.text }}</template></div>
@@ -182,7 +189,7 @@ onUnmounted(() => { revision++; clearInterval(timer); clearTimeout(noticeTimer);
       </small>
       <p v-if="error || offline" role="alert">{{ error || "暂时无法接收消息，正在重试。" }}</p>
     </section>
-    <PeerFiles ref="files" :link="link" :name="name" :data-lan-section="active ? '文件与文字' : undefined" />
+    <PeerFiles ref="files" @sent="remember" :link="link" :name="name" :data-lan-section="active ? '文件与文字' : undefined" />
   </div>
 </template>
 <style scoped>
@@ -250,6 +257,8 @@ section {
 .content { min-width:0; user-select:text; }
 .attachment { display:grid; grid-template-columns:auto minmax(0,1fr); column-gap:5px; align-items:center; }
 .attachment > span:last-child { grid-column:2; font-size:12px; color:var(--muted-foreground); }
+.attachment :deep(.thumbnail) { grid-column:1 / -1; margin-bottom:6px; }
+.attachment :deep(.thumbnail ~ span) { grid-column:1 / -1; }
 .copy { flex:none; min-height:36px; padding:4px; border:none; background:transparent; box-shadow:none; font-size:12px; }
 .mine {
   justify-self: end;

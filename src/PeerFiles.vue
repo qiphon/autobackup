@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LanPhoto from "./LanPhoto.vue";
 import InlineDetails from "./InlineDetails.vue";
 import { computed, onBeforeUnmount, ref } from "vue";
 import { lanFileSize } from "./lanFileSize";
@@ -7,6 +8,7 @@ import { readChunk } from "./operationLog";
 import { Check, File, FileUp, ImagePlus, RotateCcw, Send, X } from "@lucide/vue";
 
 const props = defineProps<{ link: string; name: string }>();
+const emit = defineEmits<{ sent:[id:string, file:File] }>();
 const picker = ref<HTMLInputElement>();
 const photos = ref<HTMLInputElement>();
 const queue = ref<File[]>([]);
@@ -68,6 +70,7 @@ async function send() {
         committing.value = true;
         await invoke("peer_file_finish", { id, cancel: false });
         delivered = true;
+        emit("sent", id, file);
         completed.value = [file.name, ...completed.value].slice(0, 10);
         queue.value.shift();
       } finally {
@@ -102,7 +105,8 @@ defineExpose({ add, choose: () => picker.value?.click(), busy });
     <template v-else>
       <ul aria-label="待发送文件">
         <li v-for="(file, i) in queue" :key="i">
-          <File :size="17"/><span class="file-name" :title="file.name">{{ file.name }}</span>
+          <LanPhoto :name="file.name" :bytes="file.size" :source="file" compact><File :size="17"/></LanPhoto>
+          <span class="file-name" :title="file.name">{{ file.name }}</span>
           <small>{{ lanFileSize(file.size) }}</small>
           <button v-if="!busy" type="button" :aria-label="'移除 ' + file.name" @click="remove(i)"><X :size="16"/></button>
         </li>
@@ -140,7 +144,7 @@ ul { max-height:210px; overflow:auto; }
 li { padding-block:4px; min-height:36px; }
 li span { flex:1; }
 li small { flex:none; }
-li button { min-width:38px; min-height:38px; }
+li > button { min-width:38px; min-height:38px; }
 section :deep(.inline-title) { color:var(--primary); }
 
 @container (max-width: 340px) { .target { flex-basis:100%; } header button { flex:1; } }

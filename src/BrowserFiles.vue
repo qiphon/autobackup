@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import LanPhoto from "./LanPhoto.vue";
 import { onUnmounted, ref } from "vue";
 import { FileUp, Send } from "@lucide/vue";
 import { invoke } from "./diagnostics";
 import { readChunk } from "./operationLog";
 
 const props = defineProps<{ code: string; disabled: boolean }>();
-const emit = defineEmits<{ published: [] }>();
+const emit = defineEmits<{ published: [id:string, file:File] }>();
 const picker = ref<HTMLInputElement>();
 const files = ref<File[]>([]);
 const sending = ref(false);
@@ -61,7 +62,7 @@ async function send() {
       }
       sent++;
       files.value.shift();
-      emit("published");
+      emit("published", id, file);
     }
   } catch (e) {
     if (!cancelled) error.value = typeof e === "string" ? e : "读取文件失败，请重新选择。";
@@ -86,6 +87,9 @@ async function send() {
         <button type="button" @click="cancel">取消</button>
       </template>
     </div>
+    <div v-if="files.length" class="previews">
+      <LanPhoto v-for="(file,i) in files" :key="i" :name="file.name" :bytes="file.size" :source="file" compact />
+    </div>
     <small v-if="files.length">{{ files[0].name }} · 共 {{ files.length }} 个文件，持本次访问码的所有人均可下载。</small>
     <p v-if="status" role="status">{{ status }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
@@ -94,6 +98,8 @@ async function send() {
 
 <style scoped>
 section { padding: 12px; background: var(--muted); border-radius: var(--radius); }
+.previews { display:flex; gap:6px; overflow:auto; padding:3px; }
+.previews:empty { display:none; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 small, p { display: block; margin-top: 8px; overflow-wrap: anywhere; }
 [role=alert] { color: var(--destructive); }

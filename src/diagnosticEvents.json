@@ -27,7 +27,7 @@
   "monitors": {
     "baidu_auth_status": "百度授权状态", "baidu_poll_device_auth": "等待百度授权", "profile_history": "配置历史",
     "drive_thumbnail": "图片缩略图", "drive_close": "释放预览资源", "update_info": "读取版本信息", "update_progress": "更新下载",
-    "lan_sharing_status": "设备发现与连接", "lan_status": "临时接收状态", "lan_history": "传输记录", "lan_messages": "接收局域网消息",
+    "lan_sharing_status": "设备发现与连接", "lan_status": "临时接收状态", "lan_history": "传输记录", "lan_image_preview": "共享图片预览", "lan_messages": "接收局域网消息",
     "browser_file_chunk": "网页文件分片", "peer_file_chunk": "设备文件分片", "clip_lease": "剪贴板续期",
     "mouse_show_error": "跨屏错误提示", "mouse_send": "键鼠数据传输", "mouse_position": "本机鼠标定位", "mouse_lease": "键鼠授权续期",
     "screen_frame": "投屏帧发送", "screen_read": "投屏帧接收", "screen_active": "投屏状态",

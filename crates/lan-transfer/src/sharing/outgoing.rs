@@ -195,7 +195,7 @@ impl Sharing {
             result = file.commit() => result?,
         }
         if let Some(peer) = self.peers.lock().await.get_mut(&link) {
-            peer.record(true, name, Some(size), None);
+            peer.record(true, name, Some((size, id.to_owned())));
         }
         Ok(())
     }

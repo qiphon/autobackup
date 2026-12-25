@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LanPhoto from "./LanPhoto.vue";
 import { History, Clipboard, Download, Radio, Send } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
@@ -124,6 +125,7 @@ onUnmounted(() => clearInterval(timer));
       <p v-if="!records.length">成功接收的文件会显示在这里。</p>
       <ul v-else>
         <li v-for="record in records" :key="record.id">
+          <LanPhoto :name="record.name" :bytes="record.bytes" :source="record.id" compact />
           <div>
             <strong>{{ record.name }}</strong>
             <p>已接收 · {{ lanFileSize(record.bytes) }} · {{ new Date(record.received_at * 1000).toLocaleString() }}</p>
@@ -145,7 +147,7 @@ header p, section p { margin-top: 6px; }
 form { display: flex; flex-direction: column; gap: 10px; }
 
 .link-row, .history li { display: flex; align-items: center; gap: 10px; }
-.link-row input, .history li div { flex: 1; min-width: 0; }
+.link-row input, .history li > div { flex: 1; min-width: 0; }
 .history li { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
 @media (max-width: 700px) { .transfer-grid { grid-template-columns: minmax(0,1fr); } }
 </style>

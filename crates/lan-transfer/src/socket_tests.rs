@@ -83,6 +83,7 @@ async fn two_interfaces_pair_exchange_data_revoke_and_repair() {
     receiver.send_message(&back,"收到".into()).await.unwrap();
     assert!(sender.messages(&send).await[1].timestamp > 0);
     assert_eq!(sender.messages(&send).await[1].text,"收到");
+    assert!(sender.messages(&send).await.iter().all(|message| message.sent_id.is_none()));
     assert!(!receiver.messages(&back).await[0].mine);
     assert!(sender.messages("other").await.is_empty());
     assert!(sender.send_message(&send," ".into()).await.is_err());
@@ -210,14 +211,17 @@ async fn sharing_falls_back_when_the_routed_port_is_busy() {
 #[tokio::test]
 async fn browser_room_requires_code_and_scopes_files_to_this_session() {
     let fixture = Fixture::new();
-    let (session, _) = fixture.device(4).await;
+    let (session, device) = fixture.device(4).await;
     let sharing = session.sharing.as_ref().unwrap();
     let base = format!("http://{}", sharing.browser_address());
     let code = sharing.room.code.clone();
     let http = reqwest::Client::builder().no_proxy()
         .local_address(std::net::IpAddr::V4(Ipv4Addr::new(127, 77, 4, 2)))
         .timeout(Duration::from_secs(5)).build().unwrap();
-    let page = http.get(&base).send().await.unwrap().text().await.unwrap();
+    let response = http.get(&base).send().await.unwrap();
+    let policy = response.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.split(';').any(|rule| rule.trim() == "img-src blob:"));
+    let page = response.text().await.unwrap();
     assert!(page.contains("局域网互传") && !page.contains(&code));
     let cast = format!("{base}/room/cast");
     assert_eq!(http.post(&cast).send().await.unwrap().status(), 401);
@@ -250,6 +254,12 @@ async fn browser_room_requires_code_and_scopes_files_to_this_session() {
         .header("content-type", "application/x-www-form-urlencoded").body(format!("code={code}"));
     assert_eq!(download(&base, "wrong").send().await.unwrap().status(), 401);
     assert_eq!(download(&base, &code).send().await.unwrap().text().await.unwrap(), "contents");
+    let image = http.put(format!("{base}/room/upload/photo.gif"))
+        .header(key, code.as_str()).body(tests::GIF).send().await.unwrap();
+    assert_eq!(image.status(), 201);
+    let room = serde_json::to_value(sharing.room.list().await).unwrap();
+    let image_id = room[3]["file"]["id"].as_str().unwrap();
+    assert_eq!(image_preview(&fixture.0.join(device.name), image_id).await.unwrap(), tests::GIF);
     drop(session);
     let (next, _) = fixture.device(4).await;
     let active = next.sharing.as_ref().unwrap();
@@ -406,6 +416,8 @@ async fn paired_upload_streams_to_the_selected_device_and_requires_commit() {
     let received = receiver.messages(&back).await;
     assert_eq!((sent.len(), received.len()), (1, 1));
     assert!(sent[0].mine && !received[0].mine && sent[0].file_id.is_none());
+    assert_eq!(serde_json::to_value(&sent[0]).unwrap()["sent_id"], id);
+    assert!(serde_json::to_value(&received[0]).unwrap().get("sent_id").is_none());
     assert_eq!(received[0].text, name);
     assert_eq!(received[0].file_id.as_deref(), Some(records[0].id.as_str()));
     assert_eq!(sent[0].file_bytes, Some(size * 4));

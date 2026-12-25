@@ -19,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost; img-src 'self' http://127.0.0.1:* data: drive: http://drive.localhost https://drive.localhost; media-src http://127.0.0.1:*"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost; img-src 'self' blob: http://127.0.0.1:* data: drive: http://drive.localhost https://drive.localhost; media-src http://127.0.0.1:*"
     }
   },
   "bundle": {

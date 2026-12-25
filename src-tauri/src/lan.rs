@@ -72,6 +72,14 @@ pub async fn lan_send(app: AppHandle, link: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn lan_image_preview(app: AppHandle, id: String) -> Result<tauri::ipc::Response, String> {
+    autobackup_lan::image_preview(&directory(&app)?, &id)
+        .await
+        .map(tauri::ipc::Response::new)
+        .map_err(|_| "图片暂不可预览，请检查文件格式、大小和完整性。".into())
+}
+
+#[tauri::command]
 pub async fn lan_download(app: AppHandle, id: String) -> Result<String, String> {
     let (source, record) = autobackup_lan::received_file(&directory(&app)?, &id)
         .await

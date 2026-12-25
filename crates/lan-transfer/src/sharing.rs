@@ -984,6 +984,9 @@ pub struct Message {
     // Download IDs are assigned locally after the receiver has persisted a file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
+    // A local upload handle lets the sender find its own File, never a download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_bytes: Option<u64>,
 }
@@ -991,17 +994,17 @@ pub struct Message {
 impl Sharing {
     pub(super) async fn received_file(&self, grant: &str, record: crate::Record) {
         if let Some(peer) = self.peers.lock().await.values_mut().find(|peer| peer.grant == grant) {
-            peer.record(false, record.name, Some(record.bytes), Some(record.id));
+            peer.record(false, record.name, Some((record.bytes, record.id)));
         }
     }
 }
 
 impl Peer {
     fn append(&mut self, mine: bool, text: String) {
-        self.record(mine, text, None, None);
+        self.record(mine, text, None);
     }
 
-    fn record(&mut self, mine: bool, text: String, file_bytes: Option<u64>, file_id: Option<String>) {
+    fn record(&mut self, mine: bool, text: String, file: Option<(u64, String)>) {
         if self.history.len() >= 100 {
             self.history.pop_front();
         }
@@ -1009,7 +1012,9 @@ impl Peer {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        self.history.push_back(Message { mine, text, timestamp, file_id, file_bytes });
+        let (file_bytes, local_id) = file.unzip();
+        let (file_id, sent_id) = if mine { (None, local_id) } else { (local_id, None) };
+        self.history.push_back(Message { mine, text, timestamp, file_id, sent_id, file_bytes });
     }
 }
 

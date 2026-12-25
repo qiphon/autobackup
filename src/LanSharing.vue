@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import LanPhoto from "./LanPhoto.vue";
+import { useSentPhotos } from "./lanPhoto";
 import { Network, History, Globe, QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import InlineDetails from "./InlineDetails.vue";
@@ -21,7 +23,7 @@ type Connection = { name: string; link: string };
 type Snapshot = {
   browser_code?: string;
   browser_cast?: string;
-  browser_entries?: {sender:string; text:string; file?: {name:string; bytes:number} | null}[];
+  browser_entries?: {sender:string; text:string; file?: {id:string; name:string; bytes:number} | null}[];
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
   auto_paired?: Device[];
@@ -35,6 +37,12 @@ type Snapshot = {
 const props = withDefaults(defineProps<{ syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
 const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 const snapshot = ref<Snapshot | null>(null);
+const { photos, remember } = useSentPhotos();
+watch(() => snapshot.value?.browser_code, () => photos.clear());
+function published(id: string, file: File) {
+  remember(id, file);
+  void refresh().catch(() => {});
+}
 const name = ref("");
 const localIp = ref("");
 const device = ref<Device | null>(null);
@@ -454,10 +462,12 @@ onUnmounted(() => clearInterval(timer));
         <p>用电脑浏览器打开上方链接，点击页面顶部的「投屏到 AutoBackup」。如下载了投屏页，请打开它并选择画面。收到画面后点击「观看投屏」。</p>
         <p>浏览器访问码 <code>{{ snapshot.browser_code }}</code></p>
         <small>仅限可信内网，HTTP 未加密。持码者可查看最近 100 条消息和文件。关闭共享后访问码失效，已接收文件保留。</small>
-        <BrowserFiles :key="snapshot.browser_code" :code="snapshot.browser_code!" :disabled="busy" @published="refresh().catch(() => {})" />
+        <BrowserFiles :key="snapshot.browser_code" :code="snapshot.browser_code!" :disabled="busy" @published="published" />
         <button type="button" :disabled="busy" @click="browserRoom(false)">打开网页收发文件</button>
         <div class="room-feed">
-          <p v-for="(entry, i) in snapshot.browser_entries?.slice().reverse()" :key="i">
+          <p v-for="(entry, i) in snapshot.browser_entries?.slice().reverse()" :key="entry.file?.id ?? i">
+            <LanPhoto v-if="entry.file" :name="entry.file.name" :bytes="entry.file.bytes" compact
+              :source="entry.sender === 'AutoBackup' ? photos.get(entry.file.id) : entry.file.id" />
             <small>{{ entry.sender }}</small> {{ entry.file ? "文件 · " : "" }}{{ entry.text }}
           </p>
         </div>
