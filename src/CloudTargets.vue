@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
 import { onMounted, reactive, ref } from "vue";
 import { Cloud, Plus, Trash2 } from "@lucide/vue";
 import { invoke } from "./diagnostics";
@@ -52,8 +53,8 @@ onMounted(() => run("list"));
 </script>
 
 <template>
-  <section class="targets" aria-labelledby="targets-title">
-    <h3 id="targets-title"><Cloud :size="18" aria-hidden="true" />其他自动备份目标</h3>
+  <FeaturePanel class="targets" name="targets" label="其他自动备份目标" :icon="Cloud"
+    hint="添加和管理多个云盘账号" :note="entries.length + ' 个账号'" :pinned="!!device" collapsed>
     <small>每个启用的账号都会收到上方所选范围内的文件，包括已有文件。可能额外消耗移动流量。暂停或移除不会删除云端副本。</small>
     <div v-for="item in entries" :key="item.id" class="row">
       <label><input type="checkbox" :disabled="busy" :checked="item.enabled" @change="run('toggle', { id: item.id, enabled: !item.enabled })" />{{ item.label }}</label>
@@ -90,12 +91,12 @@ onMounted(() => run("list"));
       </fieldset>
     </form>
     <small role="status">{{ message }}</small>
-  </section>
+  </FeaturePanel>
 </template>
 
 <style scoped>
-.targets, fieldset, fieldset label { display: grid; gap: 10px; min-width: 0; }
-.targets { padding-block: 14px; border-block: 1px solid var(--border); }
+fieldset, fieldset label { display: grid; gap: 10px; min-width: 0; }
+
 h3, .row, .row label { display: flex; align-items: center; gap: 8px; margin: 0; }
 .row { flex-wrap: wrap; justify-content: space-between; }
 .row small { flex-basis: 100%; }

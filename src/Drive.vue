@@ -1,13 +1,24 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
+import { reasonFor } from "./operationLog";
+import { HardDrive, Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
+import FeaturePanel from "./FeaturePanel.vue";
 import { Channel } from "@tauri-apps/api/core";
 import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
+import { isPhoto } from "./photo";
+import PhotoPreview from "./PhotoPreview.vue";
+import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 
 type Entry = { id: string; name: string; folder: boolean; size: number };
+const props = defineProps<{ gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
+const emit = defineEmits<{ dismiss: [] }>();
+function dismiss() {
+  close();
+  if (props.gallery) emit("dismiss");
+}
 type Stream = { ticket: string; url: string; native_video?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
@@ -94,9 +105,27 @@ let disposed = false;
 
 function kind(file: Entry) {
   if (file.folder) return "folder";
-  if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) return "photo";
+  if (isPhoto(file.name)) return "photo";
   if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) return "audio";
   return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name.trimEnd()) ? "video" : "file";
+}
+const photos = computed(() => items.value.filter(file => kind(file) === "photo"));
+const photoIndex = computed(() => photos.value.findIndex(file => file.id === currentFile.value?.id));
+const nearbyPhotos = computed(() => {
+  const start = Math.max(0, Math.min(photoIndex.value - 2, photos.value.length - 5));
+  return photos.value.slice(start, start + 5);
+});
+function stepPhoto(delta: number) {
+  if (photoIndex.value < 0) return;
+  const target = photos.value[photoIndex.value + delta];
+  if (target) void open(target);
+}
+function photoKey(event: KeyboardEvent) {
+  if (photoIndex.value < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault();
+    stepPhoto(event.key === "ArrowLeft" ? -1 : 1);
+  }
 }
 function playable(file: Entry) {
   return kind(file) === "audio" || kind(file) === "video";
@@ -175,13 +204,14 @@ async function playNative() {
   }
 }
 function imageError(event: Event) {
-  record("drive_image", "error");
   const image = preview.value;
   if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
   if (image.url.startsWith("http://127.0.0.1:")) {
+    record("drive_image", "retry", { step:"loopback" });
     image.url = convertFileSrc(image.ticket, "drive");
     return;
   }
+  record("drive_image", "error", { step:"protocol" });
   fail("图片预览失败，请重试或下载原文件。");
 }
 
@@ -190,13 +220,16 @@ function mediaError(player: HTMLMediaElement | null) {
   if (!current || !player || media.value !== player || disposed || nativePlaying.value) return;
   const code = player.error?.code;
   if (code === 1) return; // User abort or a superseded resource.
+  const reason = code === 2 ? "network" : code === 3 ? "decode" : code === 4 ? "unsupported" : "unknown";
   if (!refreshed && code !== 3) {
+    record("media_player", "retry", { step:"load", reason });
     refreshed = true;
     if (player.currentTime > 0) resumeAt = player.currentTime;
     void open(current.file, true, true);
     return;
   }
   if (current.native_video) {
+    record("media_player", "error", { step:"decode", reason });
     ready();
     playbackNotice.value = "兼容播放失败，请重试或手动选择系统播放器。";
     return;
@@ -223,6 +256,9 @@ function close() {
 function fail(reason: string) {
   const file = currentFile.value;
   if (failure.value || !file) return;
+  if (kind(file) !== "photo") record("media_player", "error", {
+    step: buffering.value ? "buffer" : preview.value ? "decode" : "load", reason: reasonFor(reason)
+  });
   if (media.value?.currentTime) resumeAt = media.value.currentTime;
   close();
   pending.value = file;
@@ -233,6 +269,7 @@ function watchBuffer() {
   clearTimeout(timer);
   timer = setTimeout(() => {
     if (preview.value?.native_video) {
+      record("media_player", "paused", { step:"buffer", reason:"timeout" });
       ready();
       manualPlay.value = true;
       playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
@@ -319,7 +356,7 @@ async function open(file: Entry, retry = false, automatic = false) {
 }
 function back() {
   if (removal.value) { cancelDelete(); return true; }
-  if (currentFile.value) close();
+  if (currentFile.value) dismiss();
   else if (directory.value !== "/") {
     if (!loading.value) void load(directory.value.slice(0, directory.value.lastIndexOf("/")) || "/");
   } else return false;
@@ -329,35 +366,50 @@ defineExpose({ back });
 function setSpeed() {
   if (media.value) media.value.playbackRate = speed.value;
 }
-onMounted(() => load("/"));
+onMounted(() => {
+  if (!props.gallery) return void load("/");
+  directory.value = props.gallery.directory;
+  items.value = props.gallery.files.map(file => ({ ...file, folder: false }));
+  const first = photos.value.find(file => file.id === props.gallery?.id);
+  if (first) void open(first);
+  else emit("dismiss");
+});
 onUnmounted(() => { disposed = true; close(); });
 </script>
 
 <template>
   <section class="drive">
-    <div :inert="!!currentFile" class="listing">
-      <header>
-        <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
-          @click="back"><ArrowLeft :size="18"/></button>
-        <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
-        <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
-      </header>
-      <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
-      <article v-for="file in items" :key="file.id">
-        <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
-          <component :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
-          <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
-            {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
+    <FeaturePanel v-if="!gallery" :inert="!!currentFile" name="drive" label="百度网盘"
+      :icon="HardDrive" :note="items.length ? items.length + (more ? '+ 项' : ' 项') : ''"
+      :hint="directory === '/' ? '全部文件' : directory">
+      <div class="listing">
+        <header>
+          <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
+            @click="back"><ArrowLeft :size="18"/></button>
+          <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
+          <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
+        </header>
+        <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+        <button v-if="photos.length" class="secondary gallery" :disabled="loading" @click="open(photos[0])">
+          <Image :size="17" aria-hidden="true" />浏览图片 · {{ photos.length }} 张{{ more ? "（已加载）" : "" }}
         </button>
-        <button v-if="!file.folder" class="file-action" :disabled="!!saving"
-          :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
-        <button class="file-action remove" :disabled="loading || !!saving || deleting"
-          :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
-      </article>
-      <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
-    </div>
-    <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="close">
-      <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="close">关闭预览</button></header>
+        <article v-for="file in items" :key="file.id">
+          <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
+            <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
+            <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
+            <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
+              {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
+          </button>
+          <button v-if="!file.folder" class="file-action" :disabled="!!saving"
+            :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
+          <button class="file-action remove" :disabled="loading || !!saving || deleting"
+            :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
+        </article>
+        <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
+      </div>
+    </FeaturePanel>
+    <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="dismiss" @keydown="photoKey">
+      <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="dismiss">关闭预览</button></header>
       <div v-if="failure && pending" class="preview-error">
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
@@ -366,7 +418,8 @@ onUnmounted(() => { disposed = true; close(); });
         :title="'正在缓存视频 · ' + (cache.total ? Math.floor(cache.done * 100 / cache.total) : 0) + '%'"
         :detail="size(cache.done) + ' / ' + size(cache.total) + '，缓存完成后自动播放。关闭预览将清除缓存。'" />
       <MediaLoading v-else-if="!preview" class="preview-loading" title="正在获取网盘链接…" detail="正在准备预览，可随时关闭。" />
-      <img v-else-if="kind(preview.file) === 'photo'" :key="preview.url" :alt="preview.file.name" :src="preview.url" @error="imageError"/>
+      <PhotoPreview v-else-if="kind(preview.file) === 'photo'" :key="preview.url"
+        :name="preview.file.name" :url="preview.url" @error="imageError" @step="stepPhoto" />
       <MediaLoading v-else-if="nativePlaying" class="preview-loading" title="正在使用系统播放器…" />
       <ErikaVideo v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
         :start="resumeAt" @fallback="useCompatibilityPlayer" />
@@ -384,13 +437,26 @@ onUnmounted(() => { disposed = true; close(); });
       </template>
       <button v-if="cache?.start && !preview" class="primary" @click="cache.start()">边缓存边播放</button>
       <small v-if="cache && preview && !nativePlaying">后台缓存 {{ size(cache.done) }} / {{ size(cache.total) }}</small>
+      <div v-if="photoIndex >= 0 && photos.length > 1" class="photo-strip" role="group" aria-label="图片缩略图">
+        <button v-for="photo in nearbyPhotos" :key="photo.id" type="button" :aria-label="photo.name"
+          :aria-current="currentFile.id === photo.id ? 'true' : undefined"
+          @click="currentFile?.id !== photo.id && open(photo)">
+          <DriveThumbnail :directory="directory" :id="photo.id" />
+        </button>
+      </div>
+      <nav v-if="photoIndex >= 0 && photos.length > 1" class="photo-nav" aria-label="切换图片">
+        <button :disabled="photoIndex === 0" @click="stepPhoto(-1)">上一张</button>
+        <span aria-live="polite">{{ photoIndex + 1 }} / {{ photos.length }}</span>
+        <button :disabled="photoIndex === photos.length - 1" @click="stepPhoto(1)">下一张</button>
+      </nav>
       <footer v-if="!nativePlaying">
         <label v-if="preview && playable(preview.file)">倍速
           <select v-model.number="speed" aria-label="播放速度" @change="setSpeed">
             <option v-for="rate in [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]" :key="rate" :value="rate">{{ rate }}×</option>
           </select>
         </label>
-        <button :disabled="!!saving" @click="download(currentFile); close()">下载原文件</button>
+        <small v-if="gallery && message" role="status">{{ message }}</small>
+        <button :disabled="!!saving" @click="download(currentFile); if (!gallery) close()">下载原文件</button>
       </footer>
     </div>
     <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
@@ -432,7 +498,15 @@ small { display: block; font-weight: 400; margin-top: 4px; }
   background: var(--background); gap: 16px; overflow: auto;
 }
 audio { width: 100%; margin-block: auto; }
-video, img { width: 100%; object-fit: contain; min-height: 0; flex: 1; background: #09090b; border-radius: var(--radius); }
+.gallery { align-self: flex-start; }
+.photo-strip { display: flex; justify-content: center; gap: 6px; }
+.photo-strip button { flex: none; padding: 1px; border: 2px solid transparent; background: transparent; }
+.photo-strip button[aria-current] { border-color: var(--primary); }
+@media (max-height: 500px), (max-width: 320px) {
+  .photo-strip .thumbnail { width: 34px; height: 34px; }
+}
+.photo-nav { display: flex; justify-content: space-between; gap: 6px; align-items: center; flex-wrap: wrap; }
+video { width: 100%; object-fit: contain; min-height: 0; flex: 1; background: #09090b; border-radius: var(--radius); }
 footer { justify-content: space-between; flex-wrap: wrap; margin-top: auto; }
 footer button { margin-left: auto; }
 </style>

@@ -3,14 +3,119 @@ import UIKit
 import WebKit
 
 final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+    var onTools: ((BrowserViewController) -> Void)?
+    var dotSize = 58
+    var dotColor = "#105442"
+    private let positionKey = "browser.dot.position"
+    private var draggingDot = false
+    private let ring = CAShapeLayer()
+    private var loadingObservation: NSKeyValueObservation?
+
+    private var dotArea: CGRect {
+        let inset = exit.bounds.width / 2 + 16
+        return view.safeAreaLayoutGuide.layoutFrame.insetBy(dx: inset, dy: inset)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let area = dotArea
+        guard !draggingDot, !area.isEmpty else { return }
+        let saved = UserDefaults.standard.array(forKey: positionKey) as? [Double] ?? []
+        let ratios = saved.count == 2 ? saved : [1, 0.72]
+        exit.center = CGPoint(x: area.minX + area.width * CGFloat(min(1, max(0, ratios[0]))),
+                              y: area.minY + area.height * CGFloat(min(1, max(0, ratios[1]))))
+    }
+
+    @objc private func dragDot(_ gesture: UIPanGestureRecognizer) {
+        draggingDot = gesture.state == .began || gesture.state == .changed
+        exit.drag(gesture)
+        let area = dotArea
+        guard !area.isEmpty else { return }
+        exit.center = CGPoint(x: min(area.maxX, max(area.minX, exit.center.x)),
+                              y: min(area.maxY, max(area.minY, exit.center.y)))
+        if gesture.state == .ended {
+            UserDefaults.standard.set([Double((exit.center.x - area.minX) / area.width),
+                                       Double((exit.center.y - area.minY) / area.height)], forKey: positionKey)
+        }
+        if !draggingDot { view.setNeedsLayout() }
+    }
+
+    private func setLoading(_ active: Bool) {
+        exit.accessibilityLabel = active ? "浏览器操作，正在加载" : "浏览器操作"
+        ring.isHidden = !active
+        ring.removeAnimation(forKey: "spin")
+        guard active else { return }
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.toValue = Double.pi * 2
+        spin.duration = 0.9
+        spin.repeatCount = .infinity
+        ring.add(spin, forKey: "spin")
+    }
+
+    private var closed = false
+    func clearSession() {
+        guard !closed else { return }
+        closed = true
+        let channel = downloads
+        try? channel.send(["tools": "closed"])
+        loadingObservation = nil
+        web.navigationDelegate = nil
+        web.uiDelegate = nil
+        web.stopLoading()
+        web.configuration.userContentController.removeAllUserScripts()
+        let store = web.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        func report(_ state: String) {
+            try? channel.send(["tools": "cleanup", "step": "webkit", "state": state])
+        }
+        report("start")
+        let timeout = DispatchWorkItem { report("timedOut") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+        store.removeData(ofTypes: types, modifiedSince: Date.distantPast) {
+            store.fetchDataRecords(ofTypes: types) { records in
+                timeout.cancel()
+                report(records.isEmpty ? "verified" : "partial")
+            }
+        }
+    }
+
+    func styleDot() {
+        let side = CGFloat(min(max(dotSize, 44), 88))
+        exit.bounds.size = CGSize(width: side, height: side)
+        exit.layer.cornerRadius = side / 2
+        let rgb = UInt32(dotColor.dropFirst(), radix: 16) ?? 0x105442
+        let red = CGFloat(rgb >> 16) / 255
+        let green = CGFloat((rgb >> 8) & 255) / 255
+        let blue = CGFloat(rgb & 255) / 255
+        exit.backgroundColor = UIColor(red: red, green: green, blue: blue, alpha: 1)
+        exit.setTitleColor(red * 0.299 + green * 0.587 + blue * 0.114 > 0.57 ? .black : .white, for: .normal)
+        ring.frame = exit.bounds
+        ring.path = UIBezierPath(ovalIn: exit.bounds.insetBy(dx: 4, dy: 4)).cgPath
+        ring.fillColor = UIColor.clear.cgColor
+        ring.strokeColor = exit.titleColor(for: .normal)?.cgColor
+        ring.lineWidth = 2.5
+        ring.lineCap = .round
+        ring.strokeEnd = 0.73
+        viewIfLoaded?.setNeedsLayout()
+    }
     private let address: URL
     private let downloads: Channel
     private let web: WKWebView
 
-    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?) {
+    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?, githubArtifacts: String?, videoDefaults: String?) {
         self.address = address
         self.downloads = downloads
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
+        if let script = videoDefaults {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
+        if let script = githubArtifacts {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         if let script = desktopViewport {
             config.defaultWebpagePreferences.preferredContentMode = .desktop
             config.ignoresViewportScaleLimits = true
@@ -42,13 +147,14 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         exit.titleLabel?.font = .boldSystemFont(ofSize: 14)
         exit.accessibilityLabel = "浏览器操作"
         exit.backgroundColor = UIColor(red: 0.06, green: 0.33, blue: 0.26, alpha: 1)
-        exit.layer.cornerRadius = 29
+        styleDot()
         exit.addTarget(self, action: #selector(menu), for: .touchUpInside)
-        exit.addGestureRecognizer(UIPanGestureRecognizer(target: exit,
-            action: #selector(BrowserExitButton.drag(_:))))
-        exit.center = CGPoint(x: view.bounds.maxX - 48, y: view.bounds.maxY - 90)
-        exit.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin]
+        exit.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragDot(_:))))
+        exit.layer.addSublayer(ring)
         view.addSubview(exit)
+        loadingObservation = web.observe(\.isLoading, options: [.initial, .new]) { [weak self] page, _ in
+            self?.setLoading(page.isLoading)
+        }
         web.navigationDelegate = self
         web.uiDelegate = self
         web.load(URLRequest(url: address))
@@ -191,7 +297,19 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         if web.canGoBack { panel.addAction(UIAlertAction(title: "后退", style: .default) { _ in self.web.goBack() }) }
         if web.canGoForward { panel.addAction(UIAlertAction(title: "前进", style: .default) { _ in self.web.goForward() }) }
         panel.addAction(UIAlertAction(title: "刷新", style: .default) { _ in self.web.reload() })
-        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in self.dismiss(animated: true) })
+        panel.addAction(UIAlertAction(title: "全部功能与设置", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let current = self.web.url ?? self.address
+            let url = ["http", "https"].contains(current.scheme ?? "") ? current : self.address
+            self.onTools?(self)
+            self.dismiss(animated: true) {
+                try? self.downloads.send(["tools": "open", "url": url.absoluteString])
+            }
+        })
+        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in
+            self.clearSession()
+            self.dismiss(animated: true)
+        })
         panel.addAction(UIAlertAction(title: "收起", style: .cancel))
         present(panel, animated: true)
     }
@@ -199,7 +317,24 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let scheme = action.request.url?.scheme
+        if scheme?.lowercased() == "magnet", action.targetFrame?.isMainFrame != false,
+           let link = action.request.url?.absoluteString {
+            decisionHandler(.cancel)
+            clearSession()
+            dismiss(animated: true) {
+                try? self.downloads.send(["tools": "open", "url": link])
+            }
+            return
+        }
         guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel)
+            return
+        }
+        if scheme == "https", action.targetFrame?.isMainFrame == true,
+           action.navigationType == .linkActivated, action.request.httpMethod == "GET",
+           let url = action.request.url, url.host == "github.com" || url.host == "nightly.link",
+           url.fragment?.hasPrefix("ab-sha256=") == true {
+            enqueue(url, name: nil)
             decisionHandler(.cancel)
             return
         }
@@ -236,7 +371,8 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     private func enqueue(_ url: URL, name: String?) {
         guard let host = url.host?.lowercased() else { return }
-        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads, agent = web.customUserAgent] cookies in
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self, downloads, agent = web.customUserAgent] cookies in
+            guard self?.closed == false else { return }
             let path = url.path.isEmpty ? "/" : url.path
             let matching = cookies.filter { cookie in
                 let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))

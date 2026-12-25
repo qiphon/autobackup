@@ -1,9 +1,10 @@
-#[cfg(not(target_os = "ios"))]
+use tokio_util::io::ReaderStream;
 pub mod beacon;
 #[cfg(not(target_os = "ios"))]
 pub mod discovery;
 pub mod network;
 pub mod sharing;
+pub mod room;
 
 use axum::{
     Router,
@@ -28,7 +29,6 @@ use tokio::{
     sync::{Semaphore, watch},
     time::timeout,
 };
-use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
 
@@ -79,7 +79,15 @@ impl Session {
                 "LAN IPv4 required",
             ));
         }
-        let listener = TcpListener::bind((ip, 0)).await?;
+        // A predictable TCP port allows a narrow inter-VLAN firewall rule.
+        // Temporary upload links still use ephemeral ports.
+        let port = if name.is_some() { 45873 } else { 0 };
+        let listener = match TcpListener::bind((ip, port)).await {
+            Err(e) if port != 0 && e.kind() == io::ErrorKind::AddrInUse => {
+                TcpListener::bind((ip, 0)).await?
+            }
+            result => result?,
+        };
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
         let url = format!("http://{address}/{token}");
@@ -118,6 +126,16 @@ impl Drop for Session {
 
 fn receiver_routes(receiver: Receiver) -> Router {
     Router::new()
+        .route("/", get(room::page))
+        .route("/room/cast", post(room::cast_page).put(room::frame).layer(DefaultBodyLimit::max(800_000)))
+        .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
+        .route("/room/upload/{name}", put(room::upload))
+        .route("/room/download/{id}", post(room::download_file).layer(DefaultBodyLimit::max(256)))
+        .route("/pair/resume", post(sharing::resume_pair).layer(DefaultBodyLimit::max(2048)))
+        .route(
+            "/pair/request",
+            post(sharing::request_pair).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/pair",
             post(sharing::pair).layer(DefaultBodyLimit::max(2048)),
@@ -131,6 +149,23 @@ fn receiver_routes(receiver: Receiver) -> Router {
             post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
+        .route(
+            "/{token}/typing",
+            post(sharing::typing).layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/{token}/keyboard",
+            post(sharing::keyboard).layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/{token}/clips",
+            post(sharing::clips).layer(DefaultBodyLimit::max(65536 + 64)),
+        )
+        .route(
+            "/{token}/pointer",
+            post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
+        )
+        .route("/{token}/message", post(sharing::message).layer(DefaultBodyLimit::max(4128)))
         .route("/{token}/screen", get(sharing::screen))
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
@@ -140,7 +175,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
 pub fn lan_ip(ip: Ipv4Addr) -> bool {
     // Only the isolated Linux socket fixture opts in to its loopback aliases.
     #[cfg(all(test, target_os = "linux"))]
-    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 0, 2..=4]) {
+    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 2..=4, 2..=4]) {
         return true;
     }
     ip.is_private() || ip.is_link_local()
@@ -204,6 +239,14 @@ async fn receive(
     request: Request,
 ) -> Result<StatusCode, HttpError> {
     authorize_data(&receiver, &token).await?;
+    let record = save_upload(&receiver, name, request).await?;
+    if let Some(sharing) = &receiver.sharing {
+        sharing.received_file(&token, record).await;
+    }
+    Ok(StatusCode::CREATED)
+}
+
+async fn save_upload(receiver: &Receiver, name: String, request: Request) -> Result<Record, HttpError> {
     let _slot = receiver
         .slots
         .try_acquire()
@@ -234,11 +277,11 @@ async fn receive(
         .await
         .map_err(write_failed)?;
     fs::create_dir(&pending).await.map_err(write_failed)?;
-    let result = store(&receiver, &pending, &record, request.into_body()).await;
+    let result = store(receiver, &pending, &record, request.into_body()).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&pending).await;
     }
-    result.map(|()| StatusCode::CREATED)
+    result.map(|()| record)
 }
 
 fn safe_name(name: &str) -> Option<String> {
@@ -347,45 +390,16 @@ async fn load_record(directory: &Path, id: &str) -> io::Result<Record> {
     Ok(record)
 }
 
-/// Serve one file only on this device so its browser can export it to Downloads.
-pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
-    let record = load_record(&directory, &id).await?;
-    let path = directory.join(id).join("data");
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let token = Uuid::new_v4().simple().to_string();
-    let url = format!("http://{}/{token}", listener.local_addr()?);
-    let name: String = url::form_urlencoded::byte_serialize(record.name.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20");
-    let disposition = format!("attachment; filename*=UTF-8''{name}");
-    let app = Router::new().route(
-        &format!("/{token}"),
-        get(move || {
-            let path = path.clone();
-            let disposition = disposition.clone();
-            async move {
-                let file = fs::File::open(path).await.map_err(write_failed)?;
-                Ok::<_, HttpError>(
-                    (
-                        [
-                            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-                            (header::CONTENT_DISPOSITION, disposition),
-                            (header::CONTENT_LENGTH, record.bytes.to_string()),
-                            (header::CACHE_CONTROL, "no-store".to_owned()),
-                        ],
-                        Body::from_stream(ReaderStream::new(file)),
-                    )
-                        .into_response(),
-                )
-            }
-        }),
-    );
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(tokio::time::sleep(Duration::from_secs(120)))
-            .await;
-    });
-    Ok(url)
+/// Resolve only a complete, app-managed transfer, never a caller-supplied path.
+pub async fn received_file(directory: &Path, id: &str) -> io::Result<(PathBuf, Record)> {
+    let record = load_record(directory, id).await?;
+    let folder = directory.join(id);
+    let path = folder.join("data");
+    let meta = fs::symlink_metadata(&path).await?;
+    if !fs::symlink_metadata(folder).await?.is_dir() || !meta.is_file() || meta.len() != record.bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((path, record))
 }
 
 #[cfg(test)]
@@ -436,19 +450,12 @@ mod tests {
         assert!(records.iter().all(|record| record.name == "照片.png"));
         assert_ne!(records[0].id, records[1].id);
         let first = records.iter().find(|record| record.bytes == 5).unwrap();
-        let url =
-            Url::parse(&download(directory.clone(), first.id.clone()).await.unwrap()).unwrap();
-        assert_eq!(url.host_str(), Some("127.0.0.1"));
-        let response = http(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, url.port().unwrap())),
-            &format!(
-                "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                url.path()
-            ),
-        )
-        .await;
-        assert!(response.starts_with(b"HTTP/1.1 200"));
-        assert!(response.ends_with(b"first"));
+        let (path, saved) = received_file(&directory, &first.id).await.unwrap();
+        assert_eq!(saved.name, first.name);
+        assert_eq!(fs::read(&path).await.unwrap(), b"first");
+        assert!(received_file(&directory, "../data").await.is_err());
+        fs::write(&path, b"bad").await.unwrap();
+        assert!(received_file(&directory, &first.id).await.is_err());
         let _ = stop.send(true);
         let closed = http(
             address,

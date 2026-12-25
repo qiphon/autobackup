@@ -16,3 +16,8 @@ export function parsePairCode(code: string) {
   if (!match) throw "请扫描 AutoBackup 的设备配对二维码。";
   return { device: parseEndpoint(match[1]), pin: match[2] };
 }
+
+export function manualEndpoint(value: string) {
+  const address = value.trim();
+  return parseEndpoint(address.includes(":") ? address : address + ":45873");
+}

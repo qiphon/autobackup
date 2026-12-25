@@ -18,7 +18,7 @@ function setup() {
     }
     return true
   })
-  const invoke=createCommands(native,{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)})
+  const invoke=createCommands(native,{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)})
   async function login(){
     replies.push({device_code:'code',user_code:'USER'},{access_token:'TOKEN'})
     await invoke('baidu_start_device_auth',{appKey:'APP',secretKey:'SECRET'})
@@ -155,4 +155,105 @@ it('only deletes the exact listed file and invalidates the selection',async()=>{
   await invoke('drive_delete',item)
   expect(new URLSearchParams(requests.at(-1).body).get('filelist')).toBe('["/a.txt"]')
   await expect(invoke('drive_delete',item)).rejects.toBeTruthy()
+})
+
+it('loads only scoped signed thumbnails and keeps tokens out of the image request', async()=>{
+  const {invoke,login,replies,native}=setup()
+  await login()
+  const meta={fs_id:42,server_filename:'照片.jpg',isdir:0,path:'/a/照片.jpg'}
+  replies.push({list:[meta]})
+  await invoke('drive_list',{directory:'/a'})
+  const args={id:'42',directory:'/a'}
+  await expect(invoke('drive_thumbnail',{...args,directory:'/b'})).rejects.toBeTruthy()
+  for (const changes of [{path:'/a/other.jpg'},{fs_id:21},{isdir:1},{thumbs:{url1:'https://baidu.com.invalid/file'}}]) {
+    replies.push({list:[{...meta,thumbs:{url1:'https://pan.baidu.com/image'},...changes}]})
+    await expect(invoke('drive_thumbnail',args)).rejects.toBeTruthy()
+  }
+  const thumb={...meta,thumbs:{url1:'file:///test',url2:'http://thumb.baidupcs.com/a?s=1'}}
+  native.mockResolvedValueOnce(JSON.stringify({list:[thumb]})).mockResolvedValueOnce('/9j/')
+  const image=await invoke('drive_thumbnail',args)
+  expect(new Uint8Array(image)).toEqual(new Uint8Array([255,216,255]))
+  expect(native).toHaveBeenLastCalledWith('thumbnail',{url:'https://thumb.baidupcs.com/a?s=1'})
+  expect(native.mock.calls.filter(([k])=>k==='thumbnail')).toHaveLength(1)
+})
+
+it('backs up only public LAN device fields, styles and UA and restores validated preferences',async()=>{
+  const {login,invoke,native,replies}=setup()
+  await login()
+  const folder='Backup', browser={mode:'custom',custom:'Demo/1',color:'#115544',size:58}
+  const devices=[{name:'Mac',ip:'192.168.3.56'}]
+  await invoke('restore_lan_devices',{devices:[{...devices[0],pin:'private'}]})
+  await expect(invoke('restore_lan_devices',{devices:[{name:'bad',ip:'9.9.9.9'}]})).rejects.toBeTruthy()
+  replies.push({return_type:2})
+  await invoke('backup_configuration',{folder,browser,bookmarks:[]})
+  const config=JSON.parse(native.mock.calls.find(([k])=>k==='hash')[1].text)
+  expect(config.lan_devices).toEqual(devices)
+  expect(config.browser).toEqual(browser)
+  replies.push({list:[{fs_id:1,size:500,server_filename:'autobackup-config-'+uuid+'.json'}]})
+  await invoke('list_file_backups',{folder})
+  const data={list:[{dlink:'https://d.pcs.baidu.com/file'}]}
+  replies.push(data,config,data,{...config,browser:{...browser,size:400}})
+  expect(await invoke('read_cloud_config',{folder,id:'1'})).toMatchObject({browser,lan_devices:devices})
+  await expect(invoke('read_cloud_config',{folder,id:'1'})).rejects.toBeTruthy()
+  await invoke('forget_lan_device',{device:devices[0]})
+  expect((await invoke('lan_sharing_status')).known).toEqual([])
+})
+
+it('accepts only scoped browser rooms and forwards download controls by ID',async()=>{
+  const {invoke,native}=setup()
+  const link='http://192.168.1.101:45873/?code=aa12345678ab'
+  await invoke('lan_send',{link})
+  expect(native).toHaveBeenLastCalledWith('open',{url:link})
+  for(const invalid of [link+'&token=x',link+'#more',link.replace('192.168.1.101','example.org'),link.slice(0,-1)]) {
+    await expect(invoke('lan_send',{link:invalid})).rejects.toBeTruthy()
+  }
+  await invoke('open_browser',{address:'https://example.com',dotColor:'#abcd01',dotSize:56})
+  expect(native).toHaveBeenLastCalledWith('open',expect.objectContaining({color:'#abcd01',size:56}))
+  for (const [command,action] of [['cancel_browser_download','cancelDownload'],['retry_browser_download','retryDownload']]) {
+    await invoke(command,{id:'abc',url:'private'})
+    expect(native).toHaveBeenLastCalledWith(action,{id:'abc'})
+  }
+  native.mockResolvedValueOnce([{id:'abc',status:'saving'}])
+  expect(await invoke('browser_downloads')).toEqual([{id:'abc',status:'saving'}])
+})
+
+it('paginates bounded diagnostic labels and drops untrusted data',async()=>{
+  const {invoke}=setup()
+  for(let i=0;i<103;i++) await invoke('write_system_log',{event:'drive_list',state:'error',
+    details:{step:'list',reason:'network',trace:i,url:'private',line:'private'}})
+  await invoke('write_system_log',{event:'private',state:'ok'})
+  const [text,cursor]=await invoke('read_system_log')
+  expect(text).toContain('网盘目录 失败 查询列表 网络连接异常 trace=102')
+  expect(text).not.toContain('private')
+  expect(cursor).toBe(100)
+  const [earlier,end]=await invoke('read_system_log',{offset:cursor})
+  expect(earlier.split('\n')).toHaveLength(3)
+  expect(end).toBeNull()
+})
+
+it('labels private session cleanup, clears all log pages and preserves preferences',async()=>{
+  const {invoke,store}=setup()
+  store.set('backup.allowMobile','true')
+  for(let i=0;i<101;i++) await invoke('write_system_log',{event:'drive_list',state:'ok'})
+  await invoke('write_system_log',{event:'browser_cleanup',state:'verified',details:{subject:'cookies'}})
+  await invoke('write_system_log',{event:'browser_cleanup',state:'requested',details:{subject:'webStorage'}})
+  const [log]=await invoke('read_system_log')
+  expect(log).toContain('浏览器退出清理 Cookie（含 HttpOnly） 复查未发现残留')
+  expect(log).toContain('已提交清理请求，系统未提供完成回执')
+  await invoke('clear_system_log')
+  expect(await invoke('read_system_log')).toEqual(['',null])
+  expect(store.get('backup.allowMobile')).toBe('true')
+})
+
+it('opens a scanned room once and rejects public or unrelated QR codes', async()=>{
+  const {invoke,native}=setup()
+  const url='http://10.0.0.15:45873/?code=abcdef012345'
+  native.mockResolvedValueOnce(url)
+  await invoke('lan_scan_pair')
+  expect(native).toHaveBeenLastCalledWith('open',{url})
+  for(const bad of ['https://example.org',url.replace('10.0.0.15','1.1.1.1'),url+'&code=123',url.replace('?code=','')]){
+    native.mockResolvedValueOnce(bad)
+    await expect(invoke('lan_scan_pair')).rejects.toBeTruthy()
+  }
+  expect(native.mock.calls.filter(([action])=>action==='open')).toHaveLength(1)
 })

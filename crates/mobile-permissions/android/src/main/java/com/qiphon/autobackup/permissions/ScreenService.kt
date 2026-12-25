@@ -56,27 +56,42 @@ class ScreenService : Service() {
                 override fun onStop() { stopSelf() }
             }, Handler(Looper.getMainLooper()))
             val metrics = resources.displayMetrics
-            val scale = minOf(1.0, 960.0 / maxOf(metrics.widthPixels, metrics.heightPixels))
+            val edge = intent?.getIntExtra("edge", 1440) ?: 1440
+            val quality = when (edge) { 960 -> 65; 1920, 2560 -> 90; else -> 80 }
+            val scale = minOf(1.0, edge.toDouble() / maxOf(metrics.widthPixels, metrics.heightPixels))
             val width = (metrics.widthPixels * scale).toInt().coerceAtLeast(1)
             val height = (metrics.heightPixels * scale).toInt().coerceAtLeast(1)
             val images = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             reader = images
+            val bytes = ByteArrayOutputStream(64 * 1024)
             images.setOnImageAvailableListener({ source ->
                 if (closed) return@setOnImageAvailableListener
                 try {
                     source.acquireLatestImage()?.use { image ->
                         val now = SystemClock.elapsedRealtime()
-                        if (now - last < 135) return@use
+                        if (now - last < 64) return@use
                         last = now
                         val plane = image.planes[0]
                         val stride = plane.rowStride / plane.pixelStride
                         val raw = bitmap ?: Bitmap.createBitmap(stride, height, Bitmap.Config.ARGB_8888).also { bitmap = it }
                         raw.copyPixelsFromBuffer(plane.buffer)
                         val crop = if (stride == width) raw else Bitmap.createBitmap(raw, 0, 0, width, height)
-                        val bytes = ByteArrayOutputStream()
-                        crop.compress(Bitmap.CompressFormat.JPEG, 65, bytes)
+                        bytes.reset()
+                        crop.compress(Bitmap.CompressFormat.JPEG, quality, bytes)
+                        if (bytes.size() > 1_125_000) {
+                            bytes.reset()
+                            crop.compress(Bitmap.CompressFormat.JPEG, 45, bytes)
+                        }
+                        if (bytes.size() > 1_125_000) {
+                            bytes.reset()
+                            crop.compress(Bitmap.CompressFormat.JPEG, 20, bytes)
+                        }
+                        if (bytes.size() > 1_125_000) {
+                            bytes.reset()
+                            crop.compress(Bitmap.CompressFormat.JPEG, 9, bytes)
+                        }
                         if (crop !== raw) crop.recycle()
-                        if (!closed) latest = Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
+                        if (!closed && bytes.size() <= 1_125_000) latest = Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
                     }
                 } catch (_: Exception) { stopSelf() }
             }, handler)

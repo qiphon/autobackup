@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
+import { RefreshCw } from "@lucide/vue";
 import { invoke, record } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
-type Update = Progress & { tag: string; build: string; size: number };
+type Update = Progress & { name?: string; tag: string; build: string; size: number };
 const update = ref<Update>();
+const macUpdate = computed(() => update.value?.name?.endsWith(".app.zip"));
 const downloading = ref(false);
 const message = ref("");
 const received = ref(0);
@@ -56,7 +59,6 @@ async function poll() {
     const status = await invoke<Progress>("update_progress");
     if (current !== session || !update.value) return;
     if (!status?.phase || status.phase === "failed") {
-      record("update_progress", "error");
       message.value = status?.message || "下载任务已结束，请重新检查升级。";
       stop();
       return;
@@ -99,8 +101,18 @@ onUnmounted(() => {
 
 const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
-const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean }>();
+const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean; actionsChannel?: boolean }>();
 const checking = ref(false);
+const channelKey = "autobackup.update-channel";
+const savedChannel = localStorage.getItem(channelKey) ?? localStorage.getItem("autobackup.android.update-channel");
+const channel = ref(savedChannel === "actions" ? "actions" : "release");
+function changeChannel(event: Event) {
+  const selected = (event.target as HTMLSelectElement).value;
+  if (checking.value || downloading.value || resetting.value || finishing.value) return;
+  channel.value = selected;
+  localStorage.setItem(channelKey, selected);
+  void check();
+}
 const dismissed = ref(false);
 
 watch(() => props.expanded, async expanded => {
@@ -137,7 +149,9 @@ async function check() {
   update.value = undefined;
   message.value = "正在检查更新…";
   try {
-    update.value = await invoke<Update | undefined>("check_update");
+    update.value = channel.value === "actions"
+      ? await invoke<Update | undefined>("check_update", { actions: true })
+      : await invoke<Update | undefined>("check_update");
     resetNeeded.value = false;
     checkFailed.value = false;
     dismissed.value = false;
@@ -192,45 +206,58 @@ async function install() {
 
 <template>
   <aside v-if="expanded || (update && !dismissed)" id="update-settings" class="update" aria-live="polite">
-    <template v-if="expanded">
-      <strong>设置 · 软件更新</strong>
-      <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
-      <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
-      <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
-    </template>
-    <template v-if="update">
-      <strong>发现新版 {{ update.tag }}</strong>
-      <section v-if="downloading" class="download-progress">
-        <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
-        <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
-        <small v-if="route">下载线路 · {{ route }}</small>
-        <small v-if="active != null || rate">
-          {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
-          · {{ active == null ? '系统下载' : active + ' 路并发' }}
-          · 复用率 {{ (100 * reused / update.size).toFixed(1) }}%
-        </small>
-        <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
-        <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
-      </section>
-      <p v-else>{{ mb(update.size) }} MB · 下载并校验后将打开安装包。</p>
-    </template>
-    <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
-    <button v-if="background || resetNeeded || resetting || (expanded && info?.canReset && checkFailed)"
-      class="secondary" :disabled="checking || resetting || finishing" @click="resetUpdate">
-      {{ resetting ? "正在重置…" : "重置升级" }}
-    </button>
-    <div v-if="update && !downloading && !resetting">
-      <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
-      <button class="primary" :disabled="downloading || checking" @click="install">
-        {{ update.phase ? "重新检查升级" : "下载并升级" }}
+    <FeaturePanel name="updates" label="软件更新" :icon="RefreshCw" :bare="!expanded"
+      :pinned="!!update && !dismissed || downloading || resetting || finishing"
+      :note="info ? 'v' + info.version : ''" hint="升级通道与版本检查" collapsed>
+      <template v-if="expanded">
+        <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
+        <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
+        <template v-if="info?.actionsChannel && info.supported">
+          <label for="update-channel">升级通道</label>
+          <select id="update-channel" :value="channel"
+            :disabled="checking || downloading || resetting || finishing" @change="changeChannel">
+            <option value="release">Release（默认）</option>
+            <option value="actions">Actions（最新构建）</option>
+          </select>
+          <small>{{ channel === "actions"
+            ? "通过 nightly.link 下载当前分支的完整构建包，其他平台可能尚未通过测试。"
+            : "从 GitHub Release 下载已发布的安装包。" }}</small>
+        </template>
+        <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
+      </template>
+      <template v-if="update">
+        <strong>发现新版 {{ update.tag }}</strong>
+        <section v-if="downloading" class="download-progress">
+          <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
+          <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
+          <small v-if="route">下载线路 · {{ route }}</small>
+          <small v-if="active != null || rate">
+            {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
+            · {{ active == null ? '系统下载' : active + ' 路并发' }}
+            <template v-if="!update.tag.startsWith('Actions #')">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
+          </small>
+          <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
+          <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
+        </section>
+        <p v-else>{{ mb(update.size) }} MB · {{ macUpdate ? "校验通过后将自动安装并重启 AutoBackup，请先保存工作。" : "下载并校验后将打开安装包。" }}</p>
+      </template>
+      <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
+      <button v-if="background || resetNeeded || resetting || (expanded && info?.canReset && checkFailed)"
+        class="secondary" :disabled="checking || resetting || finishing" @click="resetUpdate">
+        {{ resetting ? "正在重置…" : "重置升级" }}
       </button>
-    </div>
+      <div v-if="update && !downloading && !resetting">
+        <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
+        <button class="primary" :disabled="downloading || checking" @click="install">
+          {{ update.phase ? "重新检查升级" : macUpdate ? "升级并重启" : "下载并升级" }}
+        </button>
+      </div>
+    </FeaturePanel>
   </aside>
 </template>
 
 <style scoped>
-.update { margin-bottom: 16px; gap: 12px; }
-.update > strong { font-size: 17px; }
+.update { margin-bottom: 14px; }
 .update div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
 .update .download-progress div { justify-content: space-between; font-variant-numeric: tabular-nums; }
 progress { margin-block: 10px; }

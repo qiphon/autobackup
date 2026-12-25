@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
+import { ArchiveRestore } from "@lucide/vue";
 import { ref, onMounted } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import { readScopes, type ProfileResult } from "./profileSettings";
 
 const props = defineProps<{ folder:string; canExport:boolean; pending:boolean; blocked:boolean }>();
@@ -52,8 +54,8 @@ async function transfer(action:"export"|"import"|"history", historyId?:string) {
 }
 </script>
 <template>
-  <section v-if="available" class="profile">
-    <h2>恢复历史备份</h2>
+  <FeaturePanel v-if="available" class="profile" name="profile" label="恢复历史备份"
+    :icon="ArchiveRestore" hint="导入、导出加密配置和本机历史" :note="history.length + ' 份'" collapsed>
     <p>读取本地 .abprofile 文件或选择下方历史记录。预览后确认恢复，无需先断开网盘。</p>
     <label for="profile-password">配置文件密码</label>
     <input id="profile-password" type="password" placeholder="导出时设置的密码，至少 10 个字符"
@@ -74,11 +76,10 @@ async function transfer(action:"export"|"import"|"history", historyId?:string) {
       <p v-if="includeLogin">持有文件和密码的人可能访问网盘。断开连接不会删除已导出的文件，令牌过期后需重新授权。</p>
       <button class="secondary" :disabled="pending || busy || blocked || password.length < 10" @click="transfer('export')">导出加密配置</button>
     </template>
-  </section>
+  </FeaturePanel>
 </template>
 
 <style scoped>
-.profile { margin-top: 16px; }
 .history-row, .login { display: flex; align-items: center; gap: 10px; }
 .history-row { border-top: 1px solid var(--border); padding-top: 12px; justify-content: space-between; flex-wrap: wrap; }
 </style>

@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
 
 /** Each part has its own file. A retry can resume from the last persisted byte.
- * UpdateDownload verifies the ordered stream against the release SHA-256 before installation. */
+ * UpdateDownload verifies the ordered stream against the GitHub SHA-256 before installation. */
 class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, params) {
     internal class Stats {
         @Volatile var routes: UpdateRoutes? = null
@@ -29,11 +29,13 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
     private fun request(source: String, first: Long, last: Long, size: Long, probe: Boolean = false): HttpsURLConnection {
         var url = URL(source)
         val originalHost = url.host
+        val artifact = ActionArchive.accepts(source)
         repeat(8) {
             require(url.protocol == "https" && url.userInfo == null)
             check(!isStopped && !Thread.currentThread().isInterrupted)
             require(url.host == originalHost || url.host == "github.com" ||
-                url.host.endsWith(".githubusercontent.com"))
+                url.host.endsWith(".githubusercontent.com") ||
+                (artifact && url.host.endsWith(".blob.core.windows.net")))
             val conn = url.openConnection() as HttpsURLConnection
             try {
                 conn.instanceFollowRedirects = false
@@ -63,12 +65,13 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
     override fun doWork(): Result {
         val url = inputData.getString("url") ?: return Result.failure()
         val size = inputData.getLong("size", 0)
-        if (size < 4 || !url.startsWith("https://github.com/qiphon/autobackup/releases/download/")) return Result.failure()
+        val artifact = ActionArchive.accepts(url)
+        if (size < 4 || (!artifact && !url.startsWith("https://github.com/qiphon/autobackup/releases/download/"))) return Result.failure()
         val dir = File(applicationContext.cacheDir, "updates/$id")
         dir.mkdirs()
         val installed = File(applicationContext.applicationInfo.sourceDir)
         val mirror = inputData.getString("mirror").orEmpty()
-        val spans = try {
+        val spans = if (artifact) listOf(ApkBlocks.Span(0, size, null)) else try {
             ApkBlocks.plan(url, size, installed, mirror)
         } catch (_: Exception) {
             listOf(ApkBlocks.Span(0, size, null))
@@ -82,7 +85,7 @@ class UpdateParts(context: Context, params: WorkerParameters) : Worker(context, 
         running[id] = stats
         val resolved = java.util.concurrent.ConcurrentHashMap<String, String>()
         return try {
-            val routes = if (reused == size) UpdateRoutes(url, emptyList()) else {
+            val routes = if (artifact || reused == size) UpdateRoutes(url, emptyList()) else {
                 UpdateRoutes.select(url, mirror) { source ->
                     val length = minOf(size, 65536L).toInt()
                     val conn = request(source, 0, length - 1L, size, probe = true)

@@ -15,9 +15,20 @@ pub async fn media_backup(app: tauri::AppHandle, folder: String, mode: Option<St
 
 fn run(input: &str) -> Option<Value> {
     let job: Value = serde_json::from_str(input).ok()?;
+    let result = execute(&job);
+    if result.is_none() {
+        // Only the private WorkManager entry point supplies this directory.
+        if let (Some(root), Some(op)) = (job["logRoot"].as_str(), job["op"].as_str()) {
+            crate::log_event::worker_failure(std::path::Path::new(root), op);
+        }
+    }
+    result
+}
+
+fn execute(job: &Value) -> Option<Value> {
     let directory = app_directory(job["folder"].as_str()?).ok()?;
     match job["op"].as_str()? {
-        "renew" | "plan" | "mirror" => crate::cloud_targets::worker(&job),
+        "renew" | "plan" | "mirror" => crate::cloud_targets::worker(job),
         "refresh" => {
             let mut record: SavedAuth = serde_json::from_str(job["record"].as_str()?).ok()?;
             let token = record.tokens.as_ref()?;

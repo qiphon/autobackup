@@ -22,29 +22,58 @@ jobs:
       run:
         working-directory: crates/baidu-netdisk
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Prepare Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
+      - name: Verify release staging and publishing
+        working-directory: .
+        run: python3 -m unittest discover -s tests -p 'test_release*.py'
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --manifest-path ../backup-storage/Cargo.toml
       - run: cargo test --locked --manifest-path ../lan-transfer/Cargo.toml
+
+  harmony-web:
+    if: github.ref == 'refs/heads/harmonyos' || github.base_ref == 'harmonyos'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: HARMONY_BUILD=1 npm run build -- --base ./ && node harmony/bundle.mjs
 
   android:
     if: github.ref != 'refs/heads/harmonyos'
     env:
+      # Both signed APK variants use Cargo dev. Keep debug signing and app IDs,
+      # but do not ship volatile DWARF, local symbols or incremental codegen.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "s"
+      CARGO_INCREMENTAL: "0"
       AUTOBACKUP_UPDATE_MIRROR: ${{ vars.AUTOBACKUP_UPDATE_MIRROR }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           cache: npm
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: 21
@@ -53,7 +82,7 @@ jobs:
             src-tauri/gen/android/**/*.gradle*
             crates/mobile-permissions/android/build.gradle.kts
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0 build-tools;37.0.0 ndk;27.2.12479018'
       - name: Prepare Android NDK and Rust
@@ -89,13 +118,13 @@ jobs:
             sleep "$((attempt * 30))"
           done
       - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: autobackup-android-arm64-debug
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: autobackup-android-arm64-debug-aab
           path: src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
@@ -110,7 +139,7 @@ jobs:
           sed -i "s/AutoBackup/AutoBackup Preview/g" src-tauri/gen/android/app/src/main/res/values/strings.xml
           npm run tauri android build -- --debug --apk --target aarch64
           bash .github/scripts/verify-android.sh com.qiphon.autobackup.preview
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: autobackup-android-arm64-preview
           path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
@@ -121,8 +150,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           cache: npm
@@ -138,52 +169,36 @@ jobs:
           app="$(find src-tauri/gen/apple -type d -path '*/arm64-sim/*.app' -prune -print -quit)"
           test -n "$app"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/autobackup-ios-arm64-simulator.zip"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: autobackup-ios-arm64-simulator
           path: ${{ runner.temp }}/autobackup-ios-arm64-simulator.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: autobackup-ios-arm64-unsigned-ipa
           path: src-tauri/gen/apple/**/*.ipa
           if-no-files-found: error
 
-  desktop:
+  linux:
     if: github.ref != 'refs/heads/harmonyos'
-    name: Desktop (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
+    name: Desktop (linux-x64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            rust-targets: x86_64-unknown-linux-gnu
-            bundles: deb,rpm,appimage
-            paths: |
-              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
-              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm
-              src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
-          - platform: windows-x64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            rust-targets: x86_64-pc-windows-msvc
-            bundles: msi,nsis
-            paths: |
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-          - platform: macos-universal
-            runner: macos-15
-            target: universal-apple-darwin
-            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
-            paths: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+    env:
+      PLATFORM: linux-x64
+      RUST_TARGETS: x86_64-unknown-linux-gnu
+      TAURI_BUILD_TARGET: x86_64-unknown-linux-gnu
+      TAURI_BUILD_BUNDLES: deb,rpm,appimage
+      ARTIFACT_PATHS: |
+        src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+        src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm
+        src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+    steps: &desktop-steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           cache: npm
@@ -193,8 +208,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
       - name: Prepare Rust targets
-        env:
-          RUST_TARGETS: ${{ matrix.rust-targets }}
         run: |
           rustup toolchain install stable --profile minimal --target "$RUST_TARGETS"
           rustup default stable
@@ -204,81 +217,151 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           npm test
+          node --test tests/config-backup.mjs
           python3 -m unittest discover -s tests
           npm run build
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --release --target x86_64-unknown-linux-gnu
       - name: Build desktop packages
         env:
-          TAURI_BUILD_TARGET: ${{ matrix.target }}
-          TAURI_BUILD_BUNDLES: ${{ matrix.bundles }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES"
+        run: |
+          set -eo pipefail
+          build=(npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES")
+          if [[ "$RUNNER_OS" != macOS || ",$TAURI_BUILD_BUNDLES," != *,dmg,* ]]; then
+            exec "${build[@]}"
+          fi
+          log=$(mktemp "$RUNNER_TEMP/dmg-build.XXXXXX")
+          trap 'rm -f "$log"' EXIT
+          for attempt in 1 2 3; do
+            if "${build[@]}" 2>&1 | tee "$log"; then
+              exit 0
+            else
+              result=$?
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Fq 'hdiutil: create failed - Resource busy' "$log"; then
+              exit "$result"
+            fi
+            echo "::warning::DMG device busy, retrying after $((attempt * 10)) seconds"
+            sleep "$((attempt * 10))"
+          done
         shell: bash
-      - uses: actions/upload-artifact@v6
-        with:
-          name: autobackup-${{ matrix.platform }}
-          path: ${{ matrix.paths }}
-          if-no-files-found: error
-
-  release:
-    name: Publish Release assets
-    if: github.ref != 'refs/heads/harmonyos' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [protocol, android, ios, desktop]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          pattern: autobackup-*
-          path: release-downloads
-      - name: Verify and stage all platform packages
-        run: python3 .github/scripts/stage-release.py release-downloads release-assets
-      - name: Publish verified files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA_256: ${{ secrets.SHA_256 }}
+      - name: Package and check macOS in-app update
+        if: runner.os == 'macOS'
+        shell: bash
         run: |
           set -euo pipefail
-          CERTIFICATE=$(bash .github/scripts/android-fingerprint.sh)
-          export CERTIFICATE
-          android_note="Android-SHA256=$CERTIFICATE"
-          version="$(jq -er .version src-tauri/tauri.conf.json)"
-          flags=()
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag="$GITHUB_REF_NAME"
-            [[ "$tag" == "v$version" || "$tag" == "v$version-"* ]] || {
-              echo "::error::Release tag must match app version $version"
+          cd src-tauri/target/universal-apple-darwin/release/bundle
+          test -d macos/AutoBackup.app || { echo "::error::Missing macOS application bundle"; exit 1; }
+          # The preview build uses --no-sign. Seal the complete bundle, including
+          # resources, so the installer can verify both slices after extraction.
+          app=macos/AutoBackup.app
+          if ! codesign --verify --deep --strict --all-architectures "$app" 2>/dev/null; then
+            if codesign -dv --verbose=4 "$app" 2>&1 | grep -E '^TeamIdentifier=[A-Z0-9]+$'; then
+              echo "::error::Refusing to replace an invalid team signature"
               exit 1
-            }
-            flags+=(--verify-tag)
-          else
-            tag="v${version}-preview.${GITHUB_RUN_NUMBER}"
-            flags+=(--target "$GITHUB_SHA")
-          fi
-          if [[ "$tag" == *-* ]]; then
-            flags+=(--prerelease)
-          fi
-          if ! gh release view "$tag" --json id >/dev/null 2>&1; then
-            gh release create "$tag" "${flags[@]}" --draft --title "AutoBackup $tag" \
-              --notes "$android_note Android debug APK/AAB; unsigned iOS IPA and iOS simulator ZIP; macOS, Windows and Linux installers. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          fi
-          python3 .github/scripts/stage-release.py --manifest release-assets "$tag" "$GITHUB_RUN_ID"
-          for file in release-assets/*; do
-            name="${file##*/}"
-            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx -- "$name" >/dev/null; then
-              gh release upload "$tag" "$file"
             fi
-          done
-          published="$(gh release view "$tag" --json assets --jq '.assets[].name' | sort)"
-          expected="$(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort)"
-          comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$published") > missing-assets.txt
-          test ! -s missing-assets.txt
-          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
-            gh release edit "$tag" --draft=false
+            codesign --force --sign - "$app"
           fi
-          gh release view "$tag" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
+          ditto -c -k --sequesterRsrc --keepParent macos/AutoBackup.app AutoBackup.app.zip
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          ditto -x -k AutoBackup.app.zip "$check"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' macos/AutoBackup.app/Contents/Info.plist)
+          codesign --verify --deep --strict --all-architectures "$check/AutoBackup.app"
+          test -x "$check/AutoBackup.app/Contents/MacOS/$binary"
+          cmp "macos/AutoBackup.app/Contents/MacOS/$binary" "$check/AutoBackup.app/Contents/MacOS/$binary"
+          # Run the real installer against a disposable copy. Stub only GUI launch.
+          export installed="$check/Installed.app"
+          mv "$check/AutoBackup.app" "$installed"
+          export marker="$check/launched"
+          open() {
+            [[ "$1" == -n && "$2" == "$installed" ]] && touch "$marker"
+          }
+          ( source "$GITHUB_WORKSPACE/src-tauri/src/macos-update.sh" "$PWD/AutoBackup.app.zip" "$installed/Contents/MacOS/$binary" 99999999 )
+          for i in {1..50}; do
+            [[ -f "$marker" ]] && break
+            sleep 0.1
+          done
+          test -f "$marker"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: autobackup-${{ env.PLATFORM }}
+          path: ${{ env.ARTIFACT_PATHS }}
+          if-no-files-found: error
+
+  windows:
+    if: github.ref != 'refs/heads/harmonyos'
+    name: Desktop (windows-x64)
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      PLATFORM: windows-x64
+      RUST_TARGETS: x86_64-pc-windows-msvc
+      TAURI_BUILD_TARGET: x86_64-pc-windows-msvc
+      TAURI_BUILD_BUNDLES: msi,nsis
+      ARTIFACT_PATHS: |
+        src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+        src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+    steps: *desktop-steps
+
+  macos:
+    if: github.ref != 'refs/heads/harmonyos'
+    name: Desktop (macos-universal)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      PLATFORM: macos-universal
+      RUST_TARGETS: aarch64-apple-darwin,x86_64-apple-darwin
+      TAURI_BUILD_TARGET: universal-apple-darwin
+      TAURI_BUILD_BUNDLES: app,dmg
+      ARTIFACT_PATHS: |
+        src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+        src-tauri/target/universal-apple-darwin/release/bundle/AutoBackup.app.zip
+    steps: *desktop-steps
+
+  publish-android:
+    needs: [protocol, android]
+    if: &publish-event github.ref != 'refs/heads/harmonyos' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      platform: android
+    secrets:
+      SHA_256: ${{ secrets.SHA_256 }}
+
+  publish-ios:
+    needs: [protocol, ios]
+    if: *publish-event
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      platform: ios
+
+  publish-linux:
+    needs: [protocol, linux]
+    if: *publish-event
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      platform: linux
+
+  publish-windows:
+    needs: [protocol, windows]
+    if: *publish-event
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      platform: windows
+
+  publish-macos:
+    needs: [protocol, macos]
+    if: *publish-event
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      platform: macos

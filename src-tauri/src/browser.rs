@@ -1,9 +1,13 @@
 use crate::browser_download::{allowed_url, download};
+use crate::log_event::browser_cleanup;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 use url::Url;
 use uuid::Uuid;
+
+#[cfg(not(mobile))]
+mod dot;
 
 #[derive(Clone)]
 struct DownloadRequest {
@@ -22,6 +26,8 @@ pub struct Download {
     received: u64,
     total: Option<u64>,
     #[serde(skip)]
+    seed: Option<Arc<tempfile::NamedTempFile>>,
+    #[serde(skip)]
     request: Option<Arc<DownloadRequest>>,
     #[serde(skip)]
     cancel: tokio::sync::watch::Sender<bool>,
@@ -29,9 +35,28 @@ pub struct Download {
 
 #[derive(Default)]
 pub struct BrowserDownloads {
+    #[cfg(not(mobile))]
+    dot_script: Arc<Mutex<String>>,
     records: Arc<Mutex<Vec<Download>>>,
     #[cfg(mobile)]
     channel: std::sync::OnceLock<tauri::ipc::Channel<serde_json::Value>>,
+}
+
+fn forget_retry_cookies(items: &mut [Download]) {
+    for task in items {
+        if let Some(request) = task.request.as_mut() {
+            // Don't interrupt a download already holding its own request.
+            Arc::make_mut(request).cookie = None;
+        }
+    }
+}
+
+fn browser_closed(app: &AppHandle, log_dir: Option<&std::path::Path>) {
+    use tauri::Emitter;
+    let result = app.state::<BrowserDownloads>().records.lock()
+        .map(|mut tasks| forget_retry_cookies(&mut tasks)).is_ok();
+    browser_cleanup(log_dir, "retryCookies", if result { "ok" } else { "error" });
+    let _ = app.emit_to("main", "browser-closed", ());
 }
 
 #[tauri::command]
@@ -51,6 +76,14 @@ pub fn cancel_browser_download(downloads: State<'_, BrowserDownloads>, id: Strin
         task.status = "cancelled";
     }
     Ok(())
+}
+
+pub(crate) fn seed(app: &AppHandle, id: &str) -> Result<Vec<u8>, String> {
+    let downloads = app.state::<BrowserDownloads>();
+    let file = downloads.records.lock().map_err(|_| "无法读取记录。")?.iter()
+        .find(|d| d.id == id && d.status == "saved").and_then(|d| d.seed.clone())
+        .ok_or("种子不可用或超过 4 MiB，请手动导入。")?;
+    std::fs::read(file.path()).map_err(|_| "读取种子失败。".into())
 }
 
 #[cfg(mobile)]
@@ -110,6 +143,7 @@ fn queue_download(
     user_agent: Option<String>,
 ) {
     let records = Arc::clone(&app.state::<BrowserDownloads>().records);
+    let name = crate::browser_download::archive_name(&url).or(name);
     let request = Arc::new(DownloadRequest { url: url.clone(), name: name.clone(), cookie, user_agent });
     let (cancel, signal) = tokio::sync::watch::channel(false);
     let id = Uuid::new_v4().to_string();
@@ -137,6 +171,7 @@ fn queue_download(
                 received: 0,
                 total: None,
                 cancel,
+                seed: None,
                 request: Some(request.clone()),
             },
         );
@@ -157,6 +192,9 @@ fn queue_download(
         #[cfg(mobile)]
         show_progress(app.clone(), id.clone());
         if at_capacity {
+            drop(items);
+            crate::log_event::DownloadTrace::new(crate::system_log::directory(&app).ok())
+                .log("error", "queue", Some("busy"));
             return;
         }
     }
@@ -206,6 +244,8 @@ fn start_transfer(
 ) {
     let records = Arc::clone(&app.state::<BrowserDownloads>().records);
     tauri::async_runtime::spawn(async move {
+        let trace = crate::log_event::DownloadTrace::new(crate::system_log::directory(&app).ok());
+        trace.log("start", "transfer", None);
         let tracking = records.clone();
         let key = id.clone();
         let report = move |bytes: u64, total: Option<u64>| {
@@ -218,29 +258,42 @@ fn start_transfer(
         };
         let saving = records.clone();
         let save_id = id.clone();
+        let save_trace = trace.clone();
         let begin_save = move || {
             let mut items = saving.lock().map_err(|_| "无法读取下载记录。")?;
             let task = items.iter_mut().find(|item| item.id == save_id && item.status == "downloading")
                 .ok_or("下载已中断。")?;
             task.status = "saving";
+            drop(items);
+            save_trace.log("start", "save", None);
             Ok::<(), &'static str>(())
         };
         let result = save_download(&app, request, report, signal, begin_save).await;
-        if let Ok(mut items) = records.lock() {
-            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
-                if item.status == "cancelled" { return; }
-                match result {
-                    Ok((name, location)) => {
-                        item.name = name;
-                        item.status = "saved";
-                        item.request = None;
-                        item.detail = location;
-                    }
-                    Err(error) => {
-                        item.status = "failed";
-                        item.detail = error;
-                    }
-                }
+        // Drop the records lock before touching the log file.
+        let mut items = match records.lock() {
+            Ok(items) => items,
+            Err(_) => return trace.log("error", "save", Some("busy")),
+        };
+        let Some(item) = items.iter_mut().find(|item| item.id == id && item.status != "cancelled") else {
+            drop(items);
+            return trace.log("cancel", "transfer", None);
+        };
+        match result {
+            Ok((name, location, seed)) => {
+                item.seed = seed;
+                item.name = name;
+                item.status = "saved";
+                item.request = None;
+                item.detail = location;
+                drop(items);
+                trace.log("ok", "save", None);
+            }
+            Err(error) => {
+                let saving = item.status == "saving";
+                item.status = "failed";
+                item.detail = error.clone();
+                drop(items);
+                trace.failed(saving, &error);
             }
         }
     });
@@ -252,7 +305,7 @@ async fn save_download(
     report: impl Fn(u64, Option<u64>) + Sync + Send + 'static,
     signal: tokio::sync::watch::Receiver<bool>,
     begin_save: impl FnOnce() -> Result<(), &'static str> + Send + 'static,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, Option<Arc<tempfile::NamedTempFile>>), String> {
     #[cfg(mobile)]
     let directory = app.path().app_cache_dir();
     #[cfg(not(mobile))]
@@ -263,8 +316,15 @@ async fn save_download(
         let DownloadRequest { url, name, cookie, user_agent } = (*request).clone();
         let (file, name) = download(url, name, cookie, user_agent, &directory, &report, signal)?;
         begin_save()?;
+        let seed = (name.to_ascii_lowercase().ends_with(".torrent")
+            && file.as_file().metadata().is_ok_and(|m| m.len() <= 4 * 1024 * 1024))
+            .then(|| {
+                let temp = tempfile::NamedTempFile::new_in(&directory).ok()?;
+                std::fs::copy(file.path(), temp.path()).ok()?;
+                Some(Arc::new(temp))
+            }).flatten();
         #[cfg(mobile)]
-        return Ok((file, name));
+        return Ok((file, name, seed));
         #[cfg(not(mobile))]
         {
             let mut file = file;
@@ -276,7 +336,7 @@ async fn save_download(
                 };
                 let path = directory.join(&candidate);
                 match file.persist_noclobber(&path) {
-                    Ok(_) => return Ok((candidate, path.display().to_string())),
+                    Ok(_) => return Ok((candidate, path.display().to_string(), seed)),
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         file = error.file
                     }
@@ -295,7 +355,7 @@ async fn save_download(
             location: String,
             name: Option<String>,
         }
-        let (file, name) = staged;
+        let (file, name, seed) = staged;
         let saved: Saved = tauri_plugin_autobackup_permissions::handle(app)
             .run_mobile_plugin_async(
                 "saveBrowserDownload",
@@ -303,10 +363,27 @@ async fn save_download(
             )
             .await
             .map_err(|_| "无法保存到系统下载目录。")?;
-        Ok((saved.name.unwrap_or(name), saved.location))
+        Ok((saved.name.unwrap_or(name), saved.location, seed))
     }
     #[cfg(not(mobile))]
     Ok(staged)
+}
+
+pub(crate) fn valid_dot(color: &str, size: u8) -> bool {
+    (44..=88).contains(&size) && color.len() == 7 && color.starts_with('#')
+        && color.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+}
+
+fn show_tools(app: &AppHandle, url: &Url) {
+    use tauri::Emitter;
+    if !allowed_url(url) && url.scheme() != "magnet" { return; }
+    let _ = app.emit_to("main", "browser-tools", url.as_str());
+    #[cfg(not(mobile))]
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+    }
 }
 
 #[tauri::command]
@@ -315,7 +392,14 @@ pub async fn open_browser(
     address: String,
     user_agent: Option<String>,
     desktop_mode: Option<bool>,
+    dot_color: Option<String>,
+    dot_size: Option<u8>,
+    resume: Option<bool>,
 ) -> Result<(), String> {
+    let color = dot_color.as_deref().unwrap_or("#105442");
+    let size = dot_size.unwrap_or(58);
+    let resume = resume.unwrap_or(false);
+    if !valid_dot(color, size) { return Err("小圆点设置无效。".into()); }
     if let Some(agent) = &user_agent
         && (agent.trim().is_empty() || agent.len() > 512
             || !agent.bytes().all(|b| (32..=126).contains(&b)))
@@ -336,7 +420,10 @@ pub async fn open_browser(
     {
         #[derive(serde::Deserialize)]
         struct Request {
-            url: String,
+            tools: Option<String>,
+            step: Option<String>,
+            state: Option<String>,
+            url: Option<String>,
             name: Option<String>,
             cookie: Option<String>,
             user_agent: Option<String>,
@@ -344,17 +431,26 @@ pub async fn open_browser(
         let downloads = app.state::<BrowserDownloads>();
         let channel = downloads.channel.get_or_init(|| {
             let handle = app.clone();
+            let log_dir = crate::system_log::directory(&app).ok();
             tauri::ipc::Channel::new(move |message| {
-                if let Ok(request) = message.deserialize::<Request>()
-                    && let Ok(url) = Url::parse(&request.url)
-                {
-                    queue_download(
-                        handle.clone(),
-                        url,
-                        request.name,
-                        request.cookie,
-                        request.user_agent,
-                    );
+                let Ok(request) = message.deserialize::<Request>() else { return Ok(()) };
+                match request.tools.as_deref() {
+                    Some("closed") => browser_closed(&handle, log_dir.as_deref()),
+                    Some("cleanup") => {
+                        if let (Some(step), Some(state)) = (request.step, request.state) {
+                            browser_cleanup(log_dir.as_deref(), &step, &state);
+                        }
+                    }
+                    action @ (None | Some("open")) => {
+                        if let Some(url) = request.url.as_deref().and_then(|s| Url::parse(s).ok()) {
+                            if action.is_some() {
+                                show_tools(&handle, &url);
+                            } else {
+                                queue_download(handle.clone(), url, request.name, request.cookie, request.user_agent);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(())
             })
@@ -363,7 +459,11 @@ pub async fn open_browser(
             .run_mobile_plugin_async(
                 "openBrowser",
                 serde_json::json!({
+                    "dotColor": color, "dotSize": size, "resume": resume,
                     "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
+                    "githubArtifacts": include_str!("github-artifacts.js"),
+                    "videoDefaults": include_str!("browser-video.js"),
+                    "remoteNavigation": include_str!("browser-remote.js"),
                     "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
                 }),
             )
@@ -383,22 +483,96 @@ pub async fn open_browser(
             Some(agent) => format!("browser-{:x}", Sha256::digest(agent.as_bytes())),
             None => "browser".to_owned(),
         };
+        let appearance = format!("window.dispatchEvent(new CustomEvent('autobackup-dot',{{detail:{{color:'{color}',size:{size}}}}}))");
+        let dot_script = app.state::<BrowserDownloads>().dot_script.clone();
+        *dot_script.lock().map_err(|_| "无法更新小圆点。")? = appearance.clone();
         if let Some(browser) = app.get_webview_window(&label) {
-            browser.navigate(url).map_err(|_| "无法打开网页。")?;
+            if !resume || browser.url().ok().as_ref() != Some(&url) {
+                browser.navigate(url).map_err(|_| "无法打开网页。")?;
+            }
+            let _ = browser.eval(&appearance);
             browser.set_focus().map_err(|_| "无法切换到浏览器。")?;
             return Ok(());
         }
         let owner = app.clone();
+        let archive_agent = user_agent.clone();
         let mut builder = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::External(url));
         if let Some(agent) = &user_agent {
             builder = builder.user_agent(agent);
         }
-        builder
+        let position_file = app.path().app_config_dir().map_err(|_| "无法读取浏览器配置。")?
+            .join("browser-dot.json");
+        let saved_position = position_file.clone();
+        let token = Uuid::new_v4().to_string();
+        #[cfg(target_os = "windows")]
+        {
+            // Keep even older WebView2 runtimes separate from the main app.
+            let root = app.path().app_cache_dir().map_err(|_| "无法创建浏览器缓存。")?;
+            builder = builder.data_directory(root.join(&label));
+        }
+        let browser = builder
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
-            .initialization_script(include_str!("browser_exit.js"))
+            .initialization_script_for_all_frames(include_str!("browser-video.js"))
+            .initialization_script(include_str!("browser_exit.js")
+                .replace("__DOT_POSITION__", &dot::position(&position_file))
+                .replace("__DOT_SESSION__", &token)
+                .replace("__DOT_COLOR__", color).replace("__DOT_SIZE__", &size.to_string()))
+            .on_page_load(move |window, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    let _ = window.eval("window.dispatchEvent(new Event('autobackup-loading'))");
+                    return;
+                }
+                let position = dot::position(&saved_position);
+                let _ = window.eval(format!("window.dispatchEvent(new CustomEvent('autobackup-loaded',{{detail:{position}}}))"));
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && payload.url().host_str() == Some("github.com") {
+                    let _ = window.eval(include_str!("github-artifacts.js"));
+                }
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && let Ok(script) = dot_script.lock() {
+                    let _ = window.eval(script.as_str());
+                }
+            })
             .on_navigation(move |url| {
+                if crate::browser_download::archive_name(url).is_some() {
+                    let app = owner.clone();
+                    let id = label.clone();
+                    let target = url.clone();
+                    let agent = archive_agent.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let Some(browser) = app.get_webview_window(&id) else { return };
+                        if !browser.url().is_ok_and(|page| page.scheme() == "https" && page.host_str() == Some("github.com")) {
+                            return;
+                        }
+                        let cookie = if target.host_str() == Some("github.com") {
+                            browser.cookies_for_url(target.clone()).ok().map(|cookies| {
+                                cookies.iter().map(|c| format!("{}={}", c.name(), c.value()))
+                                    .collect::<Vec<_>>().join("; ")
+                            }).filter(|value| !value.is_empty())
+                        } else { None };
+                        queue_download(app, target, None, cookie, agent);
+                    });
+                    return false;
+                }
+                if url.scheme() == "magnet" {
+                    let app = owner.clone();
+                    let link = url.clone();
+                    tauri::async_runtime::spawn(async move { show_tools(&app, &link); });
+                    return false;
+                }
+                if url.as_str() == "https://tools.autobackup.invalid/" {
+                    let handle = owner.clone();
+                    let id = label.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(browser) = handle.get_webview_window(&id)
+                            && let Ok(current) = browser.url() {
+                            show_tools(&handle, &current);
+                        }
+                    });
+                    return false;
+                }
                 if url.as_str() == "https://exit.autobackup.invalid/" {
                     if let Some(browser) = owner.get_webview_window(&label) {
                         tauri::async_runtime::spawn(async move {
@@ -409,7 +583,22 @@ pub async fn open_browser(
                 }
                 allowed_url(url)
             })
-            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_new_window({
+                let main = app.clone();
+                move |url, _| {
+                    if url.host_str() == Some("position.autobackup.invalid") {
+                        if dot::save(&position_file, &token, &url).is_err() {
+                            eprintln!("无法保存浏览器悬浮按钮位置。");
+                        }
+                        return NewWindowResponse::Deny;
+                    }
+                    if url.scheme() == "magnet" {
+                        let handle = main.clone();
+                        tauri::async_runtime::spawn(async move { show_tools(&handle, &url); });
+                    }
+                    NewWindowResponse::Deny
+                }
+            })
             .on_download(move |webview, event| {
                 let user_agent = user_agent.clone();
                 if let DownloadEvent::Requested { url, destination } = event {
@@ -439,6 +628,28 @@ pub async fn open_browser(
             })
             .build()
             .map_err(|_| "无法创建浏览器窗口。")?;
+        let owner = app.clone();
+        let browser_label = browser.label().to_owned();
+        let log_dir = crate::system_log::directory(&app).ok();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let requested = AtomicBool::new(false);
+        browser.on_window_event(move |event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
+                // Tauri dispatches a request without forwarding the platform's
+                // completion callback. Do not report this as a verified wipe.
+                let submitted = owner.get_webview_window(&browser_label)
+                    .is_some_and(|view| view.clear_all_browsing_data().is_ok());
+                requested.store(true, Ordering::Relaxed);
+                browser_cleanup(log_dir.as_deref(), "desktop", if submitted { "requested" } else { "error" });
+            }
+            tauri::WindowEvent::Destroyed => {
+                if !requested.load(Ordering::Relaxed) {
+                    browser_cleanup(log_dir.as_deref(), "desktop", "unconfirmed");
+                }
+                browser_closed(&owner, log_dir.as_deref());
+            }
+            _ => {}
+        });
     }
     Ok(())
 }
@@ -562,6 +773,7 @@ mod retry_tests {
             detail: "network error".into(),
             received: 42,
             total: Some(100),
+            seed: None,
             request: Some(Arc::new(DownloadRequest {
                 url: Url::parse("https://example.org/a.zip?token=private").unwrap(),
                 name: Some("a.zip".into()),
@@ -570,6 +782,17 @@ mod retry_tests {
             })),
             cancel: tokio::sync::watch::channel(true).0,
         }
+    }
+
+    #[test]
+    fn closing_the_browser_forgets_retry_cookies_without_cancelling_downloads() {
+        let mut tasks = [failed()];
+        let active = tasks[0].request.clone().unwrap();
+        forget_retry_cookies(&mut tasks);
+        let (_, retry, _) = prepare_retry(&mut tasks, "old").unwrap();
+        assert!(retry.cookie.is_none());
+        assert!(active.cookie.is_some());
+        assert_eq!(active.url, retry.url);
     }
 
     #[test]

@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
 import android.widget.*
@@ -72,7 +73,7 @@ class ProgressArgs {
     lateinit var notice: String
 }
 
-internal class BrowserMenu(private val host: Activity, private val web: WebView, private val browser: Dialog) {
+internal class BrowserMenu(private val host: Activity, private val web: WebView, private val browser: Dialog, private val args: BrowserArgs) {
     private val green = Color.parseColor("#105442")
     private fun dp(n: Int) = (n * host.resources.displayMetrics.density).toInt()
     private fun tile(color: Int, radius: Int) = GradientDrawable().apply {
@@ -88,6 +89,65 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
     private var panel: Dialog? = null
     private lateinit var button: Button
 
+    private var pausedForTools = false
+    private var confirming = false
+
+    fun navigate(url: String, initial: Boolean = false) {
+        val name = directDownloadName(url)
+        if (name == null) web.loadUrl(url) else confirmDownload(url, name, initial)
+    }
+
+    fun confirmDownload(url: String, name: String, initial: Boolean = false) {
+        if (confirming) return
+        confirming = true
+        android.app.AlertDialog.Builder(host)
+            .setTitle("下载文件")
+            .setMessage("${Uri.parse(url).host}\n$name")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("下载") { _, _ ->
+                enqueue(url, web.settings.userAgentString, name)
+            }
+            .setOnDismissListener {
+                confirming = false
+                if (initial) browser.dismiss()
+            }
+            .show()
+    }
+
+    fun enqueue(url: String, agent: String?, name: String) {
+        args.downloads.send(app.tauri.plugin.JSObject().apply {
+            put("url", url)
+            put("user_agent", args.userAgent ?: agent)
+            put("cookie", web.browserCookies(url))
+            put("name", name)
+        })
+        android.widget.Toast.makeText(host, "已加入应用下载列表", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    fun resumeIfPossible(next: BrowserArgs): Boolean {
+        if (!pausedForTools) return false
+        if (!next.resume || args.userAgent != next.userAgent || args.desktopViewport != next.desktopViewport) {
+            browser.dismiss()
+            return false
+        }
+        pausedForTools = false
+        style(next)
+        browser.show()
+        web.onResume()
+        return true
+    }
+    private fun style(options: BrowserArgs) {
+        val diameter = dp(options.dotSize.coerceIn(44, 88))
+        val tint = Color.parseColor(options.dotColor)
+        button.background = tile(tint, 48)
+        button.setTextColor(if (Color.red(tint)*299 + Color.green(tint)*587 + Color.blue(tint)*114 > 145000) Color.BLACK else Color.WHITE)
+        button.layoutParams = FrameLayout.LayoutParams(diameter, diameter)
+        button.post {
+            val parent = button.parent as? FrameLayout ?: return@post
+            button.x = button.x.coerceIn(0f, (parent.width - diameter).coerceAtLeast(0).toFloat())
+            button.y = button.y.coerceIn(0f, (parent.height - diameter).coerceAtLeast(0).toFloat())
+        }
+    }
     fun attach(control: Button) {
         button = control
         control.apply {
@@ -95,13 +155,41 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             contentDescription = "浏览器操作"
             setTextColor(Color.WHITE)
             textSize = 17f
-            background = tile(green, 32)
+
             setPadding(0, 0, 0, 0)
-            layoutParams = FrameLayout.LayoutParams(dp(58), dp(58))
+            style(args)
             elevation = dp(7).toFloat()
             setOnClickListener { show() }
         }
     }
+    private var remote = false
+    private fun menuKey(code: Int) = code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_MENU
+
+    fun enableRemote() {
+        remote = true
+        button.isFocusable = false
+        browser.setOnKeyListener { _, code, event ->
+            if (menuKey(code)) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) show()
+                return@setOnKeyListener true
+            }
+            if (panel != null || confirming || event.isCtrlPressed || event.isAltPressed) return@setOnKeyListener false
+            val script = args.remoteNavigation ?: return@setOnKeyListener false
+            val step = when (code) {
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> -1
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> 1
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_BUTTON_A -> 0
+                else -> return@setOnKeyListener false
+            }
+            if (event.action == KeyEvent.ACTION_DOWN && (step != 0 || event.repeatCount == 0)) {
+                web.requestFocus()
+                web.evaluateJavascript("$script($step)", null)
+            }
+            true
+        }
+    }
+
     private val scanner = (host as? ActivityResultRegistryOwner)?.activityResultRegistry
         ?.register("browser-qr-" + java.util.UUID.randomUUID(), ScanContract()) { result ->
             if (!browser.isShowing || result.contents == null) return@register
@@ -109,7 +197,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             if (url == null) {
                 Toast.makeText(host, "二维码中没有有效的 HTTP 或 HTTPS 网址", Toast.LENGTH_LONG).show()
             } else {
-                web.loadUrl(url)
+                navigate(url)
             }
         }
 
@@ -129,7 +217,21 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         }
     }
 
+    private var loading = false
+    private var summary = ""
+    fun setLoading(active: Boolean) {
+        if (loading == active) return
+        loading = active
+        button.foreground = if (active) LoadingRing(button) else null
+        describe()
+    }
+    private fun describe() {
+        button.contentDescription = listOf("浏览器操作", if (loading) "网页加载中" else "", summary)
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
     fun close() {
+        setLoading(false)
         scanner?.unregister()
         panel?.dismiss()
     }
@@ -137,7 +239,8 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
     fun update(data: ProgressArgs) {
         button.text = data.badge.ifEmpty { "•••" }
         button.textSize = if (data.badge.isEmpty()) 17f else 13f
-        button.contentDescription = "浏览器操作 " + data.summary
+        summary = data.summary
+        describe()
         status.text = listOf(data.summary, data.notice).filter { it.isNotEmpty() }.joinToString("\n")
         if (data.notice.isNotEmpty()) Toast.makeText(host, data.notice, Toast.LENGTH_SHORT).show()
     }
@@ -182,7 +285,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 address.error = "请输入有效的 HTTP 或 HTTPS 网址"
                 return
             }
-            web.loadUrl(uri.toString())
+            navigate(uri.toString())
             sheet.dismiss()
         }
         address.setOnEditorActionListener { _, action, _ ->
@@ -362,10 +465,31 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
             addView(action("我的书签") { showBookmarks() }, LinearLayout.LayoutParams(0, dp(48), 1f))
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        body.addView(action("全部功能与设置") {
+            sheet.dismiss()
+            args.downloads.send(app.tauri.plugin.JSObject().apply {
+                put("tools", "open")
+                put("url", web.url?.takeIf { it.startsWith("https://") || it.startsWith("http://") } ?: args.url)
+            })
+            pausedForTools = true
+            web.onPause()
+            browser.hide()
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8) })
         body.addView(action("退出浏览器", true) { sheet.dismiss(); browser.dismiss() },
             LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(12) })
         sheet.setContentView(ScrollView(host).apply { addView(body) })
-        sheet.setOnDismissListener { body.removeView(status); panel = null }
+        if (remote) {
+            sheet.setOnKeyListener { _, code, event ->
+                if (!menuKey(code)) return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) sheet.dismiss()
+                true
+            }
+        }
+        sheet.setOnDismissListener {
+            body.removeView(status)
+            panel = null
+            if (remote && browser.isShowing) web.requestFocus()
+        }
         sheet.setCanceledOnTouchOutside(true)
         sheet.window?.apply {
             setGravity(Gravity.BOTTOM)
@@ -376,4 +500,24 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         sheet.show()
         sheet.window?.setLayout(-1, -2)
     }
+}
+
+// Draw over the existing button, leaving both its touch target and download badge intact.
+private class LoadingRing(private val control: Button) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
+        strokeCap = android.graphics.Paint.Cap.ROUND
+    }
+    override fun draw(canvas: android.graphics.Canvas) {
+        val pad = bounds.width() * .075f
+        paint.strokeWidth = pad * .6f
+        paint.color = control.currentTextColor
+        canvas.drawArc(pad, pad, bounds.width() - pad, bounds.height() - pad,
+            (android.os.SystemClock.uptimeMillis() % 900) * .4f, 245f, false, paint)
+        control.postInvalidateOnAnimation()
+    }
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+    override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
+    @Deprecated("Deprecated in Android")
+    override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }

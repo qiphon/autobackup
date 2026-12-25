@@ -33,7 +33,7 @@ internal class UpdateDownload(private val context: Context) {
     val apk = File(context.cacheDir, "updates/verified.apk")
 
     fun enqueue(args: UpdateArgs) {
-        require(args.url.startsWith("https://github.com/qiphon/autobackup/releases/download/"))
+        require(ActionArchive.accepts(args.url) || args.url.startsWith("https://github.com/qiphon/autobackup/releases/download/"))
         require(args.digest.matches(Regex("[a-fA-F0-9]{64}")) && args.size > 0)
         if ((id >= 0 || workerId != null) && status().optString("phase") != "failed") return
         val request = OneTimeWorkRequest.Builder(UpdateParts::class.java)
@@ -58,7 +58,7 @@ internal class UpdateDownload(private val context: Context) {
             .setMimeType("application/octet-stream")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
         val task = manager.enqueue(request)
-        if (!prefs.edit().putLong("id", task).putLong("size", args.size)
+        if (!prefs.edit().putLong("id", task).putString("url", args.url).putLong("size", args.size)
                 .putString("tag", args.tag).putString("build", args.build)
                 .putString("digest", args.digest).commit()) {
             manager.remove(task)
@@ -177,7 +177,11 @@ internal class UpdateDownload(private val context: Context) {
             }
             val hash = digest.digest().joinToString("") { "%02x".format(it) }
             check(hash.equals(prefs.getString("digest", ""), ignoreCase = true))
-            check(temp.renameTo(apk))
+            if (ActionArchive.accepts(prefs.getString("url", "").orEmpty())) {
+                ActionArchive.unpack(temp, apk)
+            } else {
+                check(temp.renameTo(apk))
+            }
         } finally {
             temp.delete()
         }

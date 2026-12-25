@@ -15,6 +15,13 @@ function native(action, args = {}) {
   })
 }
 export const invoke = createCommands(native)
+globalThis.addEventListener('harmony-browser-cleanup', ({detail}) => {
+  if (!Array.isArray(detail)) return
+  const [cookies,webStorage] = detail
+  for (const [subject,state] of Object.entries({cookies,webStorage})) {
+    void invoke('write_system_log',{event:'browser_cleanup',state,details:{subject}}).catch(()=>{})
+  }
+})
 export const convertFileSrc = path => path
 
 // Tauri progress channels are unavailable on ArkWeb. Drive streams directly.

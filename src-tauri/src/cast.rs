@@ -17,11 +17,11 @@ struct Sender {
 #[derive(Default)]
 pub struct Cast(Mutex<Option<Sender>>);
 
-fn cipher(bytes: &[u8; 32]) -> LessSafeKey {
+pub(crate) fn cipher(bytes: &[u8; 32]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, bytes).expect("32-byte key"))
 }
 
-fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> {
+pub(crate) fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> {
     if frame.is_empty() || frame.len() > MAX { return Err("投屏画面大小异常。".into()); }
     let mut data = frame.into_bytes();
     let mut nonce = [0u8; 12];
@@ -32,7 +32,7 @@ fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn open(key: &LessSafeKey, data: &mut [u8]) -> Result<String, String> {
+pub(crate) fn open(key: &LessSafeKey, data: &mut [u8]) -> Result<String, String> {
     if !(29..=MAX+28).contains(&data.len()) { return Err("投屏数据无效。".into()); }
     let (body, nonce) = data.split_at_mut(data.len() - 12);
     let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| "投屏数据无效。")?;
@@ -61,7 +61,9 @@ pub async fn screen_active(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-pub async fn screen_start(app: AppHandle, link: String) -> Result<(), String> {
+pub async fn screen_start(app: AppHandle, link: String, edge: Option<u16>) -> Result<(), String> {
+    let edge = edge.unwrap_or(1440);
+    if !matches!(edge, 960 | 1440 | 1920 | 2560) { return Err("无效的投屏画质。".into()); }
     let sharing = shared(&app).await?;
     let key = cipher(&sharing.screen_key(&link).await?);
     let id = uuid::Uuid::new_v4();
@@ -73,7 +75,7 @@ pub async fn screen_start(app: AppHandle, link: String) -> Result<(), String> {
     }
     #[cfg(mobile)]
     {
-        if let Err(error) = crate::lan_sharing::native::<serde_json::Value>(&app, "screenStart", ()).await {
+        if let Err(error) = crate::lan_sharing::native::<serde_json::Value>(&app, "screenStart", serde_json::json!({ "edge": edge })).await {
             stop(&app).await;
             return Err(format!("未能开始投屏，请确认系统录屏授权。{error}"));
         }
@@ -84,9 +86,11 @@ pub async fn screen_start(app: AppHandle, link: String) -> Result<(), String> {
 
 #[cfg(mobile)]
 async fn pump(app: AppHandle, id: uuid::Uuid) {
-    let mut waiting = 0;
+    let mut last_frame = std::time::Instant::now();
+    let mut next = tokio::time::Instant::now();
     loop {
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep_until(next).await;
+        next = tokio::time::Instant::now() + Duration::from_millis(67);
         let frame = crate::lan_sharing::native::<serde_json::Value>(&app, "screenFrame", ()).await;
         let state = app.state::<Cast>();
         let slot = state.0.lock().await;
@@ -94,12 +98,11 @@ async fn pump(app: AppHandle, id: uuid::Uuid) {
         let Ok(frame) = frame else { break };
         if frame["ended"] == true { break; }
         if let Some(value) = frame["jpeg"].as_str().filter(|v| !v.is_empty()) {
-            waiting = 0;
+            last_frame = std::time::Instant::now();
             let Ok(bytes) = seal(&sender.key, value.into()) else { break };
             sender.sharing.publish_screen(sender.link.clone(), bytes).await;
-        } else {
-            waiting += 1;
-            if waiting > 70 { break; }
+        } else if last_frame.elapsed() >= Duration::from_secs(10) {
+            break;
         }
     }
     stop(&app).await;
@@ -147,3 +150,89 @@ mod tests {
 
 #[tauri::command]
 pub fn screen_platform() -> &'static str { std::env::consts::OS }
+
+// Each peer owns one opaque window label. Never expose connection URLs in labels.
+#[cfg(desktop)]
+#[derive(Default)]
+pub struct Viewer(Mutex<std::collections::HashMap<String, String>>);
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn open_cast_window(
+    window: tauri::WebviewWindow,
+    viewer: tauri::State<'_, Viewer>,
+    link: String,
+    close: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请从主窗口打开投屏。".into());
+    }
+    let mut windows = viewer.0.lock().await;
+    let app = window.app_handle();
+    let existing = windows.get(&link).and_then(|label| app.get_webview_window(label));
+    if close {
+        if let Some(existing) = existing {
+            existing.close().map_err(|e| e.to_string())?;
+        }
+        windows.remove(&link);
+    } else if let Some(existing) = existing {
+        existing.unminimize().map_err(|e| e.to_string())?;
+        existing.set_focus().map_err(|e| e.to_string())?;
+    } else {
+        let (name, mut session) = shared(app).await?.watch_connection(&link).await
+            .ok_or("设备已断开。")?;
+        let label = format!("cast-viewer-{}", uuid::Uuid::new_v4());
+        let child = tauri::WebviewWindowBuilder::new(app, label.clone(), tauri::WebviewUrl::App("index.html".into()))
+            .title(name)
+            .inner_size(960.0, 640.0)
+            .min_inner_size(360.0, 300.0)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let (closed, mut destroyed) = tokio::sync::watch::channel(());
+        child.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = closed.send(());
+            }
+        });
+        windows.insert(link, label.clone());
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = session.changed() => {
+                    if let Some(view) = handle.get_webview_window(&label) {
+                        let _ = view.destroy();
+                    }
+                }
+                _ = destroyed.changed() => {}
+            }
+            let state = handle.state::<Viewer>();
+            state.0.lock().await.retain(|_, current| *current != label);
+        });
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn cast_window_peers(
+    window: tauri::WebviewWindow,
+    viewer: tauri::State<'_, Viewer>,
+) -> Result<(Vec<autobackup_lan::sharing::Connection>, Vec<String>), String> {
+    let link = {
+        let mut windows = viewer.0.lock().await;
+        if window.label() == "main" {
+            windows.retain(|_, label| window.app_handle().get_webview_window(label).is_some());
+            return Ok((Vec::new(), windows.keys().cloned().collect()));
+        }
+        windows.iter().find_map(|(link, label)| {
+            (label.as_str() == window.label()).then(|| link.clone())
+        }).ok_or("未找到对应的投屏窗口。")?
+    };
+    let mut peers = match shared(window.app_handle()).await {
+        Ok(sharing) => sharing.connections().await,
+        Err(_) => Vec::new(),
+    };
+    peers.retain(|peer| peer.link == link);
+    if peers.is_empty() { let _ = window.destroy(); }
+    Ok((peers, vec![link]))
+}

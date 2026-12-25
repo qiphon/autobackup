@@ -12,7 +12,8 @@ it("keeps credentials out of account rows and pauses only the selected target", 
     .mockResolvedValueOnce({items:[{...entry,enabled:false}]}).mockResolvedValueOnce({items:[]});
   const view = mount(CloudTargets,{props:{folder:"AutoBackup"}});
   await flushPromises();
-  await view.get("button").trigger("click");
+  await view.get(".panel-heading").trigger("click");
+  await view.get(".panel-content > button.secondary").trigger("click");
   const inputs = view.findAll("input");
   const values = ["NAS","https://host/dav/","user","test-password","/photos"];
   for (const [i, input] of inputs.entries()) await input.setValue(values[i]);
@@ -34,7 +35,8 @@ it("uses the app folder for another Baidu account and clears the previous passwo
   invoke.mockResolvedValueOnce({items:[]}).mockResolvedValueOnce({pin:"ABC",code:"private-code"});
   const view = mount(CloudTargets,{props:{folder:"AutoBackup"}});
   await flushPromises();
-  await view.get("button").trigger("click");
+  await view.get(".panel-heading").trigger("click");
+  await view.get(".panel-content > button.secondary").trigger("click");
   await view.get("input[type=password]").setValue("unused");
   await view.get("select").setValue("baidu");
   expect(view.get('input[pattern="/.*"]').element.value).toBe("/apps/AutoBackup");

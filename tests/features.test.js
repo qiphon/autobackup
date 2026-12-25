@@ -25,6 +25,7 @@ beforeEach(() => {
     baidu_auth_status: idle,
     backup_permissions: null, supports_file_backup: true,
     check_update: null, browser_downloads: [], lan_status: null, lan_history: [],
+    lan_messages: [],
     lan_sharing_status: { enabled: false, devices: [], connections: [], clipboard: null },
     list_file_backups: { files: [], has_more: false },
     backup_configuration: "/apps/AutoBackup/config.json",
@@ -96,7 +97,7 @@ it.each([true, false])("新旧凭据均通过设备码连接，旧回调设置 %
   expect(invoke).toHaveBeenCalledWith("baidu_start_device_auth",
     { appKey: "demo", secretKey: legacy ? "" : "secret" });
   expect(invoke.mock.calls.filter(([cmd]) => cmd === "backup_configuration"))
-    .toEqual([["backup_configuration", { folder: "AutoBackup" }]]);
+    .toEqual([["backup_configuration", { folder: "AutoBackup", bookmarks: [] }]]);
   expect(view.text()).toContain("配置已备份");
 });
 
@@ -239,7 +240,7 @@ it("默认用户名可在共享关闭时单独保存，并触发网盘配置备�
   responses.restore_cloud_name = ({ name }) => { responses.lan_sharing_status.name = name; };
   await click(view, "保存用户名");
   expect(invoke).toHaveBeenCalledWith("restore_cloud_name", { name: "工作手机" });
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", bookmarks: [] });
   expect(invoke.mock.calls.some(([cmd]) => cmd === "lan_sharing_start")).toBe(false);
   expect(view.get("#lan-name").element.value).toBe("工作手机");
   expect(view.text()).toContain("配置已备份到百度网盘");
@@ -287,7 +288,7 @@ it("局域网保存用户名、发现设备并配对", async () => {
 it("向指定设备分享图片、文件和剪贴板，关闭共享", async () => {
   Object.assign(responses.lan_sharing_status, { enabled: true, connections: [peer] });
   const view = await render(Sharing);
-  await click(view, "选择");
+  await click(view, "聊天与共享");
   for (const images of [true, false]) {
     await click(view, images ? "共享图片" : "共享文件");
     expect(invoke).toHaveBeenCalledWith("lan_sharing_files", { link: peer.link, images });
@@ -332,7 +333,7 @@ it("配置上传失败后可修改目录重试", async () => {
   await view.get("#connected-backup-folder").setValue("demo");
   await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
   await flushPromises();
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "demo" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "demo", bookmarks: [] });
   expect(view.text()).toContain("/apps/demo/config.json");
 });
 
@@ -832,12 +833,14 @@ it("新书签读取网页标题，支持按名称过滤", async () => {
   expect(view.find(".bookmark").exists()).toBe(false);
 });
 
-it("明确勾选后才将书签写入网盘配置", async () => {
+it("无需勾选即可将分类书签写入网盘配置", async () => {
   responses.baidu_auth_status = connected;
-  responses.browser_bookmarks = [{url:"https://example.org/", title:"文档"}];
+  responses.browser_bookmarks = [{url:"https://example.org/", title:"文档", category:"工作"}];
   const view = await render(App);
   await click(view,"设置");
-  await view.get("#include-bookmarks").setValue(true);
+  expect(view.find("#include-bookmarks").exists()).toBe(false);
+  expect(view.text()).toContain("全部书签的名称、分类和网址");
+  invoke.mockClear();
   await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
   await flushPromises();
   expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder:"AutoBackup", bookmarks:responses.browser_bookmarks});
@@ -1384,7 +1387,8 @@ it("可同时观看两台设备并向其中一台投屏，独立关闭且离开�
     "data:image/jpeg;base64,YQ==", "data:image/jpeg;base64,Yg=="
   ]);
   await click(view, "向对方投屏");
-  expect(invoke).toHaveBeenCalledWith("screen_start", { link: peer.link });
+  expect(view.get("select").element.value).toBe("1440");
+  expect(invoke).toHaveBeenCalledWith("screen_start", { link: peer.link, edge: 1440 });
   expect(view.findAll("figure")).toHaveLength(2);
   await click(view, "停止观看");
   expect(view.get("figure").text()).toContain("手机");
@@ -1514,7 +1518,7 @@ it("短暂掉线显示重连，单独断开不关闭其他设备", async () => {
   responses.lan_sharing_disconnect = () => { responses.lan_sharing_status.connections = [other]; };
   const view = await render(Sharing);
   expect(view.text()).toContain("正在重连");
-  await click(view,"选择");
+  await click(view, "聊天与共享");
   await click(view,"断开");
   expect(invoke).toHaveBeenCalledWith("lan_sharing_disconnect",{link:peer.link});
   expect(view.text()).toContain("平板");
@@ -1571,17 +1575,60 @@ it("设置按需打开本机日志，支持翻页、刷新和关闭", async () =
   expect(view.find("#system-log").exists()).toBe(false);
 });
 
-it("诊断日志只记录操作和状态，跳过轮询，不传递配对码或错误详情", async () => {
+it("一键清除同时清空日志内容和旧页游标，不阻止读取新日志", async () => {
+  const view = await render(App);
+  await click(view, "设置");
+  responses.read_system_log = ["3 原记录\n", 20];
+  await click(view, "打开系统日志");
+  let finish;
+  responses.clear_system_log = () => new Promise(resolve => { finish = resolve; });
+  await click(view, "一键清除日志");
+  expect(view.get(".clear-logs").element.disabled).toBe(true);
+  expect(view.get("#system-log pre").text()).toContain("原记录");
+  expect(view.findAll("#system-log button").every(b => b.element.disabled)).toBe(true);
+  finish();
+  await flushPromises();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "clear_system_log")).toHaveLength(1);
+  expect(view.get("#system-log pre").text()).toBe("");
+  expect(view.get("#system-log").text()).toContain("已清除全部系统日志");
+  expect(view.get("#system-log").text()).not.toContain("查看更早日志");
+  responses.read_system_log = ["5 浏览器退出清理 · Cookie\n", null];
+  await click(view, "刷新日志");
+  expect(view.get("#system-log pre").text()).toContain("浏览器退出清理");
+  expect(view.get("#system-log").text()).not.toContain("已清除全部系统日志");
+});
+
+it("清除失败时保留内容与翻页功能，隐藏原始错误", async () => {
+  const view = await render(App);
+  await click(view, "设置");
+  responses.read_system_log = ["3 原记录\n", 20];
+  responses.clear_system_log = () => Promise.reject("private path");
+  await click(view, "打开系统日志");
+  await click(view, "一键清除日志");
+  const panel = view.get("#system-log");
+  expect(panel.text()).toContain("未能清除全部日志");
+  expect(panel.text()).toContain("原记录");
+  expect(panel.text()).toContain("查看更早日志");
+  expect(panel.text()).not.toContain("private path");
+  expect(panel.get(".clear-logs").element.disabled).toBe(false);
+});
+
+it("诊断日志关联配对阶段、耗时和状态，跳过正常轮询，不传递配对码或原始错误", async () => {
   const { invoke: traced } = await import("../src/diagnostics");
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   try {
     responses.lan_sharing_connect = () => Promise.reject("secret URL");
     await expect(traced("lan_sharing_connect", {pin:"private"})).rejects.toBe("secret URL");
     await traced("lan_sharing_status");
-    expect(invoke.mock.calls.filter(([cmd]) => cmd === "write_system_log")).toEqual([
-      ["write_system_log", {event:"lan_sharing_connect", state:"start"}],
-      ["write_system_log", {event:"lan_sharing_connect", state:"error"}],
+    const calls = invoke.mock.calls.filter(([cmd]) => cmd === "write_system_log");
+    const trace = calls[0][1].details.trace;
+    expect(trace).toEqual(expect.any(Number));
+    expect(calls).toEqual([
+      ["write_system_log", {event:"lan_sharing_connect", state:"start", details:{trace, step:"pin"}}],
+      ["write_system_log", {event:"lan_sharing_connect", state:"error",
+        details:{trace, step:"pin", reason:"unknown", elapsedMs:expect.any(Number)}}],
     ]);
+    expect(JSON.stringify(calls)).not.toMatch(/private|secret URL/);
   } finally { vi.unstubAllGlobals(); }
 });
 
@@ -1742,7 +1789,7 @@ it("设置首页后独立备份，重新进入浏览器使用保存的网址，�
   await view.get("#browser-address").setValue("example.org/start?q=1");
   await click(view, "设为首页");
   const homepage = "https://example.org/start?q=1";
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", bookmarks: [], homepage });
   await click(view, "局域网互传");
   await click(view, "浏览器");
   expect(invoke).toHaveBeenCalledWith("open_browser", { address: homepage });
@@ -1750,7 +1797,7 @@ it("设置首页后独立备份，重新进入浏览器使用保存的网址，�
   await click(view, "打开首页");
   expect(view.get("#browser-address").element.value).toBe(homepage);
   await click(view, "恢复默认");
-  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", homepage: "https://www.baidu.com/" });
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", { folder: "AutoBackup", bookmarks: [], homepage: "https://www.baidu.com/" });
 });
 
 it("不将含账号密码的网址、脚本和应用内部地址设为首页", async () => {
@@ -1841,10 +1888,143 @@ it.each([idle,connected])("设置可直接编辑首页并按连接状态备份 $
   expect(field.element.value).toBe(homepage);
   expect(invoke).not.toHaveBeenCalledWith("open_browser",expect.anything());
   expect(invoke.mock.calls.filter(([cmd])=>cmd==="backup_configuration"))
-    .toEqual(state===connected ? [["backup_configuration",{folder:"AutoBackup",homepage}]] : []);
+    .toEqual(state===connected ? [["backup_configuration", { folder: "AutoBackup", bookmarks: [],homepage}]] : []);
   await click(view,"浏览器");
   expect(invoke).toHaveBeenCalledWith("open_browser",{address:homepage});
   await click(view,"设置");
   await click(view,"恢复默认首页");
   expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
+});
+
+it("配置范围可折叠，浏览器外观和 UA 随配置备份、预览和恢复", async () => {
+  responses.baidu_auth_status = connected;
+  responses.list_file_backups = {files:[{id:"9",name:"config.json",config:true,size:90}],has_more:false};
+  const view = await render(App);
+  await click(view,"浏览器");
+  await view.get("#ua-mode").setValue("desktop");
+  await view.get('input[type=color]').setValue("#aa2244");
+  await view.get('input[type=range]').setValue("76");
+  await click(view,"设置");
+  const scope = view.findAll("details").find(d => d.text().includes("配置备份内容"));
+  expect(scope.element.open).toBe(false);
+  expect(scope.findAll("li")).toHaveLength(7);
+  await view.get("#connected-backup-folder").element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  const browser = {mode:"desktop", custom:"", color:"#aa2244", size:76};
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder:"AutoBackup", bookmarks:[], browser});
+  responses.read_cloud_config = {browser:{...browser, mode:"mobile", size:48}};
+  await click(view,"从百度网盘恢复");
+  await click(view,"预览");
+  expect(view.get('input[type=range]').element.value).toBe("76");
+  await click(view,"确认恢复");
+  expect(view.get("#ua-mode").element.value).toBe("mobile");
+  expect(view.get('input[type=range]').element.value).toBe("48");
+  responses.read_cloud_config = {lan_display_name:"老手机"};
+  await click(view,"预览");
+  await click(view,"确认恢复");
+  expect(view.get('input[type=range]').element.value).toBe("48");
+});
+
+it("网页工具面板保留当前网址并按新外观返回", async () => {
+  const view = await render(Browser);
+  view.vm.showTools("https://example.org/current");
+  await flushPromises();
+  expect(view.get("#browser-address").element.value).toBe("https://example.org/current");
+  await view.get('input[type=color]').setValue("#123456");
+  await view.get('input[type=range]').setValue("68");
+  await click(view,"应用设置并返回网页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://example.org/current", resume:true, dotColor:"#123456", dotSize:68});
+  const next = await render(Browser);
+  expect(next.get('input[type=color]').element.value).toBe("#123456");
+  expect(next.get('input[type=range]').element.value).toBe("68");
+});
+
+it("小圆点限制大小、颜色和自定义 UA，兼容只保存 UA 的旧版", async () => {
+  const { validatePreferences, savedPreferences } = await import("../src/browserPreferences");
+  localStorage.setItem("browser.ua.v1", JSON.stringify({mode:"custom", custom:"Reader/1"}));
+  const prefs = savedPreferences();
+  expect(prefs).toEqual({mode:"custom", custom:"Reader/1", color:"#105442", size:58});
+  for (const change of [{size:43},{size:89},{color:"red"},{custom:"x\ny"},{mode:"unknown"}]) {
+    expect(() => validatePreferences({...prefs,...change})).toThrow();
+  }
+});
+
+it("Android 默认 Release，切换 Actions 后重新检查并记住选项", async () => {
+  responses.update_info = { version: "1", supported: true, actionsChannel: true };
+  responses.check_update = args => args?.actions
+    ? {tag:"Actions #42",build:"42",size:200} : {tag:"v1.2",build:"41",size:100};
+  const show = async () => {
+    const view = mount(Update, {props:{expanded:true}});
+    await flushPromises();
+    return view;
+  };
+  const selector = "#update-channel";
+  const first = await show();
+  expect(first.get(selector).element.value).toBe("release");
+  expect(first.text()).toContain("v1.2");
+  await first.get(selector).setValue("actions");
+  await flushPromises();
+  expect(first.text()).toContain("Actions #42");
+  expect(first.text()).not.toContain("v1.2");
+  first.unmount();
+  const second = await show();
+  expect(second.get(selector).element.value).toBe("actions");
+  expect(second.text()).toContain("Actions #42");
+  await second.get(selector).setValue("release");
+  await flushPromises();
+  expect(second.text()).toContain("v1.2");
+  expect(second.text()).not.toContain("Actions #42");
+  responses.install_update = "queued";
+  await click(second, "下载并升级");
+  expect(second.get(selector).element.disabled).toBe(true);
+});
+
+it.each([
+  ["macOS", "autobackup-macos-universal.app.zip", "升级并重启"],
+  ["Windows", "autobackup-windows-x64.exe", "下载并升级"]
+])("%s 切换 Actions 后保留平台安装方式", async (_, name, button) => {
+  responses.update_info = {version:"1", supported:true, canReset:false, actionsChannel:true};
+  responses.check_update = args => args?.actions ? {tag:"Actions #56",build:"56",size:1024,name} : null;
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  const select = view.get("#update-channel");
+  expect(select.element.value).toBe("release");
+  await select.setValue("actions");
+  await flushPromises();
+  expect(view.text()).toContain("Actions #56");
+  expect(localStorage.getItem("autobackup.update-channel")).toBe("actions");
+  await click(view, button);
+  expect(invoke).toHaveBeenCalledWith("install_update",{build:"56"});
+});
+
+it("保留旧版 Android 通道偏好，切回 Release 后使用新设置", async () => {
+  localStorage.setItem("autobackup.android.update-channel","actions");
+  responses.update_info = {version:"1", supported:true, actionsChannel:true};
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.get("#update-channel").element.value).toBe("actions");
+  await view.get("#update-channel").setValue("release");
+  expect(localStorage.getItem("autobackup.update-channel")).toBe("release");
+});
+
+it("不支持 Actions 的平台不显示通道选择", async () => {
+  responses.update_info = { version:"1", supported:true };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.find("#update-channel").exists()).toBe(false);
+});
+
+it("Actions 检查失败时清除旧版提示，不能误装 Release", async () => {
+  responses.update_info = {version:"1",supported:true,actionsChannel:true};
+  responses.check_update = args => {
+    if (args?.actions) throw "Actions 请求限流";
+    return {tag:"v1.2",build:"41",size:100};
+  };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  await view.get("#update-channel").setValue("actions");
+  await flushPromises();
+  expect(view.text()).toContain("Actions 请求限流");
+  expect(view.text()).not.toContain("下载并升级");
+  expect(view.get("#update-channel").element.value).toBe("actions");
 });

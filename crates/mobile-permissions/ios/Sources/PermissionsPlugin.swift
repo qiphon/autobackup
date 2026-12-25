@@ -17,7 +17,12 @@ private struct BrowserSaveArgs: Decodable {
 }
 
 private struct BrowserArgs: Decodable {
+    let dotColor: String
+    let dotSize: Int
+    let resume: Bool
     let desktopViewport: String?
+    let githubArtifacts: String?
+    let videoDefaults: String?
     let userAgent: String?
     let url: URL
     let downloads: Channel
@@ -39,7 +44,10 @@ final class PermissionsPlugin: Plugin {
     private var castGeneration = 0
     private let castContext = CIContext()
 
+    private struct ScreenOptions: Decodable { let edge: Int }
     @objc func screenStart(_ invoke: Invoke) {
+        let edge = (try? invoke.parseArgs(ScreenOptions.self).edge) ?? 1440
+        let quality: CGFloat = edge == 960 ? 0.65 : (edge >= 1920 ? 0.9 : 0.8)
         DispatchQueue.main.async {
             let recorder = RPScreenRecorder.shared()
             guard recorder.isAvailable, !recorder.isRecording else {
@@ -62,10 +70,12 @@ final class PermissionsPlugin: Plugin {
                       let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
                 last = now
                 let image = CIImage(cvPixelBuffer: pixels)
-                let scale = min(1, 960 / max(image.extent.width, image.extent.height))
+                let scale = min(1, CGFloat(edge) / max(image.extent.width, image.extent.height))
                 let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 guard let cg = self.castContext.createCGImage(scaled, from: scaled.extent),
-                      let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.65) else { return }
+                      let data = [quality, 0.45, 0.2, 0.09].lazy.compactMap({ level in
+                          UIImage(cgImage: cg).jpegData(compressionQuality: level)
+                      }).first(where: { $0.count <= 1_125_000 }) else { return }
                 DispatchQueue.main.async {
                     if generation == self.castGeneration { self.castFrame = data.base64EncodedString() }
                 }
@@ -192,6 +202,9 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
+    private var pausedBrowser: BrowserViewController?
+    private var pausedAgent: String?
+    private var pausedViewport: String?
     @objc func openBrowser(_ invoke: Invoke) {
         do {
             let args = try invoke.parseArgs(BrowserArgs.self)
@@ -200,9 +213,26 @@ final class PermissionsPlugin: Plugin {
                     invoke.reject("无法显示浏览器")
                     return
                 }
-                host.present(BrowserViewController(address: args.url, downloads: args.downloads, userAgent: args.userAgent,
-                                                  desktopViewport: args.desktopViewport),
-                             animated: true) { invoke.resolve([:]) }
+                let browser: BrowserViewController
+                if args.resume, let paused = self.pausedBrowser, self.pausedAgent == args.userAgent,
+                   self.pausedViewport == args.desktopViewport {
+                    browser = paused
+                } else {
+                    self.pausedBrowser?.clearSession()
+                    browser = BrowserViewController(address: args.url, downloads: args.downloads,
+                                                    userAgent: args.userAgent, desktopViewport: args.desktopViewport,
+                                                    githubArtifacts: args.githubArtifacts, videoDefaults: args.videoDefaults)
+                }
+                self.pausedBrowser = nil
+                browser.dotColor = args.dotColor
+                browser.dotSize = args.dotSize
+                if browser.isViewLoaded { browser.styleDot() }
+                browser.onTools = { [weak self] controller in
+                    self?.pausedBrowser = controller
+                    self?.pausedAgent = args.userAgent
+                    self?.pausedViewport = args.desktopViewport
+                }
+                host.present(browser, animated: true) { invoke.resolve([:]) }
             }
         } catch {
             invoke.reject("无法打开浏览器")

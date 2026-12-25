@@ -94,7 +94,7 @@ Android 的「相册备份 → 备份权限」还可单独申请以下特殊权�
 | --- | --- | --- |
 | Android | ARM64 | Debug APK、Debug AAB |
 | iOS | ARM64 | 模拟器 App ZIP、未签名的真机 IPA |
-| macOS | Apple Silicon + Intel | Universal DMG |
+| macOS | Apple Silicon + Intel | Universal DMG 和应用内升级用的 `.app.zip` |
 | Windows | x64 | MSI、NSIS 安装程序 |
 | Linux | x64 | DEB、RPM、AppImage |
 
@@ -106,15 +106,41 @@ Android 单文件上传、批量备份和后台自动备份共用 `BaiduClient::
 
 临时网络错误时，应用在本次传输内使用内存中的检查点重试一次，重新查询缺片。进程被终止后检查点不会保留。分片大小或并发数不等于实际网速，吞吐量还受网络和百度网盘服务限制。
 
+### Linux ARM64 交叉编译 macOS
+
+`macOS cross-build on Linux ARM64` 在分支推送、版本标签、Pull Request 或手动运行时独立执行。两个 `ubuntu-24.04-arm` 作业分别用 cargo-zigbuild 编译 Apple Silicon 和 Intel 版本。第三个 ARM64 Linux 作业把两份 Mach-O 合成 Universal 应用，保留局域网和 Bonjour 权限说明，使用临时签名生成 DMG 与应用 ZIP。
+
+在该次运行的 **Artifacts → cross-macos-universal** 下载 `AutoBackup-universal.dmg` 和 `AutoBackup.app.zip`。此构建用于验证，未做 Developer ID 签名或 Apple 公证，不写入 Release 和应用升级渠道。原生 macOS 作业继续验证签名、解压和覆盖安装。交叉编译使用固定摘要的 `rust-cross/cargo-zigbuild` 镜像，使用前请核对其中 macOS SDK 的许可条款。
+
+### Linux ARM64 交叉编译 iOS
+
+`iOS cross-build on Linux ARM64` 随分支推送、版本标签和 Pull Request 独立运行，也支持手动触发。两个 `ubuntu-24.04-arm` 作业分别构建真机和模拟器的 Rust 静态库，嵌入前端，检查 Tauri 入口与 Mach-O 平台。编译 C 依赖时使用 Zig 提供的 Darwin 头文件。
+
+[Tauri 的 iOS 命令仅支持 macOS](https://tauri.app/reference/cli/#ios)。最后一个 `macos-26-intel` 作业用 Xcode 编译 SwiftRs、Tauri、Opener 和权限插件，链接系统框架并封包。**Artifacts → cross-ios-arm64** 包含以下两份测试产物。该工作流不写入 Release，正式发布继续使用原生 iOS 作业。
+
+- `AutoBackup-arm64-unsigned.ipa` 用于真机，安装前需要用匹配的证书和描述文件签名。
+- `AutoBackup-arm64-simulator.zip` 供 Apple Silicon 上的 iOS 模拟器使用，解压后安装其中的 `AutoBackup.app`。
+
+如果 Mac 作业排队，可在 7 天内下载两个 Linux 中间产物，在本机封包，无需重新编译 Rust。在装有 Xcode 的 Mac 上检出对应提交，将 `RUN_ID` 设为该次运行网址中 `/runs/` 后的数字，在仓库根目录执行以下命令。
+
+```bash
+gh run download "$RUN_ID" --pattern 'ios-core-*' --dir target/ios-cross
+python3 .github/scripts/package-ios-cross.py
+```
+
+封包结果位于 `target/ios-bundle/`。只使用可信运行生成的静态库和 Swift 源码。
+
 ### GitHub Releases
 
-每次分支推送或手动运行分支构建，都会在成功后自动发布带运行编号的预览版，无需在提交消息中添加标记。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v1.0.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
+分支推送或手动运行分支构建时，首个通过校验的平台会发布带运行编号的预览版，其余平台完成后补到同一个版本。推送与 `src-tauri/tauri.conf.json` 匹配的版本标签（例如 `v1.0.0`）会按标签发布，带后缀的标签发布为预览版。Pull Request 构建用于验证，安装包保存在 Actions 的 Artifacts 中。
 
-五个平台的构建与协议测试全部通过后，流程会验证并上传 APK、AAB、iOS IPA、iOS 模拟器 ZIP、DMG、MSI、EXE、DEB、RPM 和 AppImage，再发布 [GitHub Release](https://github.com/qiphon/autobackup/releases)。Android 包为调试签名，iOS IPA 未签名，桌面包未使用发行签名。各作业仍会上传自己的 Actions 产物。
+协议测试通过后，每个平台只等自己的构建完成。Android 一起校验普通 APK、Preview APK 和 AAB，iOS 一起校验 IPA 和模拟器 ZIP，桌面各自校验上表中的全部产物。单个平台排队或失败不会阻塞其他平台。各平台仍保留自己的 Actions 产物。
+
+同一构建按完成顺序排队写入 [GitHub Release](https://github.com/qiphon/autobackup/releases)。每次补齐一个平台后，流程会回读文件大小和 SHA-256，合并更新 `updates.json`。Android 发布时写入证书指纹和 APK 分块索引。重跑失败的发布任务只补传缺失文件，已有同名安装包的内容不一致时会停止。
 
 ### 自动备份应用配置
 
-授权前填写百度网盘「我的应用数据」下的应用目录名，例如 `AutoBackup`。目录名应与[百度网盘开放平台登记的产品名称](https://help.baidu.com/question?class=0&id=1002125&prod_id=257)一致。连接成功后，应用会自动把授权方式和已保存的局域网用户名写为 JSON，上传到 `/apps/<应用目录名>/autobackup-config-<唯一编号>.json`。连接期间修改并保存局域网用户名也会触发备份。每份备份使用独立文件名，保留已有版本。
+授权前填写百度网盘「我的应用数据」下的应用目录名，例如 `AutoBackup`。目录名应与[百度网盘开放平台登记的产品名称](https://help.baidu.com/question?class=0&id=1002125&prod_id=257)一致。连接成功后，应用会自动把授权方式、局域网用户名、历史设备名称和内网 IP、已设置的浏览器首页和全部书签写为 JSON，上传到 `/apps/<应用目录名>/autobackup-config-<唯一编号>.json`。连接期间修改并保存局域网用户名也会触发备份。每份备份使用独立文件名，保留已有版本。
 
 在「百度网盘已连接」页面可查看上传结果、更正目录名或手动重试。自动备份默认只包含上述设置及格式版本，App Key、Secret Key、访问令牌、配对码和剪贴板内容留在本机。
 
@@ -153,7 +179,7 @@ cd autobackup
 bash scripts/setup-android-signing.sh
 ```
 
-Windows 使用 EXE，macOS 打开 DMG，Linux 根据系统打开 DEB、RPM 或定位 AppImage。iOS 目前发布未签名 IPA，暂不提供应用内升级。
+Windows 使用 EXE，macOS 首次安装使用 DMG，应用内升级使用签名校验过的 `.app.zip`，Linux 根据系统打开 DEB、RPM 或定位 AppImage。iOS 目前发布未签名 IPA，暂不提供应用内升级。
 
 ### Android 任意文件备份
 
@@ -170,7 +196,7 @@ Windows 使用 EXE，macOS 打开 DMG，Linux 根据系统打开 DEB、RPM 或�
 #### 书签备份与恢复
 
 - Android 在「设置 → 恢复历史备份」导出的加密配置自动包含书签。导入时显示数量，确认后合并，已有网址保留本机名称。旧版配置没有书签字段时不影响本机书签。
-- 如需上传书签，在「设置 → 百度网盘已连接」勾选「本次备份包含浏览器书签」，然后点击「备份配置」。网盘 JSON 是明文，包含完整网址及查询参数，请勿上传带临时登录信息的链接。每次都需单独勾选。
+- 自动备份和「备份配置」都会保存全部书签的名称、分类和完整网址。网盘 JSON 为明文，首页和书签网址均包含查询参数，请勿保存带临时登录信息的链接。网盘配置不包含应用密钥和登录令牌。
 - 先下载含书签的配置 JSON，再到「浏览器 → 我的书签 → 从网盘配置导入书签」选择文件。导入时仅合并书签，不会自动访问网址或替换登录信息。
 
 点击「局域网互传」旁的「浏览器」直接打开百度首页。拖动右下角「•••」可移动操作按钮，轻触后可修改当前网址、前往、后退、前进、刷新或退出浏览器。手机端下载时按钮显示进度，点开可查看文件名与已下载容量。退出网页后可在浏览器标签查看各任务的进度条、保存路径和失败原因。服务器未提供文件大小时仅显示已下载容量，不估算百分比。输入网址后点「打开」访问指定网页。未填写协议时使用 HTTPS。网页在应用自己的浏览器窗口或页面中显示。普通 HTTP(S) 文件下载会自动保存，下载列表显示状态和保存位置。点「打开下载目录」可打开文件管理器，Android 10 及以上优先定位 Download，无法定位时尝试打开系统下载列表。
