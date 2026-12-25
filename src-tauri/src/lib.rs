@@ -218,6 +218,8 @@ pub fn run() {
             pointer::mouse_lease,
             #[cfg(desktop)]
             pointer::mouse_position,
+            #[cfg(target_os = "macos")]
+            pointer::mouse_show_error,
             #[cfg(desktop)]
             pointer::mouse_send,
             cast::screen_platform,

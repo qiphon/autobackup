@@ -145,7 +145,33 @@ const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwar
   useSharedInput(selected, platform, stop, () => flushKeys?.());
 
 let crossingTrace: ReturnType<typeof beginTrace> | undefined;
+const background = ref(false);
+let nativeSession: number | undefined;
+type ControlSample = Sample & {
+  background?: boolean;
+  session?: number;
+  events?: { stopped: boolean; changes: number[]; wheel: number; horizontal: number; strokes: typeof strokes };
+};
+function releaseInput(session: number) {
+  void invoke("mouse_position", { mode:"release", target:null, session }).catch(() => {});
+}
+function endCapture() {
+  if (nativeSession !== undefined) releaseInput(nativeSession);
+  nativeSession = undefined;
+  background.value = false;
+}
+const errorNotice = ref<HTMLElement>();
+async function revealError() {
+  if (platform.value !== "macos") return;
+  const id = generation;
+  // The native command only restores a minimized main window.
+  await invoke("mouse_show_error").catch(() => {});
+  await nextTick();
+  if (id === generation && error.value) errorNotice.value?.scrollIntoView?.({block:"nearest"});
+}
 function stop(message = "") {
+  const showError = message && ["armed","checking","control","receive"].includes(mode.value) && !onlyKeys.value &&
+    (background.value || reasonFor(message) !== "focus");
   if (mode.value !== "idle") {
     const state = message ? "error" : "stop";
     const reason = message ? reasonFor(message) : undefined;
@@ -155,6 +181,7 @@ function stop(message = "") {
     crossingTrace = undefined;
   }
   generation++;
+  endCapture();
   flushKeys = undefined;
   reset();
   clearTimeout(timer);
@@ -163,6 +190,7 @@ function stop(message = "") {
   enterRequested.value = false;
   onlyKeys.value = connected.value = false;
   error.value = message;
+  if (showError) void revealError();
   buttons = wheel = horizontal = 0;
   changes = [];
 }
@@ -174,7 +202,7 @@ function escape(event: KeyboardEvent) {
   }
 }
 function captureKey(event: KeyboardEvent) {
-  if (mode.value !== "control" || !keyboard.value || document.hidden) return;
+  if (mode.value !== "control" || background.value || !keyboard.value || document.hidden) return;
   // A click or webview activation can leave focus on the document. Never
   // forward keys from other fields, dialogs or the local settings page.
   const target = event.target;
@@ -191,13 +219,14 @@ function activating() {
   return performance.now() < activationUntil && !hasInput();
 }
 function restoreFocus() {
-  if (mode.value === "control" && keyboard.value && !document.hidden) input.value?.focus({preventScroll:true});
+  if (mode.value === "control" && !background.value && keyboard.value && !document.hidden) input.value?.focus({preventScroll:true});
 }
 function focused() {
   entryBlurred = false;
   restoreFocus();
 }
 function blur() {
+  if (background.value) return; // AppKit checks the session's own focus.
   if ((mode.value === "armed" && enterRequested.value) || mode.value === "checking") entryBlurred = true;
   if (mode.value === "control" && activating()) {
     // WebKit can deliver the activation blur after the first packet. Suspend
@@ -307,7 +336,11 @@ function arm() {
   let lastSent = 0;
   let focusChecks = 0;
   let x = 0, y = 0, challenge = "";
-  const position = (mode: string, target?: number[]) => invoke<Sample>("mouse_position", { mode, target: target ?? null });
+  const position = (mode: string, target?: number[], delay?: number) =>
+    invoke<ControlSample>("mouse_position", { mode, target: target ?? null,
+      ...(delay ? { delay } : {}),
+      ...(mode === "capture" ? { keyboard: !!options.keyboard } : {}),
+      ...(nativeSession !== undefined ? { session: nativeSession } : {}) });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
   async function send() {
     const packet = { x, y, buttons, wheel: Math.trunc(wheel) || 0, horizontal: Math.trunc(horizontal) || 0,
@@ -317,7 +350,7 @@ function arm() {
     challenge = await invoke<string>("mouse_send", { ...options, link, challenge, packet });
     lastSent = performance.now();
   }
-  async function tick() {
+  async function tick(delay?: number) {
     let edgeAttempt = false;
     let stage: Step = mode.value === "checking" ? "checking" : "edge";
     try {
@@ -338,7 +371,7 @@ function arm() {
           if (generation === id) restoreFocus();
         }
       } else if (mode.value === "armed") {
-        const sample = await position("edge");
+        const sample = await position("edge", undefined, delay);
         if (id !== generation) return;
         const edge = crossing(sample, vertical, forward);
         if (edge?.interior && !entryBlurred) ready = true;
@@ -362,19 +395,26 @@ function arm() {
           y = vertical ? entry : offset;
           entryBlurred = false;
           stage = "enter";
-          await position("enter");
+          const entryResult = await position("enter");
           if (id !== generation) return;
-          if (entryBlurred || document.hidden) throw "控制窗口未获得焦点。";
+          background.value = platform.value === "macos" && !!entryResult?.background;
+          if (!background.value && (entryBlurred || document.hidden)) throw "控制窗口未获得焦点。";
           stage = "ack";
           // Accept no keys, clicks or scrolls until the receiver acknowledges entry.
           await send();
           if (id !== generation) return;
-          if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          if (background.value) {
+            stage = "backgroundInput";
+            const { session } = await position("capture");
+            if (!session) throw "无法启动后台跨屏控制。";
+            if (id !== generation) return releaseInput(session);
+            nativeSession = session;
+          } else if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
           crossingTrace?.("ok", "control");
           crossingTrace = undefined;
           edgeAttempt = false;
           focusChecks = 0;
-          activationUntil = platform.value === "macos" && !direct ? performance.now() + 200 : 0;
+          activationUntil = platform.value === "macos" && !direct && !background.value ? performance.now() + 200 : 0;
           mode.value = "control";
           enterRequested.value = false;
           await nextTick();
@@ -384,13 +424,24 @@ function arm() {
       } else {
         stage = "control";
         edgeAttempt = activating();
-        const delta = await position("move");
+        const delta = await position("move", undefined, delay);
         if (id !== generation) return;
         if (mode.value !== "control") {
           timer = setTimeout(tick, 12);
           return;
         }
         edgeAttempt = false;
+        if (background.value) {
+          const events = delta.events;
+          if (!events) throw "后台跨屏输入已中断。";
+          if (events.stopped) return stop();
+          if (changes.length + events.changes.length > 32 || strokes.length + events.strokes.length > 128)
+            return stop("输入积压，已停止控制。");
+          changes.push(...events.changes);
+          wheel = Math.max(-8, Math.min(8, wheel + events.wheel));
+          horizontal = Math.max(-8, Math.min(8, horizontal + events.horizontal));
+          if (options.keyboard) strokes.push(...events.strokes);
+        }
         const axis = vertical ? y : x;
         const remaining = (forward ? axis : 65535 - axis) * (vertical ? source[3] : source[2]) / 65535;
         x = clamp(x + delta.x * 65535 / source[2]);
@@ -416,6 +467,9 @@ function arm() {
           stage = "return";
           await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
           if (id !== generation) return;
+          nativeSession = undefined; // return also releases the native input surface
+          background.value = false;
+          entryBlurred = false;
           record("cross_screen", "ok", { step: "return" });
           strokes.length = 0;
           mode.value = "armed";
@@ -430,15 +484,28 @@ function arm() {
         crossingTrace("error", stage, reasonFor(e));
         crossingTrace = undefined;
       } else if (edgeAttempt) record("cross_screen", "error", { step:stage, reason:reasonFor(e) });
+      // A user may minimize right as WebKit is acquiring focus. Never undo
+      // the minimize or transfer pending foreground input into a new session.
+      const focusLost = platform.value === "macos" && !background.value && reasonFor(e) === "focus";
+      if (focusLost && document.hidden) entryBlurred = false;
       if (!edgeAttempt || hasInput()) return fail(id, e);
       // A failed edge is consumed. Require an inward move and another crossing
       // (or explicit entry) before requesting a fresh challenge for this peer.
       ready = false;
+      endCapture();
       mode.value = "armed";
       enterRequested.value = false;
       error.value = typeof e === "string" ? e : "未能进入对方屏幕。";
+      if (!focusLost) void revealError();
     }
-    if (generation === id) timer = setTimeout(tick, mode.value === "armed" ? 35 : 12);
+    if (generation === id) {
+      const ms = mode.value === "armed" ? 35 : 12;
+      // Hidden WebKit timers can be throttled to one tick a second. Keep one
+      // request in flight and wait inside the native command instead.
+      if (platform.value === "macos" && (document.hidden || background.value) && mode.value !== "checking" && "__TAURI_INTERNALS__" in window)
+        void tick(ms);
+      else timer = setTimeout(tick, ms);
+    }
   }
   void tick();
 }
@@ -546,6 +613,10 @@ onUnmounted(() => {
         <button type="button" @mousedown.prevent @click="stop()">停止共享键盘（Esc）</button>
       </div>
       <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
+      <template v-else-if="mode === 'control' && background">
+        <p role="status">正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回</p>
+        <button type="button" @click="stop()">停止跨屏（Esc）</button>
+      </template>
       <div v-else-if="mode === 'control'" class="capture" role="status" @contextmenu.prevent
         @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
         @wheel.prevent="scroll">
@@ -574,7 +645,7 @@ onUnmounted(() => {
         </template>
         <button @click="stop()">停止共享鼠标（Esc）</button>
       </template>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="error" ref="errorNotice" role="alert">{{ error }}</p>
     </section>
   </FeaturePanel>
 </template>

@@ -1,4 +1,6 @@
 mod input;
+#[cfg(target_os = "macos")]
+mod mac;
 mod motion;
 use crate::{
     cast::{cipher, open, seal},
@@ -242,11 +244,19 @@ pub async fn mouse_send(
     Ok(nonce)
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct Sample {
     x: f64,
     y: f64,
     displays: Vec<[f64; 5]>,
+    #[cfg(target_os = "macos")]
+    background: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<u32>,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<mac::Events>,
 }
 
 // On macOS Tao reports the global cursor at the primary scale, but a
@@ -283,20 +293,99 @@ fn cursor(window: &WebviewWindow) -> Result<[f64; 2], String> {
     Ok([p.x, p.y])
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn mouse_show_error(window: WebviewWindow) -> Result<(), String> {
+    main_only(&window)?;
+    let fail = |_| "无法显示跨屏错误。".to_owned();
+    if window.is_minimized().map_err(fail)? {
+        window.unminimize().map_err(fail)?;
+        window.show().map_err(fail)?;
+        window.set_focus().map_err(fail)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn on_main<T: Send + 'static>(
+    window: &WebviewWindow,
+    task: impl FnOnce(objc2::MainThreadMarker) -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let _ = tx.send(task(mtm));
+            }
+        })
+        .map_err(|_| POSITION_ERROR)?;
+    rx.await.map_err(|_| POSITION_ERROR.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn guard_session(window: WebviewWindow, session: u32) {
+    // Never leave an input surface behind if the webview hangs or is unloaded.
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if on_main(&window, move |_| mac::expire(session))
+                .await
+                .unwrap_or(true)
+            {
+                break;
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn mouse_position(
     window: WebviewWindow,
     anchor: State<'_, CursorAnchor>,
     mode: String,
     target: Option<[f64; 2]>,
+    session: Option<u32>,
+    keyboard: Option<bool>,
+    delay: Option<u64>,
 ) -> Result<Sample, String> {
     main_only(&window)?;
     let fail = |_| POSITION_ERROR.to_owned();
-    let mut sample = Sample {
-        x: 0.,
-        y: 0.,
-        displays: Vec::new(),
-    };
+    let mut sample = Sample::default();
+    #[cfg(not(target_os = "macos"))]
+    let _ = (session, keyboard, delay);
+    #[cfg(target_os = "macos")]
+    {
+        // Hidden WKWebViews throttle JS timers. Pace the next sample natively.
+        if let Some(ms) = delay {
+            tokio::time::sleep(Duration::from_millis(ms.min(35))).await;
+        }
+        if mode == "capture" {
+            let id = on_main(&window, move |mtm| {
+                mac::start(mtm, keyboard.unwrap_or(false))
+            })
+            .await??;
+            guard_session(window.clone(), id);
+            sample.session = Some(id);
+            return Ok(sample);
+        }
+        if let Some(id) = session {
+            return on_main(&window, move |_| {
+                match mode.as_str() {
+                    "move" => {
+                        if let Err(error) = mac::poll(id, &mut sample) {
+                            mac::finish(id, None)?;
+                            return Err(error);
+                        }
+                    }
+                    "return" => mac::finish(id, target)?,
+                    "release" => mac::finish(id, None)?,
+                    _ => return Err("鼠标操作无效".into()),
+                }
+                Ok(sample)
+            })
+            .await?;
+        }
+    }
     if mode == "edge" {
         let scale = window
             .primary_monitor()
@@ -319,16 +408,20 @@ pub async fn mouse_position(
     let mut slot = anchor.0.lock().await;
     if mode == "enter" {
         *slot = None;
-        // On macOS, reactivating the key window and replacing its first
-        // responder can deliver a late blur just as capture starts.
-        if !cfg!(target_os = "macos") || !focused(&window)? {
+        // A minimized or inactive Mac must never be activated by a crossing.
+        // Defer creating the input surface until the receiver acknowledges entry.
+        #[cfg(target_os = "macos")]
+        if window.is_minimized().map_err(fail)? || !focused(&window)? {
+            sample.background = true;
+            return Ok(sample);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
             window.unminimize().map_err(fail)?;
             window.show().map_err(fail)?;
             window.set_focus().map_err(fail)?;
             window.as_ref().set_focus().map_err(fail)?;
-            // Restoring a minimized window may take several event-loop turns.
-            let attempts = if cfg!(target_os = "macos") { 50 } else { 12 };
-            for _ in 0..attempts {
+            for _ in 0..12 {
                 if focused(&window)? {
                     break;
                 }

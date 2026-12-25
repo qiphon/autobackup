@@ -500,3 +500,109 @@ it("keeps a stationary remote cursor still, then sends a one-pixel move and a cl
   await tick(12);
   expect(calls("mouse_send").at(-1).packet).toMatchObject({buttons:1,y:moved.y});
 });
+
+function minimizedMac(capture = async () => ({session:7})) {
+  vi.spyOn(document,"hidden","get").mockReturnValue(true);
+  const normal = invoke.getMockImplementation();
+  const events = {changes:[], wheel:0, horizontal:0, strokes:[], stopped:false};
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "mouse_position") {
+      if (args.mode === "enter") return {background:true};
+      if (args.mode === "capture") return capture();
+      if (args.mode === "move") return {...delta, events};
+    }
+    return normal(cmd,args);
+  });
+  return events;
+}
+afterEach(() => vi.restoreAllMocks());
+
+it("keeps a minimized Mac off the main capture view, forwards authorized input and returns silently", async () => {
+  const events = minimizedMac();
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(view.text()).toContain("正在控制 first");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("mouse_")).map(([,args]) =>
+    args.mode || (args.packet ? "ack" : "handshake"))).toEqual(["edge","edge","handshake","enter","ack","capture"]);
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"capture",keyboard:true});
+  window.dispatchEvent(new Event("blur"));
+  delta.x = 15;
+  Object.assign(events, {changes:[1,0], wheel:1.5, horizontal:-1, strokes:[{key:"a",physical:true}]});
+  await tick(12);
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"move",session:7});
+  expect(calls("mouse_send").at(-1).packet).toMatchObject({buttons:1,wheel:1,horizontal:-1});
+  Object.assign(events, {changes:[], wheel:0, horizontal:0, strokes:[]});
+  delta.x = 0;
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.buttons).toBe(0);
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.stroke.key).toBe("a");
+  delta.x = -100;
+  await tick(12);
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"return",session:7,target:[1903,500]});
+  expect(view.text()).toContain("跨屏待命");
+  await tick(35);
+  expect(calls("mouse_position").at(-1)).toEqual({mode:"edge",target:null});
+  expect(calls("mouse_show_error")).toHaveLength(0);
+});
+
+it.each(["Escape","switch","unmount"])("releases native control quietly on %s", async reason => {
+  const events = minimizedMac();
+  await enter();
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"capture",keyboard:false});
+  events.strokes = [{key:"a"}];
+  await tick(12);
+  expect(calls("mouse_send")).toHaveLength(2);
+  if (reason === "switch") await view.setProps({activeLink:peers[1].link});
+  else if (reason === "unmount") view.unmount();
+  else events.stopped = true;
+  await tick(60);
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"release",session:7});
+  expect(calls("mouse_send")).toHaveLength(2);
+  expect(calls("mouse_show_error")).toHaveLength(0);
+});
+
+it("disposes a late native session after cancellation without surfacing the main window", async () => {
+  let resolveCapture;
+  minimizedMac(() => new Promise(resolve => { resolveCapture = resolve; }));
+  await enter();
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  resolveCapture({session:8});
+  await tick(60);
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"release",session:8});
+  expect(calls("mouse_show_error")).toHaveLength(0);
+});
+
+it.each(["handshake","ack","move"])("reveals only one error on a minimized Mac after %s fails", async phase => {
+  minimizedMac();
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation(async (cmd, args) => {
+    if ((cmd === "mouse_send" && (args.packet ? "ack" : "handshake") === phase) ||
+        (cmd === "mouse_position" && args.mode === "move" && phase === "move")) throw "鼠标连接中断";
+    return normal(cmd,args);
+  });
+  await enter();
+  await tick(140);
+  expect(view.get("[role=alert]").text()).toBe("鼠标连接中断");
+  expect(calls("mouse_show_error")).toHaveLength(1);
+  const modes = calls("mouse_position").map(args => args.mode);
+  if (phase === "move") expect(modes.at(-1)).toBe("release");
+  else expect(modes).not.toContain("capture");
+});
+
+it("does not undo a minimize during activation and can cross on the next edge", async () => {
+  await enter();
+  minimizedMac();
+  window.dispatchEvent(new Event("blur"));
+  await tick(150);
+  expect(calls("mouse_show_error")).toHaveLength(0);
+  expect(calls("mouse_send")).toHaveLength(2);
+  point.x = 1700;
+  await tick(35);
+  point.x = 1919;
+  await tick(35);
+  expect(view.text()).toContain("正在控制 first");
+  expect(calls("mouse_position").some(args => args.mode === "capture")).toBe(true);
+  expect(calls("mouse_show_error")).toHaveLength(0);
+});

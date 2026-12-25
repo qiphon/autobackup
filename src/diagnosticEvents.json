@@ -27,7 +27,7 @@
     "drive_thumbnail": "图片缩略图", "drive_close": "释放预览资源", "update_info": "读取版本信息", "update_progress": "更新下载",
     "lan_sharing_status": "设备发现与连接", "lan_status": "临时接收状态", "lan_history": "传输记录", "lan_messages": "接收局域网消息",
     "browser_file_chunk": "网页文件分片", "peer_file_chunk": "设备文件分片", "clip_lease": "剪贴板续期",
-    "mouse_send": "键鼠数据传输", "mouse_position": "本机鼠标定位", "mouse_lease": "键鼠授权续期",
+    "mouse_show_error": "跨屏错误提示", "mouse_send": "键鼠数据传输", "mouse_position": "本机鼠标定位", "mouse_lease": "键鼠授权续期",
     "screen_frame": "投屏帧发送", "screen_read": "投屏帧接收", "screen_active": "投屏状态",
     "browser_cast_frame": "网页投屏帧", "cast_window_peers": "投屏窗口同步", "screen_platform": "检测投屏与键鼠平台",
     "browser_downloads": "网页下载列表", "bookmark_title": "获取书签标题", "television_mode": "电视模式检测",
@@ -87,7 +87,7 @@
     "armed": "等待触边", "edge": "检测边界", "direct": "手动进入", "handshake": "对端握手",
     "enter": "光标定位", "ack": "确认接管", "control": "控制对端", "checking": "焦点检查",
     "move": "移动采样", "return": "返回本机", "receive": "接收控制", "typing": "键盘输入",
-    "capture": "采集画面", "stream": "推送画面", "load": "加载", "buffer": "缓冲", "decode": "解码",
+    "capture": "采集画面", "backgroundInput": "后台跨屏接管", "releaseInput": "释放控制", "stream": "推送画面", "load": "加载", "buffer": "缓冲", "decode": "解码",
     "loopback": "本地预览服务", "protocol": "应用内预览协议", "queue": "进入队列", "transfer": "传输", "save": "保存", "verify": "校验", "auth": "授权",
     "scan": "扫描文件", "upload": "上传文件", "mirror": "同步其他网盘", "refresh": "刷新令牌",
     "renew": "更新其他云盘授权", "plan": "检查其他云盘文件", "peer": "已配对设备", "web": "网页设备"

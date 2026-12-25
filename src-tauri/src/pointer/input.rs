@@ -3,13 +3,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Stroke {
-    key: String,
+    pub(super) key: String,
     #[serde(default)]
-    physical: bool,
-    primary: bool,
-    shift: bool,
-    alt: bool,
-    ctrl: bool,
+    pub(super) physical: bool,
+    pub(super) primary: bool,
+    pub(super) shift: bool,
+    pub(super) alt: bool,
+    pub(super) ctrl: bool,
 }
 
 fn named(s: &str) -> Option<Key> {
