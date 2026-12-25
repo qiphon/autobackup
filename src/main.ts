@@ -1,4 +1,5 @@
-import { invoke, record } from "./diagnostics";
+import { invoke } from "./diagnostics";
+import { record, reasonFor } from "./operationLog";
 import { enableTvNavigation } from "./tvNavigation";
 import "./theme.css";
 import { createApp } from "vue";
@@ -7,13 +8,18 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.vue";
 import ScreenCast from "./ScreenCast.vue";
 
-record("startup");
-window.addEventListener("error", () => record("frontend", "error"));
-window.addEventListener("unhandledrejection", () => record("frontend", "error"));
 const viewer = "__TAURI_INTERNALS__" in window && getCurrentWindow().label.startsWith("cast-viewer-");
 if (viewer) {
   createApp(ScreenCast, { standalone: true, peers: [] }).mount("#app");
 } else {
+  record("startup");
+  window.addEventListener("error", event => record("frontend", "error", {
+    step: "window", reason: reasonFor(event.error), line: event.lineno, column: event.colno
+  }));
+  window.addEventListener("unhandledrejection", event =>
+    record("frontend", "error", { step: "promise", reason: reasonFor(event.reason) }));
+  document.addEventListener("visibilitychange", () =>
+    record("lifecycle", "ok", { step: document.hidden ? "background" : "foreground" }));
   // With native drag/drop disabled, keep files dropped outside a receiver
   // from replacing the application document.
   const preventFileNavigation = (event: DragEvent) => {

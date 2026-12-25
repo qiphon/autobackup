@@ -11,6 +11,7 @@ import MouseShare from "./MouseShare.vue";
 import LanChat from "./LanChat.vue";
 import { copyLanText } from "./lanClipboard";
 import { invoke } from "./diagnostics";
+import { record } from "./operationLog";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
 type Known = { name: string; ip: string };
@@ -207,6 +208,15 @@ async function refresh(mutation = false) {
   if (fresh.name && (snapshot.value ? name.value === snapshot.value.name : !name.value)) name.value = fresh.name;
   if (snapshot.value && JSON.stringify(snapshot.value.known ?? []) !== JSON.stringify(fresh.known ?? []))
     emit("configurationChanged");
+  const previous = snapshot.value;
+  if (fresh.network_changed && !previous?.network_changed)
+    record("lan_connection", "error", { step: "changed", reason: "offline" });
+  if (fresh.reconnecting?.length && !previous?.reconnecting?.length)
+    record("lan_connection", "retry", { step: "reconnecting" });
+  if (previous?.connections.some(old => !fresh.connections.some(item => item.link === old.link)))
+    record("lan_connection", "ok", { step: "disconnected" });
+  if (fresh.connections.some(item => !previous?.connections.some(old => old.link === item.link)))
+    record("lan_connection", "ok", { step: "connected" });
   const firstConnection = !snapshot.value?.connections.length && fresh.connections.length > 0;
   snapshot.value = fresh;
   for (const link of unread.value) {

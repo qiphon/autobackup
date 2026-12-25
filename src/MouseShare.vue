@@ -3,6 +3,7 @@ import FeaturePanel from "./FeaturePanel.vue";
 import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
+import { beginTrace, reasonFor, record, type Step } from "./operationLog";
 
 import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
 
@@ -143,7 +144,16 @@ let flushKeys: (() => void) | undefined;
 const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
   useSharedInput(selected, platform, stop, () => flushKeys?.());
 
+let crossingTrace: ReturnType<typeof beginTrace> | undefined;
 function stop(message = "") {
+  if (mode.value !== "idle") {
+    const state = message ? "error" : "stop";
+    const reason = message ? reasonFor(message) : undefined;
+    if (crossingTrace) crossingTrace(state, mode.value, reason);
+    else record(mode.value === "typing" || onlyKeys.value ? "keyboard_session" : "cross_screen",
+      state, { step: mode.value, reason });
+    crossingTrace = undefined;
+  }
   generation++;
   flushKeys = undefined;
   reset();
@@ -247,6 +257,7 @@ async function typeRemote() {
   const link = selected.value;
   keyboard.value = true;
   mode.value = "typing";
+  record("keyboard_session", "start", { step:"handshake" });
   error.value = "";
   let challenge = "";
   const send = (stroke?: typeof strokes[number]) => invoke<string>("mouse_send", {
@@ -273,6 +284,7 @@ async function typeRemote() {
     if (id !== generation) return;
     if (document.hidden || document.activeElement !== input.value) return stop();
     connected.value = true;
+    record("keyboard_session", "ok", { step:"handshake" });
     flushKeys = pump;
     void pump();
   } catch (e) { fail(id, e); }
@@ -286,6 +298,7 @@ function arm() {
   const vertical = side.value === "top" || side.value === "bottom";
   const forward = side.value === "right" || side.value === "bottom";
   mode.value = "armed";
+  record("cross_screen", "start", { step:"armed" });
   entryBlurred = false;
   error.value = "";
   let ready = false;
@@ -306,6 +319,7 @@ function arm() {
   }
   async function tick() {
     let edgeAttempt = false;
+    let stage: Step = mode.value === "checking" ? "checking" : "edge";
     try {
       if (generation !== id) return;
       if (mode.value === "checking") {
@@ -333,11 +347,13 @@ function arm() {
         const direct = enterRequested.value;
         if (direct || (ready && edge?.hit)) {
           edgeAttempt = !direct;
+          crossingTrace = beginTrace("cross_screen", direct ? "direct" : "edge");
           source = edge?.display ?? sample.displays[0];
           if (!source || !source[2] || !source[3]) return stop("无法获取本机屏幕尺寸。");
           error.value = "";
           enterRequested.value = true;
           overshoot = 0;
+          stage = "handshake";
           challenge = await invoke<string>("mouse_send", { ...options, link, challenge: "", packet: null });
           if (id !== generation) return;
           const entry = direct ? 32768 : forward ? 512 : 65023;
@@ -345,13 +361,17 @@ function arm() {
           x = vertical ? offset : entry;
           y = vertical ? entry : offset;
           entryBlurred = false;
+          stage = "enter";
           await position("enter");
           if (id !== generation) return;
           if (entryBlurred || document.hidden) throw "控制窗口未获得焦点。";
+          stage = "ack";
           // Accept no keys, clicks or scrolls until the receiver acknowledges entry.
           await send();
           if (id !== generation) return;
           if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          crossingTrace?.("ok", "control");
+          crossingTrace = undefined;
           edgeAttempt = false;
           focusChecks = 0;
           activationUntil = platform.value === "macos" && !direct ? performance.now() + 200 : 0;
@@ -362,6 +382,7 @@ function arm() {
           restoreFocus();
         }
       } else {
+        stage = "control";
         edgeAttempt = activating();
         const delta = await position("move");
         if (id !== generation) return;
@@ -392,8 +413,10 @@ function arm() {
         }
         if (id !== generation) return;
         if (back) {
+          stage = "return";
           await position("return", returnPoint(source, vertical, forward, vertical ? x : y));
           if (id !== generation) return;
+          record("cross_screen", "ok", { step: "return" });
           strokes.length = 0;
           mode.value = "armed";
           ready = false;
@@ -403,6 +426,10 @@ function arm() {
       }
     } catch (e) {
       if (generation !== id) return;
+      if (crossingTrace) {
+        crossingTrace("error", stage, reasonFor(e));
+        crossingTrace = undefined;
+      } else if (edgeAttempt) record("cross_screen", "error", { step:stage, reason:reasonFor(e) });
       if (!edgeAttempt || hasInput()) return fail(id, e);
       // A failed edge is consumed. Require an inward move and another crossing
       // (or explicit entry) before requesting a fresh challenge for this peer.

@@ -1,26 +1,102 @@
-import { invoke as native, type InvokeArgs } from "@tauri-apps/api/core";
+import { invoke as native, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
+import catalog from "./diagnosticEvents.json";
+import { beginTrace, observe, owns, reasonFor, type Reason, type Step } from "./operationLog";
+export { record } from "./operationLog";
 export { convertFileSrc } from "@tauri-apps/api/core";
 
-// Never forward IPC arguments, results, exception messages or URLs.
-export function record(event: string, state = "ok") {
-  if ("__TAURI_INTERNALS__" in window) {
-    void native("write_system_log", { event, state }).catch(() => {});
-  }
+type Fields = Record<string, unknown>;
+function fields(value: unknown): Fields {
+  return value && typeof value === "object" ? value as Fields : {};
 }
 
-const operations = new Set([
-  "baidu_start_device_auth", "baidu_reset_auth", "backup_configuration", "read_cloud_config",
-  "media_backup", "upload_backup_file", "download_backup_file", "mac_folder_backup", "backup_permissions",
-  "drive_list", "drive_preview", "drive_cache_video", "drive_download", "drive_delete", "drive_native_video",
-  "check_update", "install_update", "reset_update", "finish_update",
-  "lan_sharing_start", "lan_sharing_connect", "lan_sharing_files", "lan_send", "lan_download",
-  "screen_start", "screen_stop", "open_browser", "retry_browser_download",
-]);
+// Only inspect known action selectors. In particular, never enumerate binary
+// chunk bodies, keyboard packets, clipboard values or download headers.
+function stepFor(command: string, input?: InvokeArgs): Step | undefined {
+  const args = fields(input);
+  let step: unknown;
+  switch (command) {
+    case "check_update": return args.actions ? "actions" : "release";
+    case "lan_sharing_connect": return args.pin ? "pin" : args.autoPair ? "auto" : "request";
+    case "lan_answer_pair": return args.accept ? "accept" : "reject";
+    case "open_cast_window": return args.close ? "close" : "open";
+    case "browser_room": return args.text == null ? "open" : "send";
+    case "browser_file_finish": case "peer_file_finish": return args.cancel ? "cancel" : "finish";
+    case "mouse_allow": return args.typing ? "typing" : "receive";
+    case "mouse_send": return args.packet === null ? "handshake" : "send";
+    case "mouse_lease": case "clip_lease": return args.stop ? "close" : "status";
+    case "cloud_targets": step = fields(args.request).action; break;
+    case "mouse_position": step = args.mode; break;
+    case "media_backup": step = args.mode ?? "status"; break;
+    case "backup_permissions": case "tv_startup": case "mac_folder_backup":
+    case "browser_bookmarks": case "bt_tasks": case "local_profile": step = args.action; break;
+  }
+  return typeof step === "string" && owns(catalog.steps, step) ? step as Step : undefined;
+}
 
-export function invoke<T>(command: string, args?: InvokeArgs): Promise<T> {
-  const trace = operations.has(command) && (command !== "media_backup" || !!(args && "mode" in args && args.mode)) && !(args && "action" in args && args.action === "status");
-  if (trace) record(command, "start");
-  const task = args === undefined ? native<T>(command) : native<T>(command, args);
-  if (trace) void task.then(() => record(command), () => record(command, "error"));
-  return task;
+function resultError(command: string, step: Step | undefined, result: unknown): Reason | undefined {
+  if (command === "mouse_lease" || command === "clip_lease")
+    return step !== "close" && result === false ? "offline" : undefined;
+  if (command === "lan_sharing_status" || command === "baidu_auth_status") {
+    const snapshot = fields(result);
+    if (snapshot.network_changed) return "offline";
+    if (snapshot.error) return reasonFor(snapshot.error);
+  }
+  if (command === "check_update" || command === "update_progress") {
+    const update = fields(result);
+    if (update.phase === "failed" || (command === "update_progress" && !update.phase))
+      return reasonFor(update.message);
+  }
+  if (command === "bt_tasks" && step === "list" && Array.isArray(result) &&
+      result.some(task => task.state === "error")) return "unknown";
+}
+
+export function invoke<T>(command: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
+  const call = () => options !== undefined ? native<T>(command, args, options)
+    : args === undefined ? native<T>(command) : native<T>(command, args);
+  if (!("__TAURI_INTERNALS__" in window) ||
+      !(owns(catalog.commands, command) || owns(catalog.monitors, command))) return call();
+
+  const step = stepFor(command, args);
+  const quiet = owns(catalog.monitors, command) || step === "status" || step === "list";
+  const finish = quiet ? undefined : beginTrace(command, step);
+  function failed(error: unknown) {
+    if (command === "screen_read" && error === "等待对方向本机投屏…") return;
+    const reason = reasonFor(error);
+    if (finish) finish(reason === "cancel" ? "cancel" : "error", step, reason);
+    else observe(command, step, reason);
+  }
+  function completed(value: T) {
+    if (command === "media_backup" && step === "status") {
+      // WorkManager may have run without a webview. Only recognize known
+      // status prefixes, never parse a filename shown during an upload.
+      const message = fields(value).message;
+      if (typeof message === "string") {
+        if (/^(缺少相册权限|文件夹权限已失效)/.test(message)) observe("album_worker", "status", "denied");
+        else if (message.startsWith("请重新授权百度网盘")) observe("album_worker", "status", "auth");
+        else if (/^(请检查网络及云盘授权|后台备份中断|无法加载备份组件)/.test(message))
+          observe("album_worker", "status", "unknown");
+        else if (/^上次自动备份 · 上传 \d+ · 跳过 \d+ · 失败 /.test(message))
+          observe("album_worker", "status", message.endsWith("缺少相册权限") ? "denied"
+            : message.endsWith("失败 0") ? undefined : "unknown");
+      }
+    }
+    const reason = resultError(command, step, value);
+    if (!finish) return observe(command, step, reason);
+    if (reason) return finish("error", step, reason);
+    if (command === "local_profile" && fields(value).done === false) return finish("cancel");
+    if (command === "local_profile" && fields(value).remembered === false) return finish("partial", "save", "storage");
+    if (command === "mac_folder_backup" && step === "run" && fields(value).incomplete)
+      return finish("partial", "run", reasonFor(fields(value).message));
+    finish("ok");
+  }
+  try {
+    const task = call();
+    // Keep the original result, rejection and timing. A failed log write must
+    // not turn into another unhandled rejection.
+    void task.then(completed, failed).catch(() => {});
+    return task;
+  } catch (error) {
+    failed(error);
+    throw error;
+  }
 }

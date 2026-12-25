@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 
 export type Bookmark = { url: string; title: string; category?: string };
 const key = "browser.bookmarks";

@@ -2,7 +2,8 @@
 import InlineDetails from "./InlineDetails.vue";
 import { computed, onBeforeUnmount, ref } from "vue";
 import { lanFileSize } from "./lanFileSize";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
+import { readChunk } from "./operationLog";
 import { Check, File, FileUp, ImagePlus, RotateCcw, Send, X } from "@lucide/vue";
 
 const props = defineProps<{ link: string; name: string }>();
@@ -56,9 +57,8 @@ async function send() {
       try {
         while (bytes.value < file.size && !cancelling.value) {
           const offset = bytes.value;
-          const data = await file.slice(offset, offset + chunkSize).arrayBuffer();
+          const data = await readChunk(file, offset, chunkSize, "peer");
           if (cancelling.value) break;
-          if (!data.byteLength) throw new Error("empty read");
           await invoke("peer_file_chunk", data, {
             headers: { "x-file-id": id, "x-file-offset": String(offset) }
           });

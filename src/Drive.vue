@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reasonFor } from "./operationLog";
 import { HardDrive, Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { Channel } from "@tauri-apps/api/core";
@@ -202,13 +203,14 @@ async function playNative() {
   }
 }
 function imageError(event: Event) {
-  record("drive_image", "error");
   const image = preview.value;
   if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
   if (image.url.startsWith("http://127.0.0.1:")) {
+    record("drive_image", "retry", { step:"loopback" });
     image.url = convertFileSrc(image.ticket, "drive");
     return;
   }
+  record("drive_image", "error", { step:"protocol" });
   fail("图片预览失败，请重试或下载原文件。");
 }
 
@@ -217,13 +219,16 @@ function mediaError(player: HTMLMediaElement | null) {
   if (!current || !player || media.value !== player || disposed || nativePlaying.value) return;
   const code = player.error?.code;
   if (code === 1) return; // User abort or a superseded resource.
+  const reason = code === 2 ? "network" : code === 3 ? "decode" : code === 4 ? "unsupported" : "unknown";
   if (!refreshed && code !== 3) {
+    record("media_player", "retry", { step:"load", reason });
     refreshed = true;
     if (player.currentTime > 0) resumeAt = player.currentTime;
     void open(current.file, true, true);
     return;
   }
   if (current.native_video) {
+    record("media_player", "error", { step:"decode", reason });
     ready();
     playbackNotice.value = "兼容播放失败，请重试或手动选择系统播放器。";
     return;
@@ -250,6 +255,9 @@ function close() {
 function fail(reason: string) {
   const file = currentFile.value;
   if (failure.value || !file) return;
+  if (kind(file) !== "photo") record("media_player", "error", {
+    step: buffering.value ? "buffer" : preview.value ? "decode" : "load", reason: reasonFor(reason)
+  });
   if (media.value?.currentTime) resumeAt = media.value.currentTime;
   close();
   pending.value = file;
@@ -260,6 +268,7 @@ function watchBuffer() {
   clearTimeout(timer);
   timer = setTimeout(() => {
     if (preview.value?.native_video) {
+      record("media_player", "paused", { step:"buffer", reason:"timeout" });
       ready();
       manualPlay.value = true;
       playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";

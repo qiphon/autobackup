@@ -2,7 +2,7 @@
 import InlineDetails from "./InlineDetails.vue";
 import { BookOpen } from "@lucide/vue";
 import { ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 const portal = "https://pan.baidu.com/union";
 const error = ref(false);
 async function visit() {

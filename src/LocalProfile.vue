@@ -2,7 +2,7 @@
 import FeaturePanel from "./FeaturePanel.vue";
 import { ArchiveRestore } from "@lucide/vue";
 import { ref, onMounted } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
 import { readScopes, type ProfileResult } from "./profileSettings";
 
 const props = defineProps<{ folder:string; canExport:boolean; pending:boolean; blocked:boolean }>();

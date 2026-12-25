@@ -59,7 +59,6 @@ async function poll() {
     const status = await invoke<Progress>("update_progress");
     if (current !== session || !update.value) return;
     if (!status?.phase || status.phase === "failed") {
-      record("update_progress", "error");
       message.value = status?.message || "下载任务已结束，请重新检查升级。";
       stop();
       return;

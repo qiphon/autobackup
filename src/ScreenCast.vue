@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
+import { record, reasonFor } from "./operationLog";
 import { ExternalLink, Monitor, ScreenShare, X } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
@@ -151,6 +152,7 @@ async function start(peer: Peer) {
   sending.value = peer;
   problem.value = "";
   try {
+    record("screen_capture", "start", { step:"capture" });
     let video: HTMLVideoElement | undefined;
     const canvas = document.createElement("canvas");
     if (platform.value !== "android" && platform.value !== "ios") {
@@ -168,6 +170,7 @@ async function start(peer: Peer) {
     await invoke("screen_start", { link: peer.link, edge: quality.value });
     if (id !== generation) return;
     pending.value = false;
+    record("screen_capture", "ok", { step:"stream" });
     async function tick() {
       const started = performance.now();
       if (id !== generation) return;
@@ -189,6 +192,7 @@ async function start(peer: Peer) {
         if (id === generation) timer = setTimeout(tick, video ? frameDelay(started) : 1000);
       } catch (e) {
         if (id === generation) {
+          record("screen_capture", "error", { step:"stream", reason:reasonFor(e) });
           problem.value = typeof e === "string" ? e : "投屏已中断。";
           await stop();
         }
@@ -197,6 +201,7 @@ async function start(peer: Peer) {
     void tick();
   } catch (e) {
     if (id !== generation) return;
+    record("screen_capture", "error", { step:"capture", reason:reasonFor(e) });
     problem.value = typeof e === "string" ? e : "屏幕采集已取消或不可用。";
     await stop();
   }

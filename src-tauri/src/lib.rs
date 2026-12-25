@@ -24,6 +24,7 @@ mod mac_folder;
 mod permissions;
 mod update;
 mod log_store;
+mod log_event;
 mod system_log;
 #[cfg(windows)]
 mod windows_admin;

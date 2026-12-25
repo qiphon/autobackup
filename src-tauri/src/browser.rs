@@ -191,6 +191,9 @@ fn queue_download(
         #[cfg(mobile)]
         show_progress(app.clone(), id.clone());
         if at_capacity {
+            drop(items);
+            crate::log_event::DownloadTrace::new(crate::system_log::directory(&app).ok())
+                .log("error", "queue", Some("busy"));
             return;
         }
     }
@@ -240,6 +243,8 @@ fn start_transfer(
 ) {
     let records = Arc::clone(&app.state::<BrowserDownloads>().records);
     tauri::async_runtime::spawn(async move {
+        let trace = crate::log_event::DownloadTrace::new(crate::system_log::directory(&app).ok());
+        trace.log("start", "transfer", None);
         let tracking = records.clone();
         let key = id.clone();
         let report = move |bytes: u64, total: Option<u64>| {
@@ -252,30 +257,42 @@ fn start_transfer(
         };
         let saving = records.clone();
         let save_id = id.clone();
+        let save_trace = trace.clone();
         let begin_save = move || {
             let mut items = saving.lock().map_err(|_| "无法读取下载记录。")?;
             let task = items.iter_mut().find(|item| item.id == save_id && item.status == "downloading")
                 .ok_or("下载已中断。")?;
             task.status = "saving";
+            drop(items);
+            save_trace.log("start", "save", None);
             Ok::<(), &'static str>(())
         };
         let result = save_download(&app, request, report, signal, begin_save).await;
-        if let Ok(mut items) = records.lock() {
-            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
-                if item.status == "cancelled" { return; }
-                match result {
-                    Ok((name, location, seed)) => {
-                        item.seed = seed;
-                        item.name = name;
-                        item.status = "saved";
-                        item.request = None;
-                        item.detail = location;
-                    }
-                    Err(error) => {
-                        item.status = "failed";
-                        item.detail = error;
-                    }
-                }
+        // Drop the records lock before touching the log file.
+        let mut items = match records.lock() {
+            Ok(items) => items,
+            Err(_) => return trace.log("error", "save", Some("busy")),
+        };
+        let Some(item) = items.iter_mut().find(|item| item.id == id && item.status != "cancelled") else {
+            drop(items);
+            return trace.log("cancel", "transfer", None);
+        };
+        match result {
+            Ok((name, location, seed)) => {
+                item.seed = seed;
+                item.name = name;
+                item.status = "saved";
+                item.request = None;
+                item.detail = location;
+                drop(items);
+                trace.log("ok", "save", None);
+            }
+            Err(error) => {
+                let saving = item.status == "saving";
+                item.status = "failed";
+                item.detail = error.clone();
+                drop(items);
+                trace.failed(saving, &error);
             }
         }
     });

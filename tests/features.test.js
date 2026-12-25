@@ -1575,17 +1575,22 @@ it("设置按需打开本机日志，支持翻页、刷新和关闭", async () =
   expect(view.find("#system-log").exists()).toBe(false);
 });
 
-it("诊断日志只记录操作和状态，跳过轮询，不传递配对码或错误详情", async () => {
+it("诊断日志关联配对阶段、耗时和状态，跳过正常轮询，不传递配对码或原始错误", async () => {
   const { invoke: traced } = await import("../src/diagnostics");
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   try {
     responses.lan_sharing_connect = () => Promise.reject("secret URL");
     await expect(traced("lan_sharing_connect", {pin:"private"})).rejects.toBe("secret URL");
     await traced("lan_sharing_status");
-    expect(invoke.mock.calls.filter(([cmd]) => cmd === "write_system_log")).toEqual([
-      ["write_system_log", {event:"lan_sharing_connect", state:"start"}],
-      ["write_system_log", {event:"lan_sharing_connect", state:"error"}],
+    const calls = invoke.mock.calls.filter(([cmd]) => cmd === "write_system_log");
+    const trace = calls[0][1].details.trace;
+    expect(trace).toEqual(expect.any(Number));
+    expect(calls).toEqual([
+      ["write_system_log", {event:"lan_sharing_connect", state:"start", details:{trace, step:"pin"}}],
+      ["write_system_log", {event:"lan_sharing_connect", state:"error",
+        details:{trace, step:"pin", reason:"unknown", elapsedMs:expect.any(Number)}}],
     ]);
+    expect(JSON.stringify(calls)).not.toMatch(/private|secret URL/);
   } finally { vi.unstubAllGlobals(); }
 });
 

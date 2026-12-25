@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from "vue";
 import { FileUp, Send } from "@lucide/vue";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./diagnostics";
+import { readChunk } from "./operationLog";
 
 const props = defineProps<{ code: string; disabled: boolean }>();
 const emit = defineEmits<{ published: [] }>();
@@ -41,7 +42,7 @@ async function send() {
       const id = await invoke<string>("browser_file_start", {code:props.code, name:file.name, size:file.size});
       try {
         for (let offset = 0; offset < file.size && !cancelled; offset += chunkSize) {
-          const data = await file.slice(offset, offset + chunkSize).arrayBuffer();
+          const data = await readChunk(file, offset, chunkSize, "web");
           if (cancelled) break;
           await invoke("browser_file_chunk", data, {
             headers: {"x-file-id":id, "x-file-offset":String(offset)}

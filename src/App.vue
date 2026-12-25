@@ -2,6 +2,7 @@
 import { Cloud, PanelsTopLeft, Settings, Images, HardDrive, Network, Globe } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
+import { record, reasonFor } from "./operationLog";
 import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
@@ -21,7 +22,7 @@ import { savedPreferences } from "./browserPreferences";
 import { listen } from "@tauri-apps/api/event";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowUpRight, Check, CircleAlert, CloudUpload,
   Image, KeyRound, LoaderCircle, LockKeyhole, Video,
@@ -91,6 +92,12 @@ async function openBrowserTab() {
 }
 
 const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
+watch(() => settingsOpen.value ? "settings" as const : page.value, step => {
+  record("navigation", "ok", { step });
+});
+onErrorCaptured(error => {
+  record("frontend", "error", { step:"vue", reason:reasonFor(error) });
+});
 const appKey = ref("");
 const secretKey = ref("");
 const recovery = ref<string>();
@@ -273,6 +280,7 @@ function back(event: Event) {
   event.preventDefault();
 }
 async function confirmExit() {
+  record("lifecycle", "start", { step:"exit" });
   try { await invoke("plugin:app|exit", { code: 0 }); }
   catch { exitError.value = "无法退出，请重试。"; }
 }

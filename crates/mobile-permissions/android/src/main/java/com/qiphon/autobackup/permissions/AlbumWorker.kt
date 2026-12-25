@@ -188,6 +188,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
         check(valid())
         if (op != "name") check(online())
         val request = JSONObject().put("op", op).put("folder", folder).apply(setup)
+            .put("logRoot", applicationContext.applicationInfo.dataDir)
         return JSONObject(transfer(request.toString()))
     }
 
