@@ -96,7 +96,8 @@ jobs:
       - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
       - name: Test paired keyboard and pointer controls
         working-directory: src-tauri/gen/android
-        run: bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest
+        # Gradle also configures :app. Unit tests do not need the APK signing credentials.
+        run: env -u AUTOBACKUP_SIGNER bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest
       - uses: actions/upload-artifact@v6
         with:
           name: autobackup-android-arm64-debug
