@@ -305,7 +305,7 @@ onUnmounted(() => {
         <button data-variant="primary" @click="settingsOpen = true">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
       </section>
     </template>
-    <LanTransfer v-if="page === 'lan'" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
+    <LanTransfer v-if="page === 'lan'" :settings-open="settingsOpen || confirmingExit" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
     <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">

@@ -49,3 +49,7 @@ keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust",
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+enigo = "0.6.1"
+keycode = "1"

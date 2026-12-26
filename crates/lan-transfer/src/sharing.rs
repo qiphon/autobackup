@@ -1,3 +1,4 @@
+pub mod input;
 use crate::{HttpError, Receiver, authorized, invite_url, lan_ip};
 use axum::body::Bytes;
 use axum::{
@@ -92,6 +93,7 @@ struct Peer {
     grant: String,
     key: [u8; 32],
     missed: u32,
+    input: input::Channel,
 }
 
 pub struct Sharing {
@@ -201,6 +203,7 @@ impl Sharing {
                 grant,
                 key,
                 missed: 0,
+                input: input::Channel::default(),
             },
         );
         if sessions {
@@ -237,6 +240,7 @@ impl Sharing {
             peers.remove(link);
         } else {
             peer.missed += 1;
+            peer.input = input::Channel::default();
         }
     }
 

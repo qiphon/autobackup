@@ -4,155 +4,6 @@ use serde::Deserialize;
 use std::io::Write;
 use url::Url;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delete_checks_identity_and_item_result() {
-        let mut server = mockito::Server::new();
-        let mut client = BaiduClient::new().unwrap();
-        client.netdisk = Url::parse(&server.url()).unwrap();
-        let meta = server
-            .mock("GET", "/rest/2.0/xpan/multimedia")
-            .match_query(mockito::Matcher::Any)
-            .with_body(r#"{"errno":0,"list":[{"fs_id":42,"path":"/a b","size":8,"isdir":0}]}"#)
-            .expect(4)
-            .create();
-        assert!(client.delete_drive_file("token", "/", 43, "a b").is_err());
-        assert!(client.delete_drive_file("token", "/", 42, "other").is_err());
-        assert!(
-            client
-                .delete_drive_file("token", "/", 42, "../a b")
-                .is_err()
-        );
-        for code in [0, -9] {
-            let post = server
-                .mock("POST", "/rest/2.0/xpan/file")
-                .match_query(mockito::Matcher::UrlEncoded(
-                    "opera".into(),
-                    "delete".into(),
-                ))
-                .match_body(mockito::Matcher::UrlEncoded(
-                    "filelist".into(),
-                    r#"["/a b"]"#.into(),
-                ))
-                .with_body(serde_json::json!({"errno":0,"info":[{"errno":code}]}).to_string())
-                .create();
-            assert_eq!(
-                client.delete_drive_file("token", "/", 42, "a b").is_ok(),
-                code == 0
-            );
-            post.assert();
-            post.remove();
-        }
-        meta.assert();
-        meta.remove();
-        let folder = server
-            .mock("GET", "/rest/2.0/xpan/multimedia")
-            .match_query(mockito::Matcher::Any)
-            .with_body(r#"{"errno":0,"list":[{"fs_id":42,"path":"/a b","size":0,"isdir":1}]}"#)
-            .create();
-        assert!(matches!(
-            client.delete_drive_file("token", "/", 42, "a b"),
-            Err(Error::InvalidInput(_))
-        ));
-        folder.assert();
-    }
-
-    #[test]
-    fn delete_folder_requires_exact_child_and_type() {
-        let mut server = mockito::Server::new();
-        let mut client = BaiduClient::new().unwrap();
-        client.netdisk = Url::parse(&server.url()).unwrap();
-        let remove = |name| client.delete_drive_item("token", "/相册", 42, name, true);
-        for invalid in ["", ".", "..", "子/目录", "/"] {
-            assert!(matches!(remove(invalid), Err(Error::InvalidInput(_))));
-        }
-        for isdir in [0, 1] {
-            let meta = server.mock("GET", "/rest/2.0/xpan/multimedia")
-                .match_query(mockito::Matcher::Any)
-                .with_body(serde_json::json!({"errno":0,"list":[{"fs_id":42,"path":"/相册/旅行 & 家人","size":0,"isdir":isdir}]}).to_string())
-                .create();
-            let post = server
-                .mock("POST", "/rest/2.0/xpan/file")
-                .match_query(mockito::Matcher::UrlEncoded(
-                    "opera".into(),
-                    "delete".into(),
-                ))
-                .match_body(mockito::Matcher::UrlEncoded(
-                    "filelist".into(),
-                    r#"["/相册/旅行 & 家人"]"#.into(),
-                ))
-                .with_body(r#"{"errno":0,"info":[{"errno":0}]}"#)
-                .expect(isdir)
-                .create();
-            assert_eq!(remove("旅行 & 家人").is_ok(), isdir == 1);
-            meta.assert();
-            post.assert();
-            meta.remove();
-            post.remove();
-        }
-    }
-
-    #[test]
-    fn playback_requires_the_requested_bytes_and_bounds() {
-        let mut server = mockito::Server::new();
-        let source = DriveSource {
-            entry: Metadata {
-                fs_id: 1,
-                path: "/a.mp4".into(),
-                size: 8,
-                dlink: String::new(),
-                md5: None,
-            },
-            link: Url::parse(&format!("{}/video", server.url())).unwrap(),
-        };
-        let client = BaiduClient::new().unwrap();
-        for (status, range, data, valid) in [
-            (206, "bytes 2-4/8", "abc", true),
-            (206, "bytes 0-2/8", "abc", false),
-            (206, "bytes 2-4/8", "ab", false),
-            (200, "bytes 2-4/8", "abc", false),
-        ] {
-            let stream = server
-                .mock("GET", "/video")
-                .match_header("range", "bytes=2-4")
-                .match_header("user-agent", "pan.baidu.com")
-                .with_status(status)
-                .with_header("content-range", range)
-                .with_body(data)
-                .create();
-            let result = client.media_bytes(&source, 2, 4);
-            assert_eq!(result.is_ok(), valid);
-            if valid {
-                assert_eq!(result.unwrap(), b"abc");
-            }
-            stream.assert();
-            server.reset();
-        }
-        assert!(client.media_bytes(&source, 5, 8).is_err());
-    }
-
-    #[test]
-    fn restricts_download_links_and_redirects_to_baidu() {
-        for url in [
-            "https://d.pcs.baidu.com/file",
-            "https://cdn.baidupcs.com/file",
-        ] {
-            assert!(permitted(&Url::parse(url).unwrap()));
-        }
-        for url in [
-            "http://d.pcs.baidu.com/file",
-            "https://pcs.baidu.com.example.org/file",
-            "https://foo:bar@d.pcs.baidu.com/file",
-            "https://d.pcs.baidu.com:1234/file",
-        ] {
-            assert!(!permitted(&Url::parse(url).unwrap()));
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct FileList<T> {
     list: Vec<T>,
@@ -520,5 +371,154 @@ impl DriveSource {
     }
     pub fn path(&self) -> &str {
         &self.entry.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_checks_identity_and_item_result() {
+        let mut server = mockito::Server::new();
+        let mut client = BaiduClient::new().unwrap();
+        client.netdisk = Url::parse(&server.url()).unwrap();
+        let meta = server
+            .mock("GET", "/rest/2.0/xpan/multimedia")
+            .match_query(mockito::Matcher::Any)
+            .with_body(r#"{"errno":0,"list":[{"fs_id":42,"path":"/a b","size":8,"isdir":0}]}"#)
+            .expect(4)
+            .create();
+        assert!(client.delete_drive_file("token", "/", 43, "a b").is_err());
+        assert!(client.delete_drive_file("token", "/", 42, "other").is_err());
+        assert!(
+            client
+                .delete_drive_file("token", "/", 42, "../a b")
+                .is_err()
+        );
+        for code in [0, -9] {
+            let post = server
+                .mock("POST", "/rest/2.0/xpan/file")
+                .match_query(mockito::Matcher::UrlEncoded(
+                    "opera".into(),
+                    "delete".into(),
+                ))
+                .match_body(mockito::Matcher::UrlEncoded(
+                    "filelist".into(),
+                    r#"["/a b"]"#.into(),
+                ))
+                .with_body(serde_json::json!({"errno":0,"info":[{"errno":code}]}).to_string())
+                .create();
+            assert_eq!(
+                client.delete_drive_file("token", "/", 42, "a b").is_ok(),
+                code == 0
+            );
+            post.assert();
+            post.remove();
+        }
+        meta.assert();
+        meta.remove();
+        let folder = server
+            .mock("GET", "/rest/2.0/xpan/multimedia")
+            .match_query(mockito::Matcher::Any)
+            .with_body(r#"{"errno":0,"list":[{"fs_id":42,"path":"/a b","size":0,"isdir":1}]}"#)
+            .create();
+        assert!(matches!(
+            client.delete_drive_file("token", "/", 42, "a b"),
+            Err(Error::InvalidInput(_))
+        ));
+        folder.assert();
+    }
+
+    #[test]
+    fn delete_folder_requires_exact_child_and_type() {
+        let mut server = mockito::Server::new();
+        let mut client = BaiduClient::new().unwrap();
+        client.netdisk = Url::parse(&server.url()).unwrap();
+        let remove = |name| client.delete_drive_item("token", "/相册", 42, name, true);
+        for invalid in ["", ".", "..", "子/目录", "/"] {
+            assert!(matches!(remove(invalid), Err(Error::InvalidInput(_))));
+        }
+        for isdir in [0, 1] {
+            let meta = server.mock("GET", "/rest/2.0/xpan/multimedia")
+                .match_query(mockito::Matcher::Any)
+                .with_body(serde_json::json!({"errno":0,"list":[{"fs_id":42,"path":"/相册/旅行 & 家人","size":0,"isdir":isdir}]}).to_string())
+                .create();
+            let post = server
+                .mock("POST", "/rest/2.0/xpan/file")
+                .match_query(mockito::Matcher::UrlEncoded(
+                    "opera".into(),
+                    "delete".into(),
+                ))
+                .match_body(mockito::Matcher::UrlEncoded(
+                    "filelist".into(),
+                    r#"["/相册/旅行 & 家人"]"#.into(),
+                ))
+                .with_body(r#"{"errno":0,"info":[{"errno":0}]}"#)
+                .expect(isdir)
+                .create();
+            assert_eq!(remove("旅行 & 家人").is_ok(), isdir == 1);
+            meta.assert();
+            post.assert();
+            meta.remove();
+            post.remove();
+        }
+    }
+
+    #[test]
+    fn playback_requires_the_requested_bytes_and_bounds() {
+        let mut server = mockito::Server::new();
+        let source = DriveSource {
+            entry: Metadata {
+                fs_id: 1,
+                path: "/a.mp4".into(),
+                size: 8,
+                dlink: String::new(),
+                md5: None,
+            },
+            link: Url::parse(&format!("{}/video", server.url())).unwrap(),
+        };
+        let client = BaiduClient::new().unwrap();
+        for (status, range, data, valid) in [
+            (206, "bytes 2-4/8", "abc", true),
+            (206, "bytes 0-2/8", "abc", false),
+            (206, "bytes 2-4/8", "ab", false),
+            (200, "bytes 2-4/8", "abc", false),
+        ] {
+            let stream = server
+                .mock("GET", "/video")
+                .match_header("range", "bytes=2-4")
+                .match_header("user-agent", "pan.baidu.com")
+                .with_status(status)
+                .with_header("content-range", range)
+                .with_body(data)
+                .create();
+            let result = client.media_bytes(&source, 2, 4);
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert_eq!(result.unwrap(), b"abc");
+            }
+            stream.assert();
+            server.reset();
+        }
+        assert!(client.media_bytes(&source, 5, 8).is_err());
+    }
+
+    #[test]
+    fn restricts_download_links_and_redirects_to_baidu() {
+        for url in [
+            "https://d.pcs.baidu.com/file",
+            "https://cdn.baidupcs.com/file",
+        ] {
+            assert!(permitted(&Url::parse(url).unwrap()));
+        }
+        for url in [
+            "http://d.pcs.baidu.com/file",
+            "https://pcs.baidu.com.example.org/file",
+            "https://foo:bar@d.pcs.baidu.com/file",
+            "https://d.pcs.baidu.com:1234/file",
+        ] {
+            assert!(!permitted(&Url::parse(url).unwrap()));
+        }
     }
 }

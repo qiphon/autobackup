@@ -11,6 +11,18 @@ src=crates/mobile-permissions/android/src/main/java/com/qiphon/autobackup/permis
 kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.jar && java -jar /tmp/qr.jar
 ```
 
+## 键鼠回归
+
+行为参考 [TwinDesk f8eb782](https://github.com/InukaAsith/TwinDesk/tree/f8eb78214ff691fc3c5306b96bd1f0857992d2ca)。先运行上面的前端、局域网和应用层测试。Tauri 首次生成 Android 的 Gradle 设置后，在 `src-tauri/gen/android` 中运行 `bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest`。
+
+| 参考行为 | 自动测试 |
+| --- | --- |
+| 触控板、软键盘、空中鼠标、输入法提交与快速切换 | `tests/input.test.js` |
+| 四边穿屏与返回、按住修饰键穿屏、Scroll Lock/F14、Esc | `tests/input-edge.test.js`、`src-tauri/src/input_edge.rs` |
+| `inputlane-kvm` 的移动与点击顺序、拒绝重放、切换授权 | `crates/lan-transfer/src/socket_tests.rs` 和 `sharing/input/tests.rs`，Linux 上用不同回环地址配对 |
+| `remote-input` 的按下与抬起映射、修饰键修复、中断复位、接收权限 | `src-tauri/src/input_desktop/tests.rs` 和 `src-tauri/src/input/tests.rs` |
+| Android 指针、拖拽及滚轮手势、编辑选区、授权超时 | `RemoteInputTest.kt` |
+
 ## 真机验收
 
 每次记录系统、设备、提交、实际结果和失败步骤。使用独立测试账号与临时文件。
@@ -30,6 +42,9 @@ kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.j
 | 互传 | 两台设备同网发现，修改昵称，错误配对码再正确配对，交换图片、文件和文字 | 错码拒绝，正确设备收取，关闭共享后停止发现 |
 | 设备连接 | 电脑出示二维码，手机取消扫码后再扫码确认，另一台设备在屏蔽组播的网络手动输入地址和配对码 | 取消时不发起连接，旧码使用后失效，两台设备均可传输 |
 | 断开与恢复 | 同一地址短暂断网再恢复，单独断开一台设备，访问其原发送页 | 网络恢复后可继续共享，被撤销的链接失效，另一设备仍可用 |
+| 键鼠 | 先不授权，再仅允许键盘，最后授权两者。按住 Shift 或拖拽时断网 | 未授权时无输入，仅键盘时鼠标无效，断网后不粘键，重连需重新授权 |
+| 穿屏 | 两台电脑从左、右、上、下边缘分别穿屏，在对方文档中输入并返回 | 切入位置比例正确，退出后按键只留在本机，Esc 和失焦可结束控制 |
+| Android 键鼠 | 手动启用无障碍服务并授权，在普通编辑器测试粘贴、中文、退格、拖拽和停止 | 操作只作用于已授权的设备，点击悬浮停止按钮或锁屏后不再响应 |
 | 接收记录 | 链接接收同名文件，重启后逐条下载，停用旧链接 | 独立记录可恢复，旧地址不能继续接收 |
 | 浏览器 | 打开网页并后退、刷新、关闭，下载同名文件和不支持分段的文件 | 系统下载目录可找到完整文件，历史记录匹配，无覆盖 |
 | 浏览器扫码 | Android 和 iOS 轻触「••• → 扫一扫」，依次拒绝相机、取消、扫描文本、扫描带查询参数的 HTTPS 地址 | 前三次不跳转，最后只打开一次，返回可回到原页面，退出扫码后相机关闭 |

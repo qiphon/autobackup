@@ -157,6 +157,7 @@ pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
     active.take();
+    crate::input::stop(&app, None).await;
     crate::cast::stop(&app).await;
     #[cfg(mobile)]
     {
@@ -237,6 +238,7 @@ pub async fn lan_sharing_connect(
 
 #[tauri::command]
 pub async fn lan_sharing_disconnect(app: AppHandle, link: String) -> Result<(), String> {
+    crate::input::stop(&app, Some(&link)).await;
     shared(&app).await?.disconnect(&link).await
 }
 

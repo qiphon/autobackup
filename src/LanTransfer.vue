@@ -4,7 +4,7 @@ import LanSharing from "./LanSharing.vue";
 import { Clipboard, Download, Radio, Send } from "@lucide/vue";
 import { onMounted, onUnmounted, ref } from "vue";
 
-defineProps<{ syncStatus?: string }>();
+defineProps<{ settingsOpen?: boolean; syncStatus?: string }>();
 const emit = defineEmits<{ configurationChanged: [] }>();
 
 type TransferRecord = { id: string; name: string; bytes: number; received_at: number };
@@ -74,7 +74,7 @@ onUnmounted(() => clearInterval(timer));
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
 
-    <LanSharing :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
+    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
 
     <div class="transfer-grid">
       <section aria-labelledby="receive-heading">

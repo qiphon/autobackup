@@ -162,3 +162,145 @@ async fn three_devices_keep_independent_sessions_and_handle_stopped_listener() {
         Some("在线")
     );
 }
+
+// TwinDesk shared/test/inputlane-kvm.js: every click and keystroke must see
+// preceding movement exactly once. Here we exercise the real paired HTTP path.
+#[tokio::test]
+async fn input_requires_independent_consent_and_preserves_order() {
+    use crate::input::InputEvent::*;
+    let fixture = Fixture::new();
+    let (left, _) = fixture.device(2).await;
+    let (right, target) = fixture.device(3).await;
+    let (third, _) = fixture.device(4).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    let other = third.sharing.as_ref().unwrap();
+    sender
+        .connect(target.clone(), receiver.pin().await)
+        .await
+        .unwrap();
+    let link = &sender.connections().await[0].link;
+    let back = &receiver.connections().await[0].link;
+    assert!(sender.send_input(link, &[Reset]).await.is_err());
+    let mut inbox = receiver.allow_input(back).await.unwrap();
+    other
+        .connect(target.clone(), receiver.pin().await)
+        .await
+        .unwrap();
+    assert!(
+        other
+            .send_input(&other.connections().await[0].link, &[Reset])
+            .await
+            .is_err()
+    );
+    assert!(
+        !other
+            .client()
+            .unwrap()
+            .get(format!("{link}/input"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(receiver.send_input(back, &[Reset]).await.is_err());
+    let first = vec![
+        Move { dx: 20, dy: 0 },
+        Button {
+            button: 0,
+            down: true,
+        },
+        Move { dx: 20, dy: 10 },
+    ];
+    let last = vec![
+        Button {
+            button: 0,
+            down: false,
+        },
+        Move { dx: -5, dy: 0 },
+        Key {
+            code: "KeyA".into(),
+            down: true,
+            mods: None,
+            swap: false,
+        },
+        Reset,
+    ];
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                sender.send_input(link, &first).await.unwrap();
+                sender.send_input(link, &last).await.unwrap();
+            },
+            async {
+                for batch in [&first, &last] {
+                    let delivery = inbox.recv().await.unwrap();
+                    assert_eq!(&delivery.events, batch);
+                    delivery.finish(true);
+                }
+            }
+        );
+    })
+    .await
+    .unwrap();
+    drop(inbox);
+    assert!(sender.send_input(link, &[Reset]).await.is_err());
+    let mut renewed = receiver.allow_input(back).await.unwrap();
+    sender.disconnect(link).await.unwrap();
+    assert!(renewed.recv().await.is_none());
+    sender.connect(target, receiver.pin().await).await.unwrap();
+    assert!(
+        sender
+            .send_input(&sender.connections().await[0].link, &[Reset])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn input_rejects_replay_on_current_and_replaced_grants() {
+    use crate::input::{InputEvent, seal};
+    let fixture = Fixture::new();
+    let (left, _) = fixture.device(2).await;
+    let (right, target) = fixture.device(3).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    sender.connect(target, receiver.pin().await).await.unwrap();
+    let link = &sender.connections().await[0].link;
+    let back = &receiver.connections().await[0].link;
+    let mut inbox = receiver.allow_input(back).await.unwrap();
+    let http = sender.client().unwrap();
+    let url = format!("{link}/input");
+    let challenge = http.get(&url).send().await.unwrap().bytes().await.unwrap();
+    let packet = seal(
+        &sender.screen_key(link).await.unwrap(),
+        link,
+        challenge.as_ref().try_into().unwrap(),
+        &[InputEvent::Reset],
+    )
+    .unwrap();
+    let replay = || http.put(&url).body(packet.clone()).send();
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(replay(), async {
+            inbox.recv().await.unwrap().finish(true);
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap().status().is_success());
+    assert!(!replay().await.unwrap().status().is_success());
+    drop(inbox);
+    let mut next = receiver.allow_input(back).await.unwrap();
+    assert!(!replay().await.unwrap().status().is_success());
+    assert!(next.try_recv().is_err());
+    assert_eq!(
+        http.put(&url)
+            .body(vec![0; 131072])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+}

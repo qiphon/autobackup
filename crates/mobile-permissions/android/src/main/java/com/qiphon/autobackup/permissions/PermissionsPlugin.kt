@@ -112,6 +112,41 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         super.onStop()
     }
 
+    private fun inputResult(invoke: Invoke, request: () -> Boolean) {
+        host.runOnUiThread {
+            val ok = try { request() } catch (_: Exception) {
+                RemoteInputService.connected?.stop()
+                false
+            }
+            invoke.resolve(JSObject().apply { put("ok", ok) })
+        }
+    }
+
+    @Command
+    fun inputSettings(invoke: Invoke) = inputResult(invoke) {
+        RemoteInputService.connected?.stop()
+        host.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        true
+    }
+
+    @Command
+    fun inputStart(invoke: Invoke) = inputResult(invoke) {
+        freshInput(invoke.getArgs().optLong("sentAt")) && host.hasWindowFocus() &&
+            RemoteInputService.connected?.start() == true
+    }
+
+    @Command
+    fun inputEvents(invoke: Invoke) = inputResult(invoke) {
+        val args = invoke.getArgs()
+        RemoteInputService.connected?.receive(args.getJSONArray("events"), args.optLong("sentAt")) == true
+    }
+
+    @Command
+    fun inputStop(invoke: Invoke) = inputResult(invoke) {
+        RemoteInputService.connected?.stop()
+        true
+    }
+
     private var pendingScreen = false
 
     @Command

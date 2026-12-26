@@ -94,6 +94,9 @@ jobs:
             sleep "$((attempt * 30))"
           done
       - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
+      - name: Test paired keyboard and pointer controls
+        working-directory: src-tauri/gen/android
+        run: bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest
       - uses: actions/upload-artifact@v6
         with:
           name: autobackup-android-arm64-debug

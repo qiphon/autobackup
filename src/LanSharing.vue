@@ -2,6 +2,7 @@
 import { QrcodeSvg } from "qrcode.vue";
 import { QrCode, ScanLine, Cable, Unplug } from "@lucide/vue";
 import { parseEndpoint, parsePairCode } from "./lanPairing";
+import LanInput from "./LanInput.vue";
 import ScreenCast from "./ScreenCast.vue";
 import { invoke } from "./diagnostics";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
@@ -15,7 +16,7 @@ type Snapshot = {
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
-defineProps<{ syncStatus?: string }>();
+defineProps<{ settingsOpen?: boolean; syncStatus?: string }>();
 const emit = defineEmits<{ configurationChanged: [] }>();
 const snapshot = ref<Snapshot | null>(null);
 const name = ref("");
@@ -277,6 +278,7 @@ onUnmounted(() => clearInterval(timer));
         </li>
       </ul>
       <ScreenCast v-if="snapshot.connections.length" :peers="snapshot.connections" />
+      <LanInput v-if="peer && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)" :key="peer.link" :peer="peer" />
       <div v-if="peer" class="paired">
         <h3>发送给 {{ peer.name }}</h3>
         <div class="controls">

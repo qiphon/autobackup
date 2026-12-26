@@ -10,6 +10,11 @@ mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
+mod input;
+#[cfg(desktop)]
+mod input_desktop;
+#[cfg(desktop)]
+mod input_edge;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod mac_folder;
 mod permissions;
@@ -41,6 +46,7 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
+        .manage(input::Input::default())
         .manage(cast::Cast::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
@@ -108,6 +114,17 @@ pub fn run() {
             lan_sharing::lan_sharing_disconnect,
             lan_sharing::lan_scan_pair,
             lan_sharing::lan_sharing_clipboard,
+            #[cfg(desktop)]
+            input_edge::edge_open,
+            #[cfg(desktop)]
+            input_edge::edge_cross,
+            #[cfg(desktop)]
+            input_edge::edge_close,
+            input::input_allow,
+            input::input_status,
+            input::input_revoke,
+            input::input_send,
+            input::input_settings,
             cast::screen_platform,
             cast::screen_start,
             cast::screen_stop,

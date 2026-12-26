@@ -4,6 +4,7 @@ pub mod beacon;
 pub mod discovery;
 pub mod network;
 pub mod sharing;
+pub use sharing::input;
 
 use axum::{
     Router,
@@ -132,6 +133,10 @@ fn receiver_routes(receiver: Receiver) -> Router {
         )
         .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
         .route("/{token}/screen", get(sharing::screen))
+        .route(
+            "/{token}/input",
+            get(input::challenge).put(input::receive).layer(DefaultBodyLimit::max(input::MAX_PACKET)),
+        )
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
         .with_state(receiver)
