@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import Drive from "./Drive.vue";
+import DriveThumbnail from "./DriveThumbnail.vue";
+import { isPhoto } from "./photo";
 import { invoke } from "./diagnostics";
 import { Folder, FileText } from "@lucide/vue";
 import MacFolderBackup from "./MacFolderBackup.vue";
@@ -9,6 +12,9 @@ const emit = defineEmits<{ working: [busy:boolean] }>();
 type Source = { index: number; name: string; storedName?: string };
 type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
+const gallery = ref<{directory:string; files:Backup[]; id:string}>();
+const galleryView = ref<InstanceType<typeof Drive>>();
+defineExpose({ back: () => galleryView.value?.back() ?? false });
 type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
@@ -88,7 +94,7 @@ onUnmounted(() => { emit("working", false); mounted = false; clearInterval(timer
 const category = ref("");
 function kind(name: string) {
   if (name.startsWith("autobackup-config-") && name.endsWith(".json")) return "配置";
-  if (/\.(jpg|jpeg|png|gif|webp|heic|heif|avif|bmp|dng|tiff?)$/i.test(name)) return "图片";
+  if (isPhoto(name)) return "图片";
   if (/\.(mp4|mov|m4v|3gp|avi|mkv|webm|flv|wmv|mpeg)$/i.test(name)) return "视频";
   if (/\.(mp3|aac|wav|flac|ogg|m4a)$/i.test(name)) return "音频";
   if (/\.(pdf|docx?|xlsx?|pptx?|txt|md|csv)$/i.test(name)) return "文档";
@@ -105,6 +111,7 @@ function size(bytes: number) {
 
 watch(scopes, () => { saveScopes(scopes.value); excluded.value.clear(); selected.value = []; problems.value = []; progress.value = ""; });
 watch(() => props.folder, () => {
+  gallery.value = undefined;
   generation++;
   category.value = "";
   if (mounted) void configure(schedule.value.mode);
@@ -271,7 +278,8 @@ function download(file: Backup) {
 </script>
 
 <template>
-  <section class="file-backup" aria-labelledby="file-backup-heading" :aria-busy="Boolean(active)">
+  <Drive v-if="gallery" ref="galleryView" :gallery="gallery" @dismiss="gallery = undefined" />
+  <section :inert="!!gallery" class="file-backup" aria-labelledby="file-backup-heading" :aria-busy="Boolean(active)">
     <h2 id="file-backup-heading">文件备份与下载</h2>
     <template v-if="android">
       <button type="button" class="secondary" :disabled="!!active" @click="single">上传单个文件</button>
@@ -295,7 +303,7 @@ function download(file: Backup) {
             <li v-for="file in selected.slice(0, limit)" :key="file.index">
               <label class="file-choice"><input type="checkbox" :disabled="!!active" :checked="!excluded.has(file.index)"
                 @change="excluded.has(file.index) ? excluded.delete(file.index) : excluded.add(file.index)" />
-                <span>{{ file.name }}</span></label>
+                <span class="file-name" :title="file.name">{{ file.name }}</span></label>
             </li>
           </ul>
           <button v-if="limit < selected.length" class="secondary" @click="limit += 50">显示更多文件</button>
@@ -336,7 +344,7 @@ function download(file: Backup) {
       <strong>{{ progress || active }}</strong>
       <template v-if="batch">
         <progress :value="batch.done" :max="batch.total" aria-label="已处理文件数" />
-        <span>{{ batch.name }}</span>
+        <span class="file-name" :title="batch.name">{{ batch.name }}</span>
       </template>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -351,7 +359,7 @@ function download(file: Backup) {
       <ul>
         <li v-for="{ source, message } in problems" :key="source.index" class="failed-file">
           <div>
-            <strong>{{ source.name }}</strong>
+            <strong class="file-name" :title="source.name">{{ source.name }}</strong>
             <p>{{ message }}</p>
           </div>
           <button type="button" :aria-label="'重新上传 ' + source.name"
@@ -377,10 +385,16 @@ function download(file: Backup) {
       <small v-if="hasMore">仅统计已加载的文件，加载更多可查看其他备份。</small>
       <ul class="backup-files" v-show="category">
         <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
-          <FileText :size="21" aria-hidden="true" />
-          <span>{{ file.name }} <small>{{ size(file.size) }}</small></span>
+          <DriveThumbnail v-if="category && isPhoto(file.name)" :directory="'/apps/' + folder.trim()" :id="file.id" />
+          <FileText v-else :size="21" aria-hidden="true" />
+          <div class="cloud-info">
+            <span class="file-name" :title="file.name">{{ file.name }}</span>
+            <small>{{ size(file.size) }}</small>
+          </div>
           <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
             :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
+          <button v-if="isPhoto(file.name)" type="button" class="secondary" :disabled="!!active"
+            :aria-label="`预览 ${file.name}`" @click="gallery = {directory:'/apps/' + folder.trim(), files:visibleFiles, id:file.id}">预览</button>
         </li>
       </ul>
     </section>
@@ -406,7 +420,8 @@ function download(file: Backup) {
 .backup-files li, .failure-header, .failed-file { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding-block: 10px; }
 .backup-files li + li, .failed-file { border-top: 1px solid var(--border); }
 .pick-list li { padding: 0; }
-.file-choice, .cloud-file span, .failed-file div { flex: 1; min-width: 0; }
+.file-choice, .cloud-info, .failed-file div { flex: 1; min-width: 0; }
+.cloud-file button { flex: none; }
 .backup-files small { display: block; }
 .failure-header, .failed-file { flex-wrap: wrap; }
 .failed-file div { flex-basis: 150px; }

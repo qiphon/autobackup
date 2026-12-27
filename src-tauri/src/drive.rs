@@ -32,6 +32,24 @@ pub async fn drive_list(
 }
 
 #[tauri::command]
+pub async fn drive_thumbnail(
+    app: AppHandle,
+    auth: State<'_, AuthSession>,
+    directory: String,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        BaiduClient::new()?.thumbnail(&tokens.access_token, &directory, id)
+    })
+    .await
+    .map_err(|_| "读取缩略图中断")?
+    .map(tauri::ipc::Response::new)
+    .map_err(|_| "缩略图暂不可用".to_owned())
+}
+
+#[tauri::command]
 pub async fn drive_delete(
     app: AppHandle,
     auth: State<'_, AuthSession>,
@@ -147,6 +165,9 @@ fn media_type(path: &str) -> Option<&'static str> {
             "gif" => "image/gif",
             "avif" => "image/avif",
             "bmp" => "image/bmp",
+            "heic" => "image/heic",
+            "heif" => "image/heif",
+            "tif" | "tiff" => "image/tiff",
             "mp3" => "audio/mpeg",
             "m4a" => "audio/mp4",
             "aac" => "audio/aac",
@@ -380,6 +401,15 @@ pub fn protocol(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn photo_mime_types() {
+        assert_eq!(media_type("/photos/假期.JPG "), Some("image/jpeg"));
+        assert_eq!(media_type("/photos/a.HEIC"), Some("image/heic"));
+        assert_eq!(media_type("/photos/a.heif"), Some("image/heif"));
+        assert_eq!(media_type("/photos/a.TIF"), Some("image/tiff"));
+        assert_eq!(media_type("/photos/a.tiff"), Some("image/tiff"));
+    }
+
     #[test]
     fn audio_mime_types() {
         assert_eq!(media_type("/song.Mp3 "), Some("audio/mpeg"));
