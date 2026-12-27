@@ -1066,9 +1066,9 @@ it("网盘未连接时导入书签提示先授权", async () => {
   expect(invoke).not.toHaveBeenCalledWith("list_file_backups",expect.anything());
 });
 
-it("视频优先使用 liberika，解码失败释放内核并复用原播放链接", async () => {
+it("MKV 视频优先使用 liberika，解码失败释放内核并复用原播放链接", async () => {
   const player = Object.assign(new EventTarget(), {
-    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}),
+    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}), seek: vi.fn(async () => {}),
     play: vi.fn(async () => {}), destroy: vi.fn(async () => {}), currentTime: 12,
   });
   for (const api of ["VideoDecoder", "AudioDecoder", "OffscreenCanvas"]) vi.stubGlobal(api, class {});
@@ -1083,7 +1083,14 @@ it("视频优先使用 liberika，解码失败释放内核并复用原播放链�
     await vi.waitFor(() => expect(player.play).toHaveBeenCalled());
     expect(player.open).toHaveBeenCalledWith(responses.drive_preview.url);
     expect(view.find("video").exists()).toBe(false);
+    const slider = view.get('[aria-label="播放进度"]');
+    slider.element.value = "67";
+    await slider.trigger("input");
     player.dispatchEvent(new Event("timeupdate"));
+    await flushPromises();
+    expect(slider.element.valueAsNumber).toBe(67);
+    await slider.trigger("change");
+    expect(player.seek).toHaveBeenCalledWith(67);
     player.dispatchEvent(new Event("error"));
     await flushPromises();
     expect(player.destroy).toHaveBeenCalledTimes(1);
@@ -1650,30 +1657,65 @@ it("关闭长时间加载的 liberika 释放流，迟到的初始化结果不会
   }
 });
 
-it("视频缓存完成前不启动播放器，关闭时取消并忽略迟到的结果", async () => {
-  let finish;
-  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
-    progress.onmessage([512, 1024]);
-    finish = resolve;
-  });
+function cacheProgress() {
+  return invoke.mock.calls.filter(([op]) => op === "drive_preview").at(-1)[1].progress;
+}
+
+it("取得网盘链接后立即播放，关闭和切换后忽略上一段的缓存回调", async () => {
   const view = await androidVideo();
-  expect(view.text()).toContain("正在缓存视频 · 50%");
-  expect(view.find("video,canvas").exists()).toBe(false);
+  expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+  const old = cacheProgress();
   await click(view, "关闭预览");
   expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
-  finish();
+  responses.drive_preview = { ticket:"next", url:"http://127.0.0.1:49153/next", native_video:true };
+  await view.get("[data-entry]").trigger("click");
   await flushPromises();
-  expect(view.find("video,canvas").exists()).toBe(false);
+  cacheProgress().onmessage([300, 800]);
+  old.onmessage([512, 1024]);
+  old.onmessage(null);
+  await flushPromises();
+  expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+  expect(view.text()).toContain("后台缓存 300 B / 800 B");
 });
 
-it("视频缓存失败可重试，成功后才播放", async () => {
-  responses.drive_cache_video = () => Promise.reject("视频缓存失败");
+it("临时文件写入失败时继续播放，保留播放位置和链接", async () => {
   const view = await androidVideo();
-  expect(view.text()).toContain("视频缓存失败");
-  expect(view.find("video,canvas").exists()).toBe(false);
-  responses.drive_cache_video = () => Promise.resolve();
-  await click(view, "重试播放");
-  expect(view.find("video,canvas").exists()).toBe(true);
+  const video = view.get("video").element;
+  video.currentTime = 13;
+  cacheProgress().onmessage(null);
+  await flushPromises();
+  expect(view.text()).not.toContain("后台缓存");
+  expect(view.text()).not.toContain("重试播放");
+  expect(view.get("video").element).toBe(video);
+  expect(video.currentTime).toBe(13);
+  expect(invoke).not.toHaveBeenCalledWith("drive_close", expect.anything());
+});
+
+it("WebView 支持 H.264 时直接播放 MP4，解码失败后用原链接切到 liberika 并保留位置", async () => {
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(async () => ({duration: 90})), seek: vi.fn(async () => {}),
+    play: vi.fn(async () => {}), destroy: vi.fn(async () => {}),
+  });
+  const canPlay = vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create: async () => player } }));
+  try {
+    const view = await androidVideo();
+    const video = view.get("video").element;
+    expect(player.open).not.toHaveBeenCalled();
+    video.currentTime = 7;
+    Object.defineProperty(video, "error", { value: { code: 3 } });
+    await view.get("video").trigger("error");
+    await vi.waitFor(() => expect(player.play).toHaveBeenCalled());
+    expect(player.open).toHaveBeenCalledWith(responses.drive_preview.url);
+    expect(player.seek).toHaveBeenCalledWith(7);
+    expect(invoke.mock.calls.filter(([op]) => op === "drive_preview")).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("drive_close", expect.anything());
+  } finally {
+    canPlay.mockRestore();
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
 });
 
 it("浏览器 UA 在手机、电脑、手动输入与系统默认间切换并保留选择", async () => {
@@ -1707,18 +1749,35 @@ it("自定义 UA 拒绝空值、换行、非 ASCII 和超长输入", async () =>
   }
 });
 
-it("视频可提前播放，后台缓存完成后保持同一播放器和进度", async () => {
-  let finish;
-  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
-    progress.onmessage([256000, 1000000]);
-    finish = resolve;
+it("Android 读取视频流失败时跳过无效的软件解码重试", async () => {
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(async () => { throw new Error("HTTP range unavailable"); }),
+    destroy: vi.fn(async () => {}),
   });
+  const create = vi.fn(async () => player);
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(view.find("video").exists()).toBe(true));
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.filter(([op]) => op === "drive_preview")).toHaveLength(1);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("视频自动边缓存边播放，后台缓存完成后保持同一播放器和进度", async () => {
   const view = await androidVideo();
-  await click(view, "边缓存边播放");
+  const progress = cacheProgress();
+  progress.onmessage([256000, 1000000]);
+  await flushPromises();
   const video = view.get("video").element;
   video.currentTime = 12;
   expect(view.text()).toContain("后台缓存");
-  finish();
+  progress.onmessage([1000000, 1000000]);
   await flushPromises();
   expect(view.text()).not.toContain("后台缓存");
   expect(view.get("video").element).toBe(video);

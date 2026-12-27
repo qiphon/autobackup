@@ -85,7 +85,6 @@ pub fn run() {
             drive::drive_delete,
             drive::drive_download,
             drive::drive_preview,
-            drive::drive_cache_video,
             #[cfg(target_os = "android")]
             drive::drive_native_video,
             drive::drive_close,

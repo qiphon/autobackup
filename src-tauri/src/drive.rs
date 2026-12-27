@@ -189,11 +189,14 @@ fn media_type(path: &str) -> Option<&'static str> {
 #[tauri::command]
 pub async fn drive_preview(
     app: AppHandle,
+    webview: tauri::Webview,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
     auth: State<'_, AuthSession>,
     preview: State<'_, Preview>,
     directory: String,
     id: String,
 ) -> Result<PreviewLocation, String> {
+    let progress = progress.map(|channel| channel.channel_on(webview));
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let ticket = Uuid::new_v4().to_string();
     *preview.latest.lock().unwrap() = ticket.clone();
@@ -217,52 +220,59 @@ pub async fn drive_preview(
         Err(_) if mime.starts_with("image/") => None,
         Err(_) => return Err("无法启动本机媒体流。".into()),
     };
-    let location = match &playback {
-        Some(stream) => PreviewLocation::Stream {
-            ticket: ticket.clone(),
-            url: stream.url().to_owned(),
-            native_video: cfg!(target_os = "android") && mime.starts_with("video/"),
-        },
-        None => PreviewLocation::Image(ticket.clone()),
-    };
-    // A slow metadata response must not replace a newer open or retry.
-    let latest = preview.latest.lock().unwrap();
-    if *latest != ticket {
-        return Err("已切换预览。".into());
-    }
-    *preview.active.lock().unwrap() = Some(Arc::new(Media {
+    let media = Arc::new(Media {
         playback,
         ticket,
         source,
         mime,
-    }));
+    });
+    // A slow metadata response must not replace a newer open or retry.
+    let latest = preview.latest.lock().unwrap();
+    if *latest != media.ticket {
+        return Err("已切换预览。".into());
+    }
+    let location = match &media.playback {
+        Some(stream) => {
+            // Register before the player can probe the first range.
+            if mime.starts_with("video/")
+                && let Some(progress) = progress
+            {
+                cache_video(&app, stream, progress);
+            }
+            PreviewLocation::Stream {
+                ticket: media.ticket.clone(),
+                url: stream.url().to_owned(),
+                native_video: cfg!(target_os = "android") && mime.starts_with("video/"),
+            }
+        }
+        None => PreviewLocation::Image(media.ticket.clone()),
+    };
+    *preview.active.lock().unwrap() = Some(media);
     Ok(location)
 }
 
-#[tauri::command]
-pub async fn drive_cache_video(
-    app: AppHandle,
-    preview: State<'_, Preview>,
-    ticket: String,
-    progress: tauri::ipc::Channel<(u64, u64)>,
-) -> Result<(), String> {
-    let dir = app.path().app_cache_dir().map_err(|_| "无法打开缓存目录")?;
-    std::fs::create_dir_all(&dir).map_err(|_| "无法创建缓存目录")?;
-    let file = tempfile::tempfile_in(dir).map_err(|_| "无法创建视频缓存，请检查可用空间。")?;
-    let download = {
-        let active = preview.active.lock().unwrap();
-        let stream = active
-            .as_ref()
-            .filter(|item| item.ticket == ticket && item.mime.starts_with("video/"))
-            .and_then(|item| item.playback.as_ref())
-            .ok_or("视频预览已关闭")?;
-        stream.cache_video(file, move |done, total| {
-            let _ = progress.send((done, total));
-        })
+fn cache_video(
+    app: &AppHandle,
+    stream: &Playback,
+    progress: tauri::ipc::Channel<Option<(u64, u64)>>,
+) {
+    let file = app.path().app_cache_dir().ok().and_then(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        tempfile::tempfile_in(dir).ok()
+    });
+    let Some(file) = file else {
+        let _ = progress.send(None);
+        return;
     };
-    download
-        .await
-        .map_err(|_| "视频缓存失败，请检查网络及本地可用空间后重试。".to_owned())
+    let updates = progress.clone();
+    let download = stream.cache_video(file, move |done, total| {
+        let _ = updates.send(Some((done, total)));
+    });
+    tauri::async_runtime::spawn(async move {
+        if download.await.is_err() {
+            let _ = progress.send(None);
+        }
+    });
 }
 
 // Only the active preview can be opened. Never forward a caller-supplied URI
