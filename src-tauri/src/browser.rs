@@ -1,3 +1,6 @@
+#[cfg(not(mobile))]
+mod dot;
+
 use crate::browser_download::{allowed_url, download};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -29,6 +32,8 @@ pub struct Download {
 
 #[derive(Default)]
 pub struct BrowserDownloads {
+    #[cfg(not(mobile))]
+    dot_script: Arc<Mutex<String>>,
     records: Arc<Mutex<Vec<Download>>>,
     #[cfg(mobile)]
     channel: std::sync::OnceLock<tauri::ipc::Channel<serde_json::Value>>,
@@ -309,12 +314,36 @@ async fn save_download(
     Ok(staged)
 }
 
+pub(crate) fn valid_dot(color: &str, size: u8) -> bool {
+    (44..=88).contains(&size) && color.len() == 7 && color.starts_with('#')
+        && color.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+}
+
+fn show_tools(app: &AppHandle, url: &Url) {
+    use tauri::Emitter;
+    if !allowed_url(url) { return; }
+    let _ = app.emit_to("main", "browser-tools", url.as_str());
+    #[cfg(not(mobile))]
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+    }
+}
+
 #[tauri::command]
 pub async fn open_browser(
     app: AppHandle,
     address: String,
     user_agent: Option<String>,
+    dot_color: Option<String>,
+    dot_size: Option<u8>,
+    resume: Option<bool>,
 ) -> Result<(), String> {
+    let color = dot_color.as_deref().unwrap_or("#105442");
+    let size = dot_size.unwrap_or(58);
+    let resume = resume.unwrap_or(false);
+    if !valid_dot(color, size) { return Err("小圆点设置无效。".into()); }
     if let Some(agent) = &user_agent
         && (agent.trim().is_empty() || agent.len() > 512
             || !agent.bytes().all(|b| (32..=126).contains(&b)))
@@ -335,6 +364,7 @@ pub async fn open_browser(
     {
         #[derive(serde::Deserialize)]
         struct Request {
+            tools: Option<String>,
             url: String,
             name: Option<String>,
             cookie: Option<String>,
@@ -347,6 +377,10 @@ pub async fn open_browser(
                 if let Ok(request) = message.deserialize::<Request>()
                     && let Ok(url) = Url::parse(&request.url)
                 {
+                    if request.tools.as_deref() == Some("open") {
+                        show_tools(&handle, &url);
+                        return Ok(());
+                    }
                     queue_download(
                         handle.clone(),
                         url,
@@ -361,7 +395,10 @@ pub async fn open_browser(
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
                 "openBrowser",
-                serde_json::json!({ "url": url.as_str(), "downloads": channel, "userAgent": user_agent }),
+                serde_json::json!({
+                    "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
+                    "dotColor": color, "dotSize": size, "resume": resume,
+                }),
             )
             .await
             .map_err(|_| "无法打开应用内浏览器。")?;
@@ -378,8 +415,14 @@ pub async fn open_browser(
             Some(agent) => format!("browser-{:x}", Sha256::digest(agent.as_bytes())),
             None => "browser".to_owned(),
         };
+        let appearance = format!("window.dispatchEvent(new CustomEvent('autobackup-dot',{{detail:{{color:'{color}',size:{size}}}}}))");
+        let dot_script = app.state::<BrowserDownloads>().dot_script.clone();
+        *dot_script.lock().map_err(|_| "无法更新小圆点。")? = appearance.clone();
         if let Some(browser) = app.get_webview_window(&label) {
-            browser.navigate(url).map_err(|_| "无法打开网页。")?;
+            if !resume || browser.url().ok().as_ref() != Some(&url) {
+                browser.navigate(url).map_err(|_| "无法打开网页。")?;
+            }
+            let _ = browser.eval(&appearance);
             browser.set_focus().map_err(|_| "无法切换到浏览器。")?;
             return Ok(());
         }
@@ -388,12 +431,42 @@ pub async fn open_browser(
         if let Some(agent) = &user_agent {
             builder = builder.user_agent(agent);
         }
+        let position_file = app.path().app_config_dir().map_err(|_| "无法读取浏览器配置。")?
+            .join("browser-dot.json");
+        let saved_position = position_file.clone();
+        let token = Uuid::new_v4().to_string();
+        let tools_url = format!("https://tools.autobackup.invalid/{token}");
         builder
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
-            .initialization_script(include_str!("browser_exit.js"))
+            .initialization_script(include_str!("browser_exit.js")
+                .replace("__DOT_POSITION__", &dot::position(&position_file))
+                .replace("__DOT_SESSION__", &token)
+                .replace("__DOT_COLOR__", color).replace("__DOT_SIZE__", &size.to_string()))
+            .on_page_load(move |window, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    let _ = window.eval("window.dispatchEvent(new Event('autobackup-loading'))");
+                    return;
+                }
+                let position = dot::position(&saved_position);
+                let _ = window.eval(format!("window.dispatchEvent(new CustomEvent('autobackup-loaded',{{detail:{position}}}))"));
+                if let Ok(script) = dot_script.lock() {
+                    let _ = window.eval(script.as_str());
+                }
+            })
             .on_navigation(move |url| {
+                if url.as_str() == tools_url {
+                    let handle = owner.clone();
+                    let id = label.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(browser) = handle.get_webview_window(&id)
+                            && let Ok(current) = browser.url() {
+                            show_tools(&handle, &current);
+                        }
+                    });
+                    return false;
+                }
                 if url.as_str() == "https://exit.autobackup.invalid/" {
                     if let Some(browser) = owner.get_webview_window(&label) {
                         tauri::async_runtime::spawn(async move {
@@ -404,7 +477,14 @@ pub async fn open_browser(
                 }
                 allowed_url(url)
             })
-            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_new_window(move |url, _| {
+                if url.host_str() == Some("position.autobackup.invalid")
+                    && dot::save(&position_file, &token, &url).is_err()
+                {
+                    eprintln!("无法保存浏览器浮动按钮位置。");
+                }
+                NewWindowResponse::Deny
+            })
             .on_download(move |webview, event| {
                 let user_agent = user_agent.clone();
                 if let DownloadEvent::Requested { url, destination } = event {

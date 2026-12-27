@@ -11,6 +11,7 @@ import FileBackup from "./FileBackup.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
 import { Settings, Images, HardDrive, Network, Globe } from "@lucide/vue";
+import { listen } from "@tauri-apps/api/event";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -30,6 +31,18 @@ watch(settingsOpen, open => {
   if (open && document.scrollingElement) document.scrollingElement.scrollTop = 0;
 }, { flush: "post" });
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
+let stopTools: Promise<() => void> | undefined;
+onMounted(() => {
+  if ("__TAURI_INTERNALS__" in window) {
+    stopTools = listen<string>("browser-tools", async ({payload}) => {
+      settingsOpen.value = false;
+      page.value = "browser";
+      await nextTick();
+      browserTab.value?.showTools(payload);
+    }).catch(() => () => {});
+  }
+});
+onUnmounted(() => { void stopTools?.then(stop => stop()); });
 async function openBrowserTab() {
   settingsOpen.value = false;
   page.value = "browser";

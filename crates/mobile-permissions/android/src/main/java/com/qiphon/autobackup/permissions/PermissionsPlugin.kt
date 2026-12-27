@@ -73,6 +73,9 @@ class BaiduAuthArgs {
 
 @InvokeArg
 class BrowserArgs {
+    var dotColor: String = "#105442"
+    var dotSize: Int = 58
+    var resume: Boolean = false
     var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
@@ -342,18 +345,25 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         var startY = 0f
         var originX = 0f
         var originY = 0f
-        var moved = false
+        val prefs = if (fullscreen) host.getSharedPreferences("browser", 0) else null
+        var xRatio = prefs?.getFloat("dot.x", 1f) ?: 1f
+        var yRatio = prefs?.getFloat("dot.y", .72f) ?: 1f
+        var dragging = false
         var bounds = androidx.core.graphics.Insets.NONE
-        fun place(x: Float = Float.MAX_VALUE, y: Float = Float.MAX_VALUE) {
+        fun place(x: Float? = null, y: Float? = null) {
             val left = bounds.left + margin
             val top = bounds.top + margin
             val right = frame.width - bounds.right - close.width - margin
             val bottom = frame.height - bounds.bottom - close.height - margin
-            close.x = x.coerceIn(left, right.coerceAtLeast(left))
-            close.y = y.coerceIn(top, bottom.coerceAtLeast(top))
+            val width = (right - left).coerceAtLeast(0f)
+            val height = (bottom - top).coerceAtLeast(0f)
+            if (x != null && width > 0) xRatio = ((x - left) / width).coerceIn(0f, 1f)
+            if (y != null && height > 0) yRatio = ((y - top) / height).coerceIn(0f, 1f)
+            close.x = left + width * xRatio
+            close.y = top + height * yRatio
         }
         fun reposition() {
-            if (moved) place(close.x, close.y) else place()
+            if (!dragging) place()
         }
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
             val safe = insets.getInsets(
@@ -369,7 +379,6 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reposition() }
         close.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reposition() }
         close.bringToFront()
-        var dragging = false
         close.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
@@ -385,16 +394,17 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     val dy = event.rawY - startY
                     if (dragging || dx * dx + dy * dy > slop * slop) {
                         dragging = true
-                        moved = true
                         place(originX + dx, originY + dy)
                     }
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                     view.parent.requestDisallowInterceptTouchEvent(false)
-                    if (!dragging && event.actionMasked == android.view.MotionEvent.ACTION_UP) {
-                        view.performClick()
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        if (dragging) prefs?.edit()?.putFloat("dot.x", xRatio)?.putFloat("dot.y", yRatio)?.apply()
+                        else view.performClick()
                     }
                     dragging = false
+                    reposition()
                 }
             }
             true
@@ -451,6 +461,10 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
         host.runOnUiThread {
+            if (browserMenu?.resumeIfPossible(args) == true) {
+                invoke.resolve(JSObject())
+                return@runOnUiThread
+            }
             val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val web = WebView(host)
             web.settings.javaScriptEnabled = true
@@ -458,12 +472,26 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
+            val menu = BrowserMenu(host, web, dialog, args)
             web.webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    menu.setLoading(true)
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                    if (request.isForMainFrame) menu.setLoading(false)
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (view.url == url || view.progress == 100) menu.setLoading(false)
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     return request.url.scheme !in setOf("http", "https")
                 }
             }
             web.setDownloadListener { url, agent, disposition, mime, _ ->
+                menu.setLoading(false)
                 args.downloads.send(JSObject().apply {
                     put("url", url)
                     put("user_agent", args.userAgent ?: agent)
@@ -474,7 +502,6 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             }
             val frame = android.widget.FrameLayout(host)
             frame.addView(web)
-            val menu = BrowserMenu(host, web, dialog)
             browserMenu = menu
             menu.attach(addFloatingExit(frame, dialog, "浏览器操作", true))
             dialog.setContentView(frame)

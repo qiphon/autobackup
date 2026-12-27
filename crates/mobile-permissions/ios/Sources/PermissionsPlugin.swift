@@ -17,6 +17,9 @@ private struct BrowserSaveArgs: Decodable {
 }
 
 private struct BrowserArgs: Decodable {
+    let dotColor: String
+    let dotSize: Int
+    let resume: Bool
     let userAgent: String?
     let url: URL
     let downloads: Channel
@@ -191,6 +194,8 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
+    private var pausedBrowser: BrowserViewController?
+    private var pausedAgent: String?
     @objc func openBrowser(_ invoke: Invoke) {
         do {
             let args = try invoke.parseArgs(BrowserArgs.self)
@@ -199,8 +204,22 @@ final class PermissionsPlugin: Plugin {
                     invoke.reject("无法显示浏览器")
                     return
                 }
-                host.present(BrowserViewController(address: args.url, downloads: args.downloads, userAgent: args.userAgent),
-                             animated: true) { invoke.resolve([:]) }
+                let browser: BrowserViewController
+                if args.resume, let paused = self.pausedBrowser, self.pausedAgent == args.userAgent {
+                    browser = paused
+                } else {
+                    browser = BrowserViewController(address: args.url, downloads: args.downloads,
+                                                    userAgent: args.userAgent)
+                }
+                self.pausedBrowser = nil
+                browser.dotColor = args.dotColor
+                browser.dotSize = args.dotSize
+                if browser.isViewLoaded { browser.styleDot() }
+                browser.onTools = { [weak self] controller in
+                    self?.pausedBrowser = controller
+                    self?.pausedAgent = args.userAgent
+                }
+                host.present(browser, animated: true) { invoke.resolve([:]) }
             }
         } catch {
             invoke.reject("无法打开浏览器")

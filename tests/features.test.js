@@ -1779,3 +1779,37 @@ it("网页分享向浏览器分片发送文件，支持多选和空文件", asyn
   expect(invoke).toHaveBeenCalledWith("lan_web_begin", { link: peer.link, name: "图.bin", bytes: size + 1 });
   expect(invoke).toHaveBeenCalledWith("lan_web_append", { link: peer.link, id: "图.bin", offset: size, data: "eA==" });
 });
+
+it("网页工具面板保留当前网址并按新外观返回", async () => {
+  const view = await render(Browser);
+  view.vm.showTools("https://example.org/current");
+  await flushPromises();
+  expect(view.get("#browser-address").element.value).toBe("https://example.org/current");
+  await view.get('input[type=color]').setValue("#123456");
+  await view.get('input[type=range]').setValue("68");
+  await click(view,"应用设置并返回网页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://example.org/current", resume:true, dotColor:"#123456", dotSize:68});
+  const next = await render(Browser);
+  expect(next.get('input[type=color]').element.value).toBe("#123456");
+  expect(next.get('input[type=range]').element.value).toBe("68");
+});
+
+it("小圆点限制大小、颜色和自定义 UA，兼容只保存 UA 的旧版", async () => {
+  const { validatePreferences, savedPreferences } = await import("../src/browserPreferences");
+  localStorage.setItem("browser.ua.v1", JSON.stringify({mode:"custom", custom:"Reader/1"}));
+  const prefs = savedPreferences();
+  expect(prefs).toEqual({mode:"custom", custom:"Reader/1", color:"#105442", size:58});
+  for (const change of [{size:43},{size:89},{color:"red"},{custom:"x\ny"},{mode:"unknown"}]) {
+    expect(() => validatePreferences({...prefs,...change})).toThrow();
+  }
+});
+
+it("恢复默认浮动按钮外观保留 UA，并应用到当前网页", async () => {
+  localStorage.setItem("browser.ua.v1", JSON.stringify({mode:"custom", custom:"Reader/1", color:"#ffffff", size:88}));
+  const view = await render(Browser);
+  view.vm.showTools("https://example.org/docs");
+  await click(view, "恢复默认外观");
+  expect(JSON.parse(localStorage.getItem("browser.ua.v1"))).toEqual({mode:"custom",custom:"Reader/1", color:"#105442",size:58});
+  await click(view, "应用设置并返回网页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address:"https://example.org/docs", resume:true, userAgent:"Reader/1" });
+});
