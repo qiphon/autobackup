@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
+import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { defaults, savedPreferences, storePreferences } from "./browserPreferences";
 import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
@@ -56,6 +57,31 @@ watch([mode, custom, color, diameter], () => {
   } catch { error.value = "无法保存浏览器设置，仅本次生效。"; }
 });
 const address = ref("");
+const homepage = ref(savedHomepage() ?? defaultHomepage);
+const homeSaved = ref(false);
+const homeError = ref("");
+const emit = defineEmits<{ homepageSaved: [] }>();
+function clearHomeFeedback() {
+  homeSaved.value = false;
+  homeError.value = "";
+}
+watch(address, clearHomeFeedback, { flush: "sync" });
+function loadHomepage() {
+  homepage.value = savedHomepage() ?? defaultHomepage;
+  address.value = homepage.value;
+  clearHomeFeedback();
+}
+function setHome(value: string) {
+  try {
+    saveHomepage(value);
+    homeSaved.value = true;
+    emit("homepageSaved");
+  } catch {
+    homeSaved.value = false;
+    homeError.value = "无法保存首页，请检查网址和本机存储。仅支持不含账号密码的 HTTP 或 HTTPS 网址。";
+  }
+}
+
 const opening = ref(false);
 const error = ref("");
 const downloads = ref<DownloadRecord[]>([]);
@@ -134,7 +160,7 @@ async function edit(action = "list", value = "", imported: Bookmark[] = []) {
   } catch { error.value = "无法保存或读取书签，请检查网址。"; }
   finally { if (current === revision) saving.value = false; }
 }
-defineProps<{ folder?: string; connected?: boolean }>();
+defineProps<{ folder?: string; connected?: boolean; syncStatus?: string }>();
 async function importBookmarks(items: Bookmark[]) {
   try {
     await edit("merge", "", parseBookmarks(items));
@@ -144,13 +170,19 @@ async function importBookmarks(items: Bookmark[]) {
 }
 function loadBookmarks() { void edit(); }
 onMounted(() => {
+  window.addEventListener("homepage-changed", loadHomepage);
   loadBookmarks();
   window.addEventListener("focus", loadBookmarks);
   window.addEventListener("bookmarks-restored", loadBookmarks);
   void refresh();
   timer = setInterval(refresh, 1000);
 });
-onUnmounted(() => { clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
+onUnmounted(() => {
+  clearInterval(timer);
+  window.removeEventListener("homepage-changed", loadHomepage);
+  window.removeEventListener("focus", loadBookmarks);
+  window.removeEventListener("bookmarks-restored", loadBookmarks);
+});
 
 async function openFolder() {
   error.value = "";
@@ -183,11 +215,12 @@ async function open(resume = false) {
 }
 
 async function openWindow() {
-  if (!address.value.trim()) address.value = "https://www.baidu.com/";
+  if (!address.value.trim()) address.value = homepage.value;
   await open();
 }
 
 function showTools(url: string) {
+  clearHomeFeedback();
   currentPage.value = address.value = url;
   loadBookmarks();
   void refresh();
@@ -204,12 +237,22 @@ defineExpose({ openWindow, showTools });
       <div class="address-bar">
         <div class="field">
           <input id="browser-address" v-model="address" placeholder="https://example.com"
+            :aria-invalid="!!homeError"
             inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false" required />
         </div>
         <button class="primary" type="submit" :disabled="opening || !!uaError">
           {{ opening ? "正在打开" : "打开" }} <ArrowRight :size="18" aria-hidden="true" />
         </button>
       </div>
+      <div class="home-actions">
+        <button type="button" class="secondary" :disabled="!address.trim() || opening" @click="setHome(address)">设为首页</button>
+        <button type="button" class="secondary" :disabled="opening || !!uaError" @click="address = homepage; open()">打开首页</button>
+        <button v-if="homepage !== defaultHomepage" type="button" class="secondary" :disabled="opening" @click="setHome(defaultHomepage)">恢复默认</button>
+      </div>
+      <small class="home-url">默认主页 <bdi>{{ homepage }}</bdi></small>
+      <small>连接百度网盘后会自动备份完整网址，请勿保存私密链接。</small>
+      <small v-if="homeError" role="alert">{{ homeError }}</small>
+      <small v-if="homeSaved" role="status">已保存到本机。{{ connected ? syncStatus : "" }}</small>
       <div class="browser-ua">
         <label for="ua-mode">浏览器 UA</label>
         <select id="ua-mode" v-model="mode">
@@ -353,6 +396,10 @@ h1 svg, h2 svg { color: var(--primary); }
 .browser-ua select { flex: 1; min-height: 44px; }
 .auth-form textarea { width: 100%; box-sizing: border-box; resize: vertical; padding: 10px; background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); }
 .auth-form [role=alert] { color: var(--destructive); }
+.home-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-actions button { padding-inline: 10px; }
+@media (max-width: 420px) { .home-actions button { flex: 1 0 auto; padding-inline: 6px; } }
+.home-url { overflow-wrap: anywhere; }
 .address-bar .field { flex: 1; }
 .address-bar button { min-height: 46px; }
 .count, li span { font-size: 12px; border-radius: 99px; padding: 3px 8px; color: var(--accent-foreground); background: var(--accent); }

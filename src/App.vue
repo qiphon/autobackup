@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
+import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { updateBookmarks } from "./bookmarks";
 import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
@@ -28,8 +29,31 @@ const macFolders = ref(false);
 const buildNumber = import.meta.env.VITE_BUILD_NUMBER;
 const settingsOpen = ref(false);
 watch(settingsOpen, open => {
-  if (open && document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  if (!open) return;
+  if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  refreshHome();
 }, { flush: "post" });
+const homeDraft = ref(defaultHomepage);
+const homeNotice = ref("");
+const homeInvalid = ref(false);
+function refreshHome() {
+  homeDraft.value = savedHomepage() ?? defaultHomepage;
+  homeNotice.value = "";
+  homeInvalid.value = false;
+}
+onMounted(() => window.addEventListener("homepage-changed", refreshHome));
+onUnmounted(() => window.removeEventListener("homepage-changed", refreshHome));
+function saveHome(value: string) {
+  try {
+    saveHomepage(value);
+    homeNotice.value = "首页已保存到本机。";
+    void backupConfiguration();
+  } catch {
+    homeInvalid.value = true;
+    homeNotice.value = "无法保存首页，请检查本机存储并输入不含账号密码的 HTTP 或 HTTPS 网址。";
+  }
+}
+
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 let stopTools: Promise<() => void> | undefined;
 onMounted(() => {
@@ -84,6 +108,11 @@ const lanSyncStatus = computed(() => {
   return "保存用户名时会自动备份配置到百度网盘。";
 });
 
+const homeSyncStatus = computed(() => {
+  if (status.value !== "connected") return "";
+  if (backupRunning.value) return "正在备份…";
+  return backupError.value || (backupPath.value ? "已备份到百度网盘。" : "");
+});
 const includeBookmarks = ref(false);
 async function manualBackup() {
   saveBackupFolder();
@@ -104,7 +133,10 @@ async function backupConfiguration(withBookmarks = false) {
       try {
         const options = withBookmarks ? {bookmarks: await updateBookmarks()} : {};
         withBookmarks = false;
-        const path = await invoke<string>("backup_configuration", { folder: backupFolder.value, ...options });
+        const homepage = savedHomepage();
+        const path = await invoke<string>("backup_configuration", {
+          folder: backupFolder.value, ...options, ...(homepage ? { homepage } : {}),
+        });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
         if (status.value === "connected") {
@@ -320,7 +352,8 @@ onUnmounted(() => {
       </section>
     </template>
     <LanTransfer v-if="page === 'lan'" :settings-open="settingsOpen || confirmingExit" :sync-status="lanSyncStatus" @configuration-changed="backupLanName" />
-    <BrowserTab ref="browserTab" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
+    <BrowserTab v-if="page === 'browser'" ref="browserTab" :key="profileRevision" :folder="savedBackupFolder"
+      :connected="status === 'connected'" :sync-status="homeSyncStatus" @homepage-saved="backupConfiguration()" />
     <main v-show="page === 'backup'" class="workspace">
       <section class="auth">
         <FileBackup ref="backupView" v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
@@ -423,7 +456,7 @@ onUnmounted(() => {
             <div class="field">
               <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
             </div>
-            <small>配置包含已保存的局域网用户名。</small>
+            <small>配置包含已保存的局域网用户名和浏览器首页完整网址。</small>
             <label class="bookmark-option"><input id="include-bookmarks" type="checkbox" v-model="includeBookmarks" />
               本次备份包含浏览器书签</label>
             <small>名称和完整网址将写入网盘 JSON，请确认网址不含私密信息。</small>
@@ -445,6 +478,21 @@ onUnmounted(() => {
         <p v-else-if="recovery === 'clear_failed'" class="error" role="alert">本机凭据已清除，但系统恢复副本未确认删除。请恢复 Google Play 服务后重启应用重试。</p>
       </section>
     </main>
+    <section v-if="settingsOpen" class="card home-settings" aria-labelledby="home-title">
+      <h2 id="home-title">浏览器首页</h2>
+      <form class="auth-form" @submit.prevent="saveHome(homeDraft)">
+        <label for="homepage-url">首页网址</label>
+        <input id="homepage-url" v-model="homeDraft" required maxlength="4096" inputmode="url" autocapitalize="none"
+          spellcheck="false" autocomplete="off" :aria-invalid="homeInvalid" aria-describedby="home-hint"
+          @input="homeNotice = ''; homeInvalid = false" />
+        <small id="home-hint">未填写协议时使用 HTTPS。连接百度网盘后会自动备份完整网址，请勿保存私密链接。</small>
+        <div class="home-buttons">
+          <button class="primary" type="submit">保存首页</button>
+          <button type="button" @click="saveHome(defaultHomepage)">恢复默认首页</button>
+        </div>
+        <small v-if="homeNotice" :role="homeInvalid ? 'alert' : 'status'">{{ homeNotice }}{{ homeInvalid ? "" : homeSyncStatus }}</small>
+      </form>
+    </section>
     <LocalProfile v-if="settingsOpen" :folder="savedBackupFolder"
       :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
       :blocked="busy || backupRunning || fileBusy"
@@ -453,6 +501,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.home-settings { margin-block: 16px; }
+.home-settings h2 { margin-bottom: 12px; }
+.home-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-settings [role=alert] { color: var(--destructive); }
 .exit-dialog { width: min(90vw, 360px); margin: auto; color: var(--foreground); }
 .exit-dialog::backdrop { background: rgb(0 0 0 / 50%); }
 .exit-dialog p { margin-block: 12px 20px; }
