@@ -304,3 +304,162 @@ async fn input_rejects_replay_on_current_and_replaced_grants() {
         413
     );
 }
+
+#[tokio::test]
+async fn web_invitation_exchanges_text_and_files_without_exposing_history() {
+    let fixture = Fixture::new();
+    let ip = Ipv4Addr::new(127, 77, 0, 2);
+    let session = Session::start(fixture.0.clone(), ip).await.unwrap();
+    let app = session.web().unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = &session.url;
+    let messages = format!("{url}/messages");
+    let page = http.get(url).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("网页分享"));
+    assert!(!app.connected().await);
+    for kind in ["chat", "clipboard"] {
+        app.send(kind, " App 回复\n".into()).await.unwrap();
+        let res = http
+            .put(&messages)
+            .json(&serde_json::json!({"kind":kind,"text":"网页发送"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 201);
+    }
+    let feed = http.get(&messages).send().await.unwrap();
+    assert_eq!(feed.headers()["cache-control"], "no-store");
+    let feed: Vec<serde_json::Value> = feed.json().await.unwrap();
+    assert_eq!(feed.len(), 4);
+    assert!(app.connected().await);
+    assert_eq!(feed[0]["text"], " App 回复\n");
+    assert_eq!(feed[0]["from"], "app");
+    assert_eq!(feed[2]["kind"], "clipboard");
+    let updates = app.messages(3).await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].text, "网页发送");
+    assert_eq!(updates[0].from, "web");
+    assert!(app.send("chat", " ".into()).await.is_err());
+    assert!(app.send("clipboard", "a".repeat(65537)).await.is_err());
+    for body in [
+        serde_json::json!({"kind":"file","text":"fake"}),
+        serde_json::json!({"kind":"chat","text":"fake","from":"app"}),
+    ] {
+        assert!(
+            http.put(&messages)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    assert_eq!(
+        http.put(format!("{url}/files/from-web"))
+            .body("abc")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let received = history(&fixture.0).await.unwrap().pop().unwrap();
+    let uploads = app.messages(4).await;
+    assert_eq!(uploads[0].id, received.id);
+    assert_eq!(
+        http.get(format!("{url}/downloads/{}", received.id))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert!(app.begin("../test", 4).await.is_err());
+    let id = app.begin("旅行 1.txt", 4).await.unwrap();
+    let download = format!("{url}/downloads/{id}");
+    app.append(&id, 0, b"ab").await.unwrap();
+    assert_eq!(http.get(&download).send().await.unwrap().status(), 404);
+    assert!(app.append(&id, 0, b"cd").await.is_err());
+    app.append(&id, 2, b"cd").await.unwrap();
+    let files: Vec<serde_json::Value> = http
+        .get(format!("{messages}?after=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["id"], id);
+    assert_eq!(files[0]["bytes"], 4);
+    let file = http.get(&download).send().await.unwrap();
+    assert!(
+        file.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .ends_with("%E6%97%85%E8%A1%8C%201.txt")
+    );
+    assert_eq!(file.bytes().await.unwrap().as_ref(), b"abcd");
+    assert_eq!(history(&fixture.0).await.unwrap().len(), 1);
+    let (paired, _) = fixture.device(3).await;
+    assert!(paired.web().is_none());
+    assert_eq!(
+        http.get(format!("{}/messages", paired.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{url}x/messages"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    session.stop.send(true).unwrap();
+    let next = Session::start(fixture.0.clone(), ip).await.unwrap();
+    assert!(next.web().unwrap().messages(0).await.is_empty());
+    assert_eq!(
+        http.get(format!("{}/downloads/{id}", next.url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn web_files_expire_with_their_message_or_session() {
+    let fixture = Fixture::new();
+    let session = Session::start(fixture.0.clone(), Ipv4Addr::new(127, 77, 0, 2))
+        .await
+        .unwrap();
+    let app = session.web().unwrap();
+    let empty = app.begin("empty", 0).await.unwrap();
+    app.append(&empty, 0, &[]).await.unwrap();
+    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+    for _ in 0..100 {
+        app.send("chat", "消息".into()).await.unwrap();
+    }
+    assert_eq!(app.messages(0).await.len(), 100);
+    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+    let id = app.begin("complete", 3).await.unwrap();
+    app.append(&id, 0, b"abc").await.unwrap();
+    app.begin("unfinished", 12).await.unwrap();
+    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 2);
+    drop(app);
+    session.stop.send(true).unwrap();
+    assert!(session.web().is_none());
+    timeout(Duration::from_secs(2), async {
+        while std::fs::read_dir(&fixture.0).unwrap().count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}

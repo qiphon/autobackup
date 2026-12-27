@@ -25,6 +25,7 @@ beforeEach(() => {
     baidu_auth_status: idle,
     backup_permissions: null, supports_file_backup: true,
     check_update: null, browser_downloads: [], lan_status: null, lan_history: [],
+    lan_web_messages: { connected: false, messages: [] },
     lan_sharing_status: { enabled: false, devices: [], connections: [], clipboard: null },
     list_file_backups: { files: [], has_more: false },
     backup_configuration: "/apps/AutoBackup/config.json",
@@ -1724,4 +1725,57 @@ it("视频可提前播放，后台缓存完成后保持同一播放器和进度"
   expect(video.currentTime).toBe(12);
   await click(view, "关闭预览");
   expect(invoke.mock.calls.filter(([op]) => op === "drive_close")).toHaveLength(1);
+});
+
+it("网页分享按序获取对话，聊天和剪贴板使用独立类型，停止后清空", async () => {
+  responses.lan_status = peer.link;
+  responses.lan_web_messages = ({ after }) => ({ connected: true, messages: after ? [] : [
+    { seq: 1, from: "web", kind: "clipboard", text: "<b>收到</b>" },
+    { seq: 2, from: "web", kind: "file", text: "照片.jpg", id: "webfile" },
+  ] });
+  const view = await render(Lan);
+  const panel = view.get(".web-share");
+  expect(panel.text()).toContain("网页已连接");
+  expect(panel.get('[aria-label="网页分享二维码"]').exists()).toBe(true);
+  expect(panel.get('[role="log"]').text()).toContain("<b>收到</b>");
+  expect(panel.find("b").exists()).toBe(false);
+  await click(panel, "下载文件");
+  expect(invoke).toHaveBeenCalledWith("lan_download", { id: "webfile" });
+  const draft = panel.get("textarea");
+  await draft.setValue("  回复\n");
+  await draft.trigger("keydown", { key: "Enter", isComposing: true });
+  await draft.trigger("keydown", { key: "Enter", shiftKey: true });
+  expect(invoke).not.toHaveBeenCalledWith("lan_web_send", expect.anything());
+  await draft.trigger("keydown", { key: "Enter" });
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_web_send", { link: peer.link, kind: "chat", text: "  回复\n" });
+  expect(invoke).toHaveBeenCalledWith("lan_web_messages", { link: peer.link, after: 2 });
+  expect(draft.element.value).toBe("");
+  await draft.setValue("粘贴内容");
+  await click(panel, "发送剪贴板");
+  expect(invoke).toHaveBeenCalledWith("lan_web_send", { link: peer.link, kind: "clipboard", text: "粘贴内容" });
+  responses.lan_web_send = () => { throw "链接失效"; };
+  await draft.setValue("暂存草稿");
+  await click(panel, "发送消息");
+  expect(draft.element.value).toBe("暂存草稿");
+  expect(panel.text()).toContain("链接失效");
+  responses.lan_status = null;
+  await click(panel, "停止接收");
+  expect(panel.find('[role="log"]').exists()).toBe(false);
+});
+
+it("网页分享向浏览器分片发送文件，支持多选和空文件", async () => {
+  responses.lan_status = peer.link;
+  responses.lan_web_begin = ({ name }) => name;
+  const view = await render(Lan);
+  const picker = view.get('.web-share input[type="file"]');
+  const size = 512 * 1024;
+  Object.defineProperty(picker.element, "files", { value: [
+    new File([new Uint8Array(size), "x"], "图.bin"), new File([], "空.txt"),
+  ] });
+  await picker.trigger("change");
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("lan_web_append",
+    { link: peer.link, id: "空.txt", offset: 0, data: "" }));
+  expect(invoke).toHaveBeenCalledWith("lan_web_begin", { link: peer.link, name: "图.bin", bytes: size + 1 });
+  expect(invoke).toHaveBeenCalledWith("lan_web_append", { link: peer.link, id: "图.bin", offset: size, data: "eA==" });
 });

@@ -4,6 +4,7 @@ pub mod beacon;
 pub mod discovery;
 pub mod network;
 pub mod sharing;
+pub mod web;
 pub use sharing::input;
 
 use axum::{
@@ -52,15 +53,21 @@ struct Receiver {
     stop: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
     sharing: Option<Arc<sharing::Sharing>>,
+    web: Option<Arc<web::Room>>,
 }
 
 pub struct Session {
     pub url: String,
     pub sharing: Option<Arc<sharing::Sharing>>,
     stop: watch::Sender<bool>,
+    web: std::sync::Weak<web::Room>,
 }
 
 impl Session {
+    pub fn web(&self) -> Option<Arc<web::Room>> {
+        self.web.upgrade().filter(|_| self.active())
+    }
+
     pub fn active(&self) -> bool {
         !*self.stop.borrow()
     }
@@ -87,7 +94,12 @@ impl Session {
         let sharing = name.map(|name| Arc::new(sharing::Sharing::new(name, url.clone())));
         let expires = sharing.is_none();
         let (stop, stopped) = watch::channel(false);
+        // Only the HTTP service owns the room, so expiry drops its temporary files
+        // even when the app keeps the inactive Session until the next invitation.
+        let room = expires.then(|| Arc::new(web::Room::new(directory.clone())));
+        let web = room.as_ref().map(Arc::downgrade).unwrap_or_default();
         let receiver = Receiver {
+            web: room,
             token: token.clone(),
             directory,
             stop: stopped.clone(),
@@ -107,7 +119,12 @@ impl Session {
                 })
                 .await;
         });
-        Ok(Self { url, sharing, stop })
+        Ok(Self {
+            url,
+            sharing,
+            stop,
+            web,
+        })
     }
 }
 
@@ -118,7 +135,18 @@ impl Drop for Session {
 }
 
 fn receiver_routes(receiver: Receiver) -> Router {
-    Router::new()
+    let mut routes = Router::new();
+    if receiver.web.is_some() {
+        routes = routes
+            .route(
+                "/{token}/messages",
+                get(web::messages)
+                    .put(web::post_message)
+                    .layer(DefaultBodyLimit::max(web::JSON_LIMIT)),
+            )
+            .route("/{token}/downloads/{id}", get(web::download));
+    }
+    routes
         .route(
             "/pair",
             post(sharing::pair).layer(DefaultBodyLimit::max(2048)),
@@ -196,11 +224,16 @@ async fn upload_page(
     RoutePath(token): RoutePath<String>,
 ) -> Result<Response, HttpError> {
     authorize_data(&receiver, &token).await?;
+    let page = if receiver.web.is_some() {
+        include_str!("web.html")
+    } else {
+        include_str!("send.html")
+    };
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
-    ], Html(include_str!("send.html"))).into_response())
+    ], Html(page)).into_response())
 }
 
 async fn receive(
@@ -242,6 +275,8 @@ async fn receive(
     let result = store(&receiver, &pending, &record, request.into_body()).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&pending).await;
+    } else if let Some(room) = &receiver.web {
+        room.received(record).await;
     }
     result.map(|()| StatusCode::CREATED)
 }
@@ -352,6 +387,13 @@ async fn load_record(directory: &Path, id: &str) -> io::Result<Record> {
     Ok(record)
 }
 
+fn attachment(name: &str) -> String {
+    let encoded = url::form_urlencoded::byte_serialize(name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    format!("attachment; filename*=UTF-8''{encoded}")
+}
+
 /// Serve one file only on this device so its browser can export it to Downloads.
 pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
     let record = load_record(&directory, &id).await?;
@@ -359,10 +401,7 @@ pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let token = Uuid::new_v4().simple().to_string();
     let url = format!("http://{}/{token}", listener.local_addr()?);
-    let name: String = url::form_urlencoded::byte_serialize(record.name.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20");
-    let disposition = format!("attachment; filename*=UTF-8''{name}");
+    let disposition = attachment(&record.name);
     let app = Router::new().route(
         &format!("/{token}"),
         get(move || {
@@ -419,6 +458,7 @@ mod tests {
             stop: stopped,
             slots: Arc::new(Semaphore::new(4)),
             sharing: None,
+            web: None,
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();

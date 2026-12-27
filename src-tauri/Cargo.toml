@@ -20,6 +20,7 @@ tempfile = "3"
 percent-encoding = "2"
 sha2 = "0.10"
 autobackup-lan = { path = "../crates/lan-transfer" }
+base64 = "0.22"
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

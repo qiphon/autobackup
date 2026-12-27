@@ -99,7 +99,7 @@ button:enabled:active { filter: brightness(.91); }
 :is(.field,.filter) input:not([type=file]) {
   outline: none; border: 0; padding-inline: 0; background: transparent; box-shadow: none; color: var(--foreground);
 }
-.card, .auth, .drive, .transfer-grid > section, .sharing, .transfer > .history,
+.card, .auth, .drive, .sharing, .transfer > .history,
 .browser-panel > form, .download-section, .update, .profile, .help {
   padding: var(--space);
   background: var(--card);

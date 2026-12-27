@@ -566,6 +566,7 @@ mod tests {
             stop: receiver_stop,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing.clone()),
+            web: None,
         };
         assert!(sharing.screen_key(&link).await.is_err());
         let source: SocketAddr = "192.168.1.3:8081".parse().unwrap();
@@ -623,6 +624,7 @@ mod tests {
             stop: receiver_stop,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing.clone()),
+            web: None,
         };
         let server = tokio::spawn(async move {
             axum::serve(
@@ -712,6 +714,7 @@ mod tests {
             stop,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing.clone()),
+            web: None,
         };
         let pin = sharing.pin().await;
         let nonce = random_token();

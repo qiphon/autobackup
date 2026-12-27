@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { invoke } from "./diagnostics";
 import LanSharing from "./LanSharing.vue";
-import { Clipboard, Download, Radio, Send } from "@lucide/vue";
+import { QrcodeSvg } from "qrcode.vue";
+import WebConversation from "./WebConversation.vue";
+import { Clipboard, Download, Globe, Send } from "@lucide/vue";
 import { onMounted, onUnmounted, ref } from "vue";
 
 defineProps<{ settingsOpen?: boolean; syncStatus?: string }>();
@@ -71,44 +73,43 @@ onUnmounted(() => clearInterval(timer));
   <main class="transfer">
     <header>
       <h1>局域网互传</h1>
-      <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
+      <p>在同一 Wi-Fi 或有线网络内分享内容。</p>
     </header>
 
-    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
-
-    <div class="transfer-grid">
-      <section aria-labelledby="receive-heading">
-        <Radio :size="23" aria-hidden="true" />
-        <h2 id="receive-heading">接收文件</h2>
-        <p v-if="!invitation">开启后，把临时链接发给同一网络里的设备。</p>
-        <template v-else>
-          <p>链接 15 分钟后失效。接收期间请保持应用打开，并在可信网络使用。</p>
-          <label for="invite">接收链接</label>
+    <section class="card web-share" aria-labelledby="receive-heading">
+      <div class="heading">
+        <h2 id="receive-heading"><Globe :size="21" aria-hidden="true" />网页分享</h2>
+        <button v-if="invitation" type="button" :disabled="busy"
+          @click="action(async () => { await invoke('lan_stop'); invitation = null; await refresh(); })">停止接收</button>
+        <button v-else class="primary-action" type="button" :disabled="busy"
+          @click="action(async () => { invitation = await invoke<string>('lan_start'); })">开启接收</button>
+      </div>
+      <p v-if="!invitation">生成 15 分钟有效的链接和二维码。对方用浏览器打开，就能和你聊天、互发剪贴板文字和文件。</p>
+      <div v-else class="invitation">
+        <QrcodeSvg :value="invitation" :size="148" :margin="4" role="img" aria-label="网页分享二维码" />
+        <div>
+          <label for="invite">用浏览器扫码或打开链接</label>
           <div class="link-row">
             <input id="invite" ref="inviteInput" :value="invitation" readonly @focus="inviteInput?.select()" />
             <button type="button" @click="copy"><Clipboard :size="17" aria-hidden="true" />复制</button>
           </div>
-        </template>
-        <button v-if="invitation" type="button" :disabled="busy"
-          @click="action(async () => { await invoke('lan_stop'); await refresh(); })">停止接收</button>
-        <button v-else class="primary-action" type="button" :disabled="busy"
-          @click="action(async () => { invitation = await invoke<string>('lan_start'); })">开启接收</button>
-      </section>
-
-      <section aria-labelledby="send-heading">
-        <Send :size="23" aria-hidden="true" />
-        <h2 id="send-heading">发送文件</h2>
-        <p>粘贴接收设备的链接，在浏览器选择要发送的文件。</p>
-        <form @submit.prevent="action(async () => { await invoke('lan_send', { link: receiverLink }); })">
-          <label for="receiver-link">接收设备的链接</label>
+          <p>请保持应用打开。链接 15 分钟有效，持有链接的人均可查看本次分享。仅在可信网络使用。</p>
+        </div>
+      </div>
+      <p v-if="message" role="status">{{ message }}</p>
+      <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+      <WebConversation v-if="invitation" :key="invitation" :link="invitation" />
+      <form v-else @submit.prevent="action(async () => { await invoke('lan_send', { link: receiverLink }); })">
+        <label for="receiver-link">已有对方的链接？</label>
+        <div class="link-row">
           <input id="receiver-link" v-model="receiverLink" type="url" required placeholder="http://192.168.1.10:…" />
-          <button class="primary-action" :disabled="busy">打开发送页</button>
-        </form>
-      </section>
-    </div>
+          <button :disabled="busy"><Send :size="16" aria-hidden="true" />打开发送页</button>
+        </div>
+      </form>
+    </section>
 
-    <p v-if="message" role="status">{{ message }}</p>
-    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
+
     <section class="history" aria-labelledby="history-heading">
       <h2 id="history-heading">传输记录</h2>
       <p v-if="!records.length">成功接收的文件会显示在这里。</p>
@@ -130,12 +131,15 @@ onUnmounted(() => clearInterval(timer));
 
 <style scoped>
 header p, section p { margin-top: 6px; }
-.transfer-grid { display: grid; gap: 16px; grid-template-columns: repeat(2,minmax(0,1fr)); }
-.transfer-grid section, form { display: flex; flex-direction: column; gap: 10px; }
-section > svg { color: var(--primary); }
-.transfer-grid section > button, form { margin-top: auto; }
-.link-row, .history li { display: flex; align-items: center; gap: 10px; }
-.link-row input, .history li div { flex: 1; min-width: 0; }
+.web-share { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.heading, h2, .invitation, .link-row, .history li { display: flex; align-items: center; gap: 10px; }
+.heading { justify-content: space-between; flex-wrap: wrap; }
+h2 svg { color: var(--primary); }
+.link-row { margin-top: 6px; }
+.link-row input, .invitation > div, .history li div { flex: 1; min-width: 0; }
 .history li { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
-@media (max-width: 700px) { .transfer-grid { grid-template-columns: minmax(0,1fr); } }
+@media (max-width: 540px) {
+  .invitation { flex-direction: column; }
+  .invitation > div { width: 100%; }
+}
 </style>
