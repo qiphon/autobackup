@@ -99,18 +99,55 @@ onUnmounted(() => {
 
 const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
-const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean }>();
+type UpdateInfo = {
+  version: string;
+  number?: string;
+  supported: boolean;
+  canReset?: boolean;
+  actionsChannel?: boolean;
+  actionsBranch?: string | null;
+};
+type Channel = "release" | "actions";
+const channelKey = "autobackup.update-channel";
+function savedChannel(): Channel {
+  try {
+    const value = localStorage.getItem(channelKey) ?? localStorage.getItem("autobackup.android.update-channel");
+    return value === "actions" ? "actions" : "release";
+  } catch { return "release"; }
+}
+const channel = ref(savedChannel());
+const channelNotice = ref("");
+const info = ref<UpdateInfo>();
 const checking = ref(false);
 const dismissed = ref(false);
+const busy = computed(() => checking.value || downloading.value || resetting.value || finishing.value);
+const actionsDownload = computed(() => update.value?.tag?.startsWith("Actions #"));
+let infoRequest: Promise<UpdateInfo> | undefined;
+
+async function loadInfo() {
+  if (info.value) return info.value;
+  infoRequest ??= invoke<UpdateInfo>("update_info");
+  try {
+    info.value = await infoRequest;
+    return info.value;
+  } finally { infoRequest = undefined; }
+}
 
 watch(() => props.expanded, async expanded => {
-  if (!expanded || info.value) return;
-  try {
-    info.value = await invoke("update_info");
-  } catch {
-    message.value = "无法读取当前版本。";
-  }
+  if (!expanded) return;
+  try { await loadInfo(); }
+  catch { message.value = "无法读取当前版本。"; }
 }, { immediate: true });
+
+function changeChannel(event: Event) {
+  const selected = (event.target as HTMLSelectElement).value;
+  if (busy.value || (selected !== "actions" && selected !== "release") || selected === channel.value) return;
+  channel.value = selected;
+  channelNotice.value = "";
+  try { localStorage.setItem(channelKey, selected); }
+  catch { channelNotice.value = "无法保存升级通道，选择仅本次生效。"; }
+  void check();
+}
 
 async function resetUpdate() {
   if (resetting.value || finishing.value || checking.value) return;
@@ -132,12 +169,18 @@ async function resetUpdate() {
 }
 
 async function check() {
-  if (checking.value || downloading.value) return;
+  if (busy.value) return;
   checking.value = true;
   update.value = undefined;
   message.value = "正在检查更新…";
   try {
-    update.value = await invoke<Update | undefined>("check_update");
+    if (channel.value === "actions") {
+      const platform = await loadInfo();
+      if (!platform.supported || !platform.actionsChannel) channel.value = "release";
+    }
+    update.value = channel.value === "actions"
+      ? await invoke<Update | undefined>("check_update", { actions: true })
+      : await invoke<Update | undefined>("check_update");
     resetNeeded.value = false;
     checkFailed.value = false;
     dismissed.value = false;
@@ -196,18 +239,30 @@ async function install() {
       <strong>设置 · 软件更新</strong>
       <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
       <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
-      <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
+      <template v-if="info?.supported && info.actionsChannel">
+        <label for="update-channel">升级通道</label>
+        <select id="update-channel" :value="channel" :disabled="busy" aria-describedby="channel-hint" @change="changeChannel">
+          <option value="release">Release（默认）</option>
+          <option value="actions">Actions（最新构建）</option>
+        </select>
+        <small v-if="channel === 'actions'" id="channel-hint">
+          通过 nightly.link 下载{{ info.actionsBranch ? ' ' + info.actionsBranch + ' 分支' : '当前分支' }}的完整构建包。其他平台可能尚未通过测试。
+        </small>
+        <small v-else id="channel-hint">从 GitHub Releases 获取已发布的安装包，包含预览版。</small>
+        <small v-if="channelNotice" role="status">{{ channelNotice }}</small>
+      </template>
+      <button class="primary check-upgrade" :disabled="busy || info?.supported === false" @click="check">检查升级</button>
     </template>
     <template v-if="update">
       <strong>发现新版 {{ update.tag }}</strong>
       <section v-if="downloading" class="download-progress">
-        <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
+        <small v-if="reused && !actionsDownload">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
         <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
         <small v-if="route">下载线路 · {{ route }}</small>
         <small v-if="active != null || rate">
           {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
           · {{ active == null ? '系统下载' : active + ' 路并发' }}
-          · 复用率 {{ (100 * reused / update.size).toFixed(1) }}%
+          <template v-if="!actionsDownload">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
         </small>
         <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
         <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
@@ -231,6 +286,7 @@ async function install() {
 <style scoped>
 .update { margin-bottom: 16px; gap: 12px; }
 .update > strong { font-size: 17px; }
+#channel-hint { overflow-wrap: anywhere; }
 .update div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
 .update .download-progress div { justify-content: space-between; font-variant-numeric: tabular-nums; }
 progress { margin-block: 10px; }

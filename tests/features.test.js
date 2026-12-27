@@ -317,6 +317,136 @@ it.each([true, false])("只有确认升级才下载，确认 %s", async confirm 
   } else expect(invoke).toHaveBeenCalledTimes(1);
 });
 
+it("Android 默认 Release，切换 Actions 后重新检查并记住选项", async () => {
+  responses.update_info = { version: "1", supported: true, actionsChannel: true, actionsBranch: "work" };
+  responses.check_update = args => args?.actions
+    ? {tag:"Actions #42",build:"42",size:200} : {tag:"v1.2",build:"41",size:100};
+  const show = async () => {
+    const view = mount(Update, {props:{expanded:true}});
+    await flushPromises();
+    return view;
+  };
+  const selector = "#update-channel";
+  const first = await show();
+  expect(first.get(selector).element.value).toBe("release");
+  expect(first.text()).toContain("v1.2");
+  await first.get(selector).setValue("actions");
+  await flushPromises();
+  expect(first.text()).toContain("Actions #42");
+  expect(first.get("#channel-hint").text()).toContain("work 分支");
+  expect(first.text()).not.toContain("v1.2");
+  first.unmount();
+  const second = await show();
+  expect(second.get(selector).element.value).toBe("actions");
+  expect(second.text()).toContain("Actions #42");
+  await second.get(selector).setValue("release");
+  await flushPromises();
+  expect(second.text()).toContain("v1.2");
+  expect(second.text()).not.toContain("Actions #42");
+  responses.install_update = "queued";
+  await click(second, "下载并升级");
+  expect(second.get(selector).element.disabled).toBe(true);
+});
+
+it.each([
+  ["macOS", "autobackup-macos-universal.dmg", "下载并升级"],
+  ["Windows", "autobackup-windows-x64.exe", "下载并升级"]
+])("%s 切换 Actions 后保留平台安装方式", async (_, name, button) => {
+  responses.update_info = {version:"1", supported:true, canReset:false, actionsChannel:true};
+  responses.check_update = args => args?.actions ? {tag:"Actions #56",build:"56",size:1024,name} : null;
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  const select = view.get("#update-channel");
+  expect(select.element.value).toBe("release");
+  await select.setValue("actions");
+  await flushPromises();
+  expect(view.text()).toContain("Actions #56");
+  expect(localStorage.getItem("autobackup.update-channel")).toBe("actions");
+  await click(view, button);
+  expect(invoke).toHaveBeenCalledWith("install_update",{build:"56"});
+});
+
+it("保留旧版 Android 通道偏好，切回 Release 后使用新设置", async () => {
+  localStorage.setItem("autobackup.android.update-channel","actions");
+  responses.update_info = {version:"1", supported:true, actionsChannel:true};
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.get("#update-channel").element.value).toBe("actions");
+  await view.get("#update-channel").setValue("release");
+  expect(localStorage.getItem("autobackup.update-channel")).toBe("release");
+});
+
+it("不支持 Actions 的平台即使有旧偏好也仅检查 Release", async () => {
+  localStorage.setItem("autobackup.update-channel", "actions");
+  responses.update_info = { version:"1", supported:true };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.find("#update-channel").exists()).toBe(false);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "check_update")).toEqual([["check_update"]]);
+});
+
+it("Actions 检查失败时清除旧版提示，不能误装 Release", async () => {
+  responses.update_info = {version:"1",supported:true,actionsChannel:true};
+  responses.check_update = args => {
+    if (args?.actions) throw "Actions 请求限流";
+    return {tag:"v1.2",build:"41",size:100};
+  };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  await view.get("#update-channel").setValue("actions");
+  await flushPromises();
+  expect(view.text()).toContain("Actions 请求限流");
+  expect(view.text()).not.toContain("下载并升级");
+  expect(view.get("#update-channel").element.value).toBe("actions");
+});
+
+it("关闭设置重启时也按已选 Actions 通道检查，下载前必须确认", async () => {
+  localStorage.setItem("autobackup.update-channel", "actions");
+  responses.update_info = {version:"1",supported:true,actionsChannel:true};
+  responses.check_update = args => args?.actions ? {tag:"Actions #183",build:"52111116162",size:500} : null;
+  const view = await render(Update);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "check_update")).toEqual([["check_update", {actions:true}]]);
+  expect(view.text()).toContain("Actions #183");
+  await click(view, "稍后");
+  expect(invoke).not.toHaveBeenCalledWith("install_update",expect.anything());
+});
+
+it("切换通道时清除旧安装按钮并锁定选择，记忆失败时仍可使用本次选择", async () => {
+  responses.update_info = { version:"1", supported:true, actionsChannel:true };
+  let finish;
+  responses.check_update = args => args?.actions
+    ? new Promise(resolve => { finish=resolve; }) : {tag:"v1",build:"120",size:123};
+  const view = mount(Update,{props:{expanded:true}});
+  await flushPromises();
+  const storage = vi.spyOn(Storage.prototype,"setItem").mockImplementation(() => { throw Error("storage"); });
+  try {
+    await view.get("#update-channel").setValue("actions");
+    expect(view.get("#update-channel").element.disabled).toBe(true);
+    expect(view.text()).not.toContain("下载并升级");
+    expect(view.text()).toContain("仅本次生效");
+    finish({tag:"Actions #121",build:"121",size:321});
+    await flushPromises();
+    expect(view.get("#update-channel").element.disabled).toBe(false);
+    expect(view.text()).toContain("Actions #121");
+  } finally { storage.mockRestore(); }
+});
+
+it("恢复 Actions 整包下载时不显示增量复用率，重置后可切换通道", async () => {
+  vi.useFakeTimers({ toFake:["setInterval","clearInterval"] });
+  localStorage.setItem("autobackup.update-channel","actions");
+  responses.update_info = { version:"1", supported:true, actionsChannel:true, canReset:true };
+  responses.check_update = { tag:"Actions #124", build:"124", size:2048, downloaded:1024, phase:"running" };
+  responses.update_progress = {phase:"running",downloaded:1100,active:1,route:"nightly.link",reused:0};
+  const view = mount(Update,{props:{expanded:true}});
+  await flushPromises();
+  await vi.advanceTimersByTimeAsync(800);
+  expect(view.text()).toContain("nightly.link");
+  expect(view.text()).not.toContain("复用率");
+  expect(view.get("#update-channel").element.disabled).toBe(true);
+  await click(view,"重置升级");
+  expect(view.get("#update-channel").element.disabled).toBe(false);
+});
+
 it("配置上传失败后可修改目录重试", async () => {
   responses.baidu_auth_status = connected;
   responses.backup_configuration = () => { throw "目录错误"; };

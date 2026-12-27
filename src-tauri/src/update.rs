@@ -8,6 +8,8 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+mod actions;
+
 const REPOSITORY: &str = "https://github.com/qiphon/autobackup";
 const API: &str = "https://api.github.com/repos/qiphon/autobackup/releases?per_page=5";
 
@@ -32,10 +34,11 @@ pub struct Update {
     tag: String,
     build: String,
     size: u64,
-    #[serde(skip)]
     name: String,
     #[serde(skip)]
     digest: String,
+    #[serde(skip)]
+    artifact: Option<u64>,
 }
 
 #[derive(Default)]
@@ -106,6 +109,7 @@ fn latest(releases: Vec<Release>, package: &str, installed: u64) -> Option<Updat
                     size: asset.size,
                     name: asset.name,
                     digest,
+                    artifact: None,
                 },
             ))
         })
@@ -144,17 +148,63 @@ fn request_error(error: reqwest::Error) -> String {
     "网络连接失败".into()
 }
 
+static API_RESUME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn retry_delay(status: u16, headers: &reqwest::header::HeaderMap, now: u64) -> Option<u64> {
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|v| v == "0");
+    if status != 429 && !(status == 403 && (exhausted || headers.contains_key("retry-after"))) {
+        return None;
+    }
+    let seconds = |key: &str| headers.get(key)?.to_str().ok()?.parse::<u64>().ok();
+    let reset = if exhausted {
+        seconds("x-ratelimit-reset")
+            .unwrap_or(0)
+            .saturating_sub(now)
+    } else {
+        0
+    };
+    Some(
+        seconds("retry-after")
+            .unwrap_or(0)
+            .max(reset)
+            .clamp(60, 3600),
+    )
+}
+
+#[test]
+fn distinguishes_throttling_from_permission_denial() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    assert_eq!(retry_delay(403, &headers, 100), None);
+    assert_eq!(retry_delay(429, &headers, 100), Some(60));
+    headers.insert("retry-after", "120".parse().unwrap());
+    assert_eq!(retry_delay(403, &headers, 100), Some(120));
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "500".parse().unwrap());
+    assert_eq!(retry_delay(403, &headers, 100), Some(400));
+    assert_eq!(retry_delay(200, &headers, 100), None);
+}
+
 fn metadata(http: &Client, url: &str) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let api = url.starts_with("https://api.github.com/");
+    if api && API_RESUME.load(Relaxed) > epoch_seconds() {
+        return Err("GitHub API 暂时限流".into());
+    }
     let response = http.get(url).send().map_err(request_error)?;
     let status = response.status().as_u16();
-    if status == 429
-        || (status == 403
-            && (response
-                .headers()
-                .get("x-ratelimit-remaining")
-                .is_some_and(|value| value == "0")
-                || response.headers().contains_key("retry-after")))
-    {
+    if let Some(delay) = retry_delay(status, response.headers(), epoch_seconds()) {
+        if api {
+            API_RESUME.fetch_max(epoch_seconds() + delay, Relaxed);
+        }
         return Err(format!("请求限流 HTTP {status}，请稍后重试"));
     }
     let response = response.error_for_status().map_err(request_error)?;
@@ -196,16 +246,90 @@ fn fallback(http: &Client, package: &str, installed: u64) -> Result<Option<Updat
 
 #[tauri::command]
 pub fn update_info(app: AppHandle) -> serde_json::Value {
+    let package = package();
+    let actions = package.and_then(actions::artifact_name).is_some();
     serde_json::json!({
         "version": app.package_info().version.to_string(),
         "number": option_env!("GITHUB_RUN_NUMBER"),
+        "actionsChannel": actions,
+        "actionsBranch": actions.then(actions_branch),
         "canReset": cfg!(target_os = "android"),
-        "supported": package().is_some()
+        "supported": package.is_some()
     })
+}
+
+fn actions_branch() -> &'static str {
+    match (
+        option_env!("GITHUB_REF_TYPE"),
+        option_env!("GITHUB_REF_NAME"),
+    ) {
+        (Some("branch"), Some(name)) if !name.is_empty() => name,
+        _ => "work",
+    }
+}
+
+fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<Update>, String> {
+    const ROOT: &str = "https://api.github.com/repos/qiphon/autobackup/actions";
+    let branch = actions_branch();
+    let name = actions::artifact_name(package).ok_or("当前平台不支持 Actions 升级")?;
+    let mut url = url::Url::parse(&format!("{ROOT}/workflows/ci.yml/runs"))
+        .map_err(|_| "无法生成 Actions 地址")?;
+    url.query_pairs_mut()
+        .append_pair("branch", branch)
+        .append_pair("per_page", "30")
+        .append_pair("exclude_pull_requests", "true");
+    let primary = || {
+        let runs = metadata(http, url.as_str())?;
+        let assets = metadata(http, &format!("{ROOT}/artifacts?name={name}&per_page=100"))?;
+        actions::select(&runs, &assets, branch, name, installed)
+    };
+    let choice = primary().or_else(|reason| {
+        if API_RESUME.load(std::sync::atomic::Ordering::Relaxed) <= epoch_seconds() {
+            return Err(reason);
+        }
+        actions::web_lookup(
+            branch,
+            name,
+            installed,
+            |url| metadata(http, url),
+            |id| {
+                let response = http
+                    .get(actions::artifact_url(id))
+                    .header(reqwest::header::RANGE, "bytes=0-0")
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .send()
+                    .map_err(request_error)?
+                    .error_for_status()
+                    .map_err(request_error)?;
+                actions::archive_size(
+                    response.status().as_u16(),
+                    response
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok()),
+                    response.content_length(),
+                )
+            },
+        )
+        .map_err(|error| format!("{reason}。Actions 网页检查失败：{error}"))
+    })?;
+    Ok(choice.map(|a| Update {
+        tag: format!("Actions #{}", a.number),
+        build: a.build.to_string(),
+        name: if package.ends_with(".apk") {
+            format!("{name}.zip")
+        } else {
+            package.to_owned()
+        },
+        size: a.size,
+        digest: a.digest,
+        artifact: Some(a.id),
+    }))
 }
 
 #[tauri::command]
 pub async fn check_update(
+    actions: Option<bool>,
     app: AppHandle,
     state: tauri::State<'_, Updater>,
 ) -> Result<serde_json::Value, String> {
@@ -228,11 +352,15 @@ pub async fn check_update(
         return Ok(serde_json::Value::Null);
     };
     let mut pending = state.0.lock().await;
+    *pending = None;
     let installed = option_env!("GITHUB_RUN_ID")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let update = tauri::async_runtime::spawn_blocking(move || {
         let http = client(12)?;
+        if actions == Some(true) {
+            return check_actions(&http, package, installed);
+        }
         let primary = metadata(&http, API).and_then(|data| {
             serde_json::from_slice::<Vec<Release>>(&data)
                 .map_err(|_| "返回的更新数据格式异常".to_string())
@@ -301,16 +429,23 @@ pub async fn finish_update(app: AppHandle) -> Result<String, String> {
         .to_owned())
 }
 
+fn download_url(update: &Update) -> String {
+    match update.artifact {
+        Some(id) => actions::artifact_url(id),
+        None => format!(
+            "{REPOSITORY}/releases/download/{}/{}",
+            update.tag, update.name
+        ),
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 fn fetch(
     update: &Update,
     directory: PathBuf,
     downloaded: &std::sync::atomic::AtomicU64,
 ) -> Result<PathBuf, String> {
-    let url = format!(
-        "{REPOSITORY}/releases/download/{}/{}",
-        update.tag, update.name
-    );
+    let url = download_url(update);
     let http = client(3600)?;
     std::fs::create_dir_all(&directory).map_err(|_| "无法创建更新目录。")?;
     let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建更新文件。")?;
@@ -359,6 +494,14 @@ fn fetch(
     if total != update.size || format!("{:x}", hash.finalize()) != update.digest {
         return Err("安装包校验失败，请重新下载。".into());
     }
+    // GitHub attests the outer artifact ZIP. Only unpack it after verification.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    if update.artifact.is_some() {
+        let mut installer =
+            tempfile::NamedTempFile::new_in(&directory).map_err(|_| "无法创建安装包。")?;
+        actions::extract_installer(temp.as_file_mut(), &update.name, installer.as_file_mut())?;
+        temp = installer;
+    }
     let path = directory.join(&update.name);
     temp.persist(&path).map_err(|_| "保存安装包失败。")?;
     Ok(path)
@@ -378,13 +521,17 @@ pub async fn install_update(
         .ok_or("请重新检查更新。")?;
     #[cfg(target_os = "android")]
     {
-        let url = format!(
-            "{REPOSITORY}/releases/download/{}/{}",
-            update.tag, update.name
-        );
+        let url = download_url(&update);
         let mirror = option_env!("AUTOBACKUP_UPDATE_MIRROR")
-            .filter(|base| base.starts_with("https://"))
-            .map(|base| format!("{}/{}/{}", base.trim_end_matches('/'), update.tag, update.name))
+            .filter(|base| update.artifact.is_none() && base.starts_with("https://"))
+            .map(|base| {
+                format!(
+                    "{}/{}/{}",
+                    base.trim_end_matches('/'),
+                    update.tag,
+                    update.name
+                )
+            })
             .unwrap_or_default();
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
@@ -455,6 +602,24 @@ mod tests {
                 digest: Some(format!("sha256:{}", "b".repeat(64))),
             }],
         }
+    }
+
+    #[test]
+    fn desktop_download_uses_the_selected_source() {
+        let mut update = latest(vec![release(42)], "app.apk", 0).unwrap();
+        update.name = "autobackup-macos-universal.dmg".into();
+        assert_eq!(
+            download_url(&update),
+            format!(
+                "{REPOSITORY}/releases/download/{}/{}",
+                update.tag, update.name
+            )
+        );
+        update.tag = "Actions #42".into();
+        update.artifact = Some(123);
+        assert_eq!(download_url(&update), actions::artifact_url(123));
+        update.name = "autobackup-windows-x64.exe".into();
+        assert_eq!(download_url(&update), actions::artifact_url(123));
     }
 
     #[test]
