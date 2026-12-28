@@ -28,12 +28,8 @@ struct Announcement {
     port: u16,
 }
 
-fn decode(bytes: &[u8], from: Ipv4Addr, local: Ipv4Addr, mask: u32) -> Option<Device> {
-    if bytes.len() > 512
-        || from == local
-        || !lan_ip(from)
-        || (u32::from(from) & mask) != (u32::from(local) & mask)
-    {
+fn decode(bytes: &[u8], from: Ipv4Addr, local: Ipv4Addr) -> Option<Device> {
+    if bytes.len() > 512 || from == local || !lan_ip(from) {
         return None;
     }
     let msg: Announcement = serde_json::from_slice(bytes).ok()?;
@@ -57,24 +53,24 @@ fn merge(entries: &mut Entries, devices: &mut Vec<Device>, now: Instant) {
 }
 
 pub struct Beacon {
+    known: Arc<Mutex<Vec<Ipv4Addr>>>,
     entries: Arc<Mutex<Entries>>,
     worker: JoinHandle<()>,
 }
 
 impl Beacon {
     pub async fn start(interface: &Interface, name: &str, port: u16) -> io::Result<Self> {
-        if !(1..=30).contains(&interface.prefix) {
-            return Err(io::ErrorKind::AddrNotAvailable.into());
-        }
         let local = interface.ip;
-        let mask = u32::MAX << (32 - interface.prefix);
-        let target = Ipv4Addr::from(u32::from(local) | !mask);
-        if !lan_ip(target) {
-            return Err(io::ErrorKind::AddrNotAvailable.into());
-        }
+        let target = (1..=30)
+            .contains(&interface.prefix)
+            .then(|| {
+                let mask = u32::MAX << (32 - interface.prefix);
+                Ipv4Addr::from(u32::from(local) | !mask)
+            })
+            .filter(|ip| lan_ip(*ip));
         let receive = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)).await?;
         let send = UdpSocket::bind((local, 0)).await?;
-        send.set_broadcast(true)?;
+        let target = target.filter(|_| send.set_broadcast(true).is_ok());
         let packet = serde_json::to_vec(&Announcement {
             protocol: PROTOCOL.into(),
             name: name.into(),
@@ -82,19 +78,42 @@ impl Beacon {
         })?;
         let entries = Arc::new(Mutex::new(Entries::new()));
         let found = entries.clone();
+        let known = Arc::new(Mutex::new(Vec::<Ipv4Addr>::new()));
+        let targets = known.clone();
+        let mut probe = [0u8; 512];
+        probe[..PROTOCOL.len()].copy_from_slice(PROTOCOL.as_bytes());
+        let mut round = 0u8;
         let worker = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(4));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Use a symmetric UDP flow for stateful routers, but never advertise
+            // an address different from the interface hosting the TCP listener.
+            let unicast = |ip| {
+                if crate::network::route_ip(ip) == Some(local) {
+                    &receive
+                } else {
+                    &send
+                }
+            };
             let mut buf = [0u8; 513];
             loop {
                 tokio::select! {
                     _=tick.tick()=>{
-                        let _=send.send_to(&packet,(target,PORT)).await;
+                        if let Some(ip)=target { let _=send.send_to(&packet,(ip,PORT)).await; }
+                        if round == 0 {
+                            let ips = targets.lock().map(|g|g.clone()).unwrap_or_default();
+                            for ip in ips { if Some(ip) != target && lan_ip(ip) && ip != local { let _=unicast(ip).send_to(&probe,(ip,PORT)).await; } }
+                        }
+                        round=(round+1)%3;
                         if let Ok(mut map)=found.lock() {map.retain(|_,(_,t)|t.elapsed()<TTL);}
                     }
                     result=receive.recv_from(&mut buf)=>{
                         let Ok((n,SocketAddr::V4(src)))=result else {break};
-                        if let Some(device)=decode(&buf[..n],*src.ip(),local,mask)
+                        if buf[..n] == probe && lan_ip(*src.ip()) && *src.ip()!=local {
+                            let _=unicast(*src.ip()).send_to(&packet,(*src.ip(),PORT)).await;
+                            continue;
+                        }
+                        if let Some(device)=decode(&buf[..n],*src.ip(),local)
                             && let Ok(mut map)=found.lock() {
                             let key=(device.ip,device.port);
                             if map.len()<128 || map.contains_key(&key) {map.insert(key,(device,Instant::now()));}
@@ -103,7 +122,17 @@ impl Beacon {
                 }
             }
         });
-        Ok(Self { entries, worker })
+        Ok(Self {
+            entries,
+            worker,
+            known,
+        })
+    }
+
+    pub fn set_known(&self, ips: Vec<Ipv4Addr>) {
+        if let Ok(mut targets) = self.known.lock() {
+            *targets = ips;
+        }
     }
 
     pub fn append(&self, devices: &mut Vec<Device>) {
@@ -123,17 +152,13 @@ impl Drop for Beacon {
 mod tests {
     use super::*;
     #[test]
-    fn accepts_only_same_network_valid_announcements_and_expires_duplicates() {
+    fn accepts_routed_private_valid_announcements_and_expires_duplicates() {
         let local = Ipv4Addr::new(192, 168, 1, 2);
         let other = Ipv4Addr::new(192, 168, 1, 3);
-        let parse = |data: &[u8], ip| decode(data, ip, local, 0xffffff00);
+        let parse = |data: &[u8], ip| decode(data, ip, local);
         let good = br#"{"protocol":"autobackup-lan-v1","name":"Mac","port":4321}"#;
-        for ip in [
-            local,
-            Ipv4Addr::new(192, 168, 2, 3),
-            Ipv4Addr::LOCALHOST,
-            Ipv4Addr::new(8, 8, 8, 8),
-        ] {
+        assert!(parse(good, Ipv4Addr::new(192, 168, 2, 3)).is_some());
+        for ip in [local, Ipv4Addr::LOCALHOST, Ipv4Addr::new(8, 8, 8, 8)] {
             assert!(parse(good, ip).is_none());
         }
         for data in [

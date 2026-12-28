@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { reasonFor } from "./operationLog";
+import { HardDrive, Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
+import FeaturePanel from "./FeaturePanel.vue";
 import { Channel } from "@tauri-apps/api/core";
 import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
@@ -7,7 +10,6 @@ import PhotoPreview from "./PhotoPreview.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import { Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
 
 type Entry = { id: string; name: string; folder: boolean; size: number };
 const props = defineProps<{ gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
@@ -207,13 +209,14 @@ async function playNative() {
   }
 }
 function imageError(event: Event) {
-  record("drive_image", "error");
   const image = preview.value;
   if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
   if (image.url.startsWith("http://127.0.0.1:")) {
+    record("drive_image", "retry", { step:"loopback" });
     image.url = convertFileSrc(image.ticket, "drive");
     return;
   }
+  record("drive_image", "error", { step:"protocol" });
   fail("图片预览失败，请重试或下载原文件。");
 }
 
@@ -230,13 +233,16 @@ function mediaError(player: HTMLMediaElement | null, fallbackCode?: number) {
     erika.value = true;
     return;
   }
+  const reason = code === 2 ? "network" : code === 3 ? "decode" : code === 4 ? "unsupported" : "unknown";
   if (!refreshed && code !== 3) {
+    record("media_player", "retry", { step:"load", reason });
     refreshed = true;
     if (player.currentTime > 0) resumeAt = player.currentTime;
     void open(current.file, true, true);
     return;
   }
   if (current.native_video) {
+    record("media_player", "error", { step:"decode", reason });
     ready();
     playbackNotice.value = "兼容播放失败，请重试或手动选择系统播放器。";
     return;
@@ -263,6 +269,9 @@ function close() {
 function fail(reason: string) {
   const file = currentFile.value;
   if (failure.value || !file) return;
+  if (kind(file) !== "photo") record("media_player", "error", {
+    step: buffering.value ? "buffer" : preview.value ? "decode" : "load", reason: reasonFor(reason)
+  });
   if (media.value?.currentTime) resumeAt = media.value.currentTime;
   close();
   pending.value = file;
@@ -273,6 +282,7 @@ function watchBuffer() {
   clearTimeout(timer);
   timer = setTimeout(() => {
     if (preview.value?.native_video) {
+      record("media_player", "paused", { step:"buffer", reason:"timeout" });
       ready();
       manualPlay.value = true;
       playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
@@ -380,31 +390,35 @@ onUnmounted(() => { disposed = true; close(); });
 
 <template>
   <section class="drive">
-    <div v-if="!gallery" :inert="!!currentFile" class="listing">
-      <header>
-        <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
-          @click="back"><ArrowLeft :size="18"/></button>
-        <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
-        <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
-      </header>
-      <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
-      <button v-if="photos.length" class="secondary gallery" :disabled="loading" @click="open(photos[0])">
-        <Image :size="17" aria-hidden="true" />浏览图片 · {{ photos.length }} 张{{ more ? "（已加载）" : "" }}
-      </button>
-      <article v-for="file in items" :key="file.id">
-        <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
-          <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
-          <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
-          <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
-            {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
+    <FeaturePanel v-if="!gallery" :inert="!!currentFile" name="drive" label="百度网盘"
+      :icon="HardDrive" :note="items.length ? items.length + (more ? '+ 项' : ' 项') : ''"
+      :hint="directory === '/' ? '全部文件' : directory">
+      <div class="listing">
+        <header>
+          <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
+            @click="back"><ArrowLeft :size="18"/></button>
+          <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
+          <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
+        </header>
+        <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+        <button v-if="photos.length" class="secondary gallery" :disabled="loading" @click="open(photos[0])">
+          <Image :size="17" aria-hidden="true" />浏览图片 · {{ photos.length }} 张{{ more ? "（已加载）" : "" }}
         </button>
-        <button v-if="!file.folder" class="file-action" :disabled="!!saving"
-          :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
-        <button class="file-action remove" :disabled="loading || !!saving || deleting"
-          :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
-      </article>
-      <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
-    </div>
+        <article v-for="file in items" :key="file.id">
+          <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
+            <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
+            <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
+            <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
+              {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
+          </button>
+          <button v-if="!file.folder" class="file-action" :disabled="!!saving"
+            :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
+          <button class="file-action remove" :disabled="loading || !!saving || deleting"
+            :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
+        </article>
+        <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
+      </div>
+    </FeaturePanel>
     <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="dismiss" @keydown="photoKey">
       <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="dismiss">关闭预览</button></header>
       <div v-if="failure && pending" class="preview-error">

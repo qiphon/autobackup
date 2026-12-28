@@ -22,6 +22,8 @@ pub(crate) struct Plan {
     message: String,
     #[serde(skip_deserializing)]
     enabled: bool,
+    #[serde(skip_deserializing)]
+    incomplete: bool,
 }
 
 fn now() -> u64 {
@@ -176,7 +178,8 @@ impl Plan {
         }
         self.last_check = now();
         self.message = format!("已上传 {sent} 个，未变化 {unchanged} 个。");
-        if failed > 0 {
+        self.incomplete = failed > 0;
+        if self.incomplete {
             self.message += &format!("有 {failed} 项未完成，下次检查会重试。{first_error}");
         }
         Ok(())
@@ -389,8 +392,10 @@ mod tests {
         let (_tmp, data, mut plan) = fixture();
         fs::write(plan.root.join("one"), "a").unwrap();
         plan.check(&data, |_, _| Err("网络错误".into())).unwrap();
+        assert!(plan.incomplete);
         assert!(plan.message.contains("网络错误"));
         plan.check(&data, |_, _| Ok(())).unwrap();
+        assert!(!plan.incomplete);
         assert!(plan.message.contains("已上传 1 个"));
         for name in ["two", "three"] {
             fs::write(plan.root.join(name), "b").unwrap();

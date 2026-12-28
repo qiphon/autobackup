@@ -174,7 +174,7 @@ pub(super) struct Channel {
 }
 
 impl Sharing {
-    pub async fn allow_input(&self, link: &str) -> Result<mpsc::Receiver<Delivery>, String> {
+    pub async fn allow_remote_input(&self, link: &str) -> Result<mpsc::Receiver<Delivery>, String> {
         let mut peers = self.peers.lock().await;
         let peer = peers
             .get_mut(link)

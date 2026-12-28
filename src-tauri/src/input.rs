@@ -224,7 +224,7 @@ pub async fn input_allow(
     if slot.as_ref().is_some_and(|s| !s.expires.is_closed()) {
         return Err("请先停止当前键鼠授权。".into());
     }
-    let inbox = sharing.allow_input(&link).await?;
+    let inbox = sharing.allow_remote_input(&link).await?;
     let (consent, expires) = Consent::new(link, Instant::now());
     let (started, ready) = oneshot::channel();
     let handle = app.clone();

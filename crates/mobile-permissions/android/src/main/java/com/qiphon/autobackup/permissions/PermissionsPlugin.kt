@@ -39,6 +39,12 @@ import app.tauri.plugin.Plugin
 private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 
 @InvokeArg
+class TvStartupArgs { var action: String = "status" }
+
+@InvokeArg
+class ScreenOptions { var edge: Int = 1440 }
+
+@InvokeArg
 class DriveVideoArgs {
     lateinit var url: String
     var position: Int = 0
@@ -72,12 +78,19 @@ class BaiduAuthArgs {
 }
 
 @InvokeArg
+class LanCopyArgs {
+    lateinit var text: String
+}
+
+@InvokeArg
 class BrowserArgs {
-    lateinit var videoDefaults: String
-    lateinit var remoteNavigation: String
     var dotColor: String = "#105442"
     var dotSize: Int = 58
     var resume: Boolean = false
+    var desktopViewport: String? = null
+    var githubArtifacts: String? = null
+    lateinit var videoDefaults: String
+    lateinit var remoteNavigation: String
     var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
@@ -92,6 +105,46 @@ class BrowserArgs {
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private var driveVideo: DriveVideoDialog? = null
+
+    private fun isTelevision(): Boolean = TvStartup.isTv(host)
+
+    @Command
+    fun tvStartup(invoke: Invoke) {
+        val action = invoke.parseArgs(TvStartupArgs::class.java).action
+        host.runOnUiThread {
+            try {
+                val state = TvStartup.update(host, action)
+                invoke.resolve(JSObject().apply {
+                    put("tv", state.tv)
+                    put("boot", state.boot)
+                    put("home", state.home)
+                    put("selected", state.selected)
+                    put("unsupported", state.unsupported)
+                })
+            } catch (_: RuntimeException) {
+                invoke.reject("无法修改电视启动设置")
+            }
+        }
+    }
+
+    @Command
+    fun televisionMode(invoke: Invoke) {
+        invoke.resolve(JSObject().apply { put("tv", isTelevision()) })
+    }
+
+    @Command
+    fun copyLanText(invoke: Invoke) {
+        val text = invoke.parseArgs(LanCopyArgs::class.java).text
+        host.runOnUiThread {
+            try {
+                val clipboard = host.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("AutoBackup", text))
+                invoke.resolve(JSObject())
+            } catch (_: RuntimeException) {
+                invoke.reject("系统剪贴板不可用")
+            }
+        }
+    }
 
     @Command
     fun playDriveVideo(invoke: Invoke) {
@@ -153,6 +206,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     private var pendingScreen = false
+    private var screenEdge = 1440
 
     @Command
     fun screenStart(invoke: Invoke) {
@@ -162,6 +216,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 return@runOnUiThread
             }
             val manager = host.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            screenEdge = invoke.parseArgs(ScreenOptions::class.java).edge
             pendingScreen = true
             try {
                 startActivityForResult(invoke, requireNotNull(manager).createScreenCaptureIntent(), "screenPermission")
@@ -183,6 +238,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         try {
             ScreenService.ended = false
             val intent = Intent(host, ScreenService::class.java).putExtra("permission", result.data)
+                .putExtra("edge", screenEdge)
             if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent) else host.startService(intent)
             invoke.resolve(JSObject())
         } catch (_: Exception) { invoke.reject("无法启动投屏服务") }
@@ -459,17 +515,6 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         invoke.resolve(JSObject().apply { put("code", value.contents.orEmpty()) })
     }
 
-    private fun isTelevision(): Boolean {
-        val mode = host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
-        return mode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            host.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-    }
-
-    @Command
-    fun televisionMode(invoke: Invoke) {
-        invoke.resolve(JSObject().apply { put("tv", isTelevision()) })
-    }
-
     @Command
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
@@ -480,21 +525,29 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             }
             val dialog = androidx.activity.ComponentDialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val web = WebView(host)
+            val profile = web.beginBrowserSession()
+            val origins = mutableSetOf<String>()
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
+            web.configurePlayback(args.url)
             args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
-            web.configurePlayback(args.url)
             val frame = android.widget.FrameLayout(host)
             frame.addView(web)
             val control = addFloatingExit(frame, dialog, "浏览器操作", true)
             val video = BrowserVideo(dialog, frame, web, control, args.videoDefaults)
             val menu = BrowserMenu(host, web, dialog, args, isTelevision())
+            val fallback = args.desktopViewport?.let { web.configureDesktopViewport(it) }
             web.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                     view.configurePlayback(url)
                     menu.setLoading(true)
+                    if (profile == null) browserOrigin(url)?.let(origins::add)
+                }
+
+                override fun onLoadResource(view: WebView, url: String) {
+                    if (profile == null) browserOrigin(url)?.let(origins::add)
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
@@ -502,27 +555,39 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 }
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
+                    fallback?.let { view.evaluateJavascript(it, null) }
                     video.pageReady()
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    video.pageReady()
                     if (view.url == url || view.progress == 100) menu.setLoading(false)
+                    video.pageReady()
+                    if (url.startsWith("https://github.com/")) {
+                        args.githubArtifacts?.let { view.evaluateJavascript(it, null) }
+                    }
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val url = request.url.toString()
+                    if (request.isForMainFrame && url.startsWith("magnet:?", ignoreCase = true)) {
+                        args.downloads.send(JSObject().apply {
+                            put("tools", "open")
+                            put("url", url)
+                        })
+                        dialog.dismiss()
+                        return true
+                    }
+                    val name = directDownloadName(url, request.isForMainFrame, request.method)
+                    if (name != null) {
+                        menu.confirmDownload(url, name)
+                        return true
+                    }
                     return request.url.scheme !in setOf("http", "https")
                 }
             }
             web.setDownloadListener { url, agent, disposition, mime, _ ->
                 menu.setLoading(false)
-                args.downloads.send(JSObject().apply {
-                    put("url", url)
-                    put("user_agent", args.userAgent ?: agent)
-                    put("cookie", CookieManager.getInstance().getCookie(url))
-                    put("name", URLUtil.guessFileName(url, disposition, mime))
-                })
-                android.widget.Toast.makeText(host, "开始下载，轻触悬浮按钮查看进度", android.widget.Toast.LENGTH_SHORT).show()
+                menu.enqueue(url, agent, URLUtil.guessFileName(url, disposition, mime))
             }
             browserMenu = menu
             menu.attach(control)
@@ -532,8 +597,19 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 menu.close()
                 video.onHideCustomView()
                 frame.removeView(web)
-                web.stopLoading()
-                web.destroy()
+                // Closing the UI and finishing asynchronous storage deletion
+                // are separate events. Never include the page URL in either.
+                val channel = args.downloads
+                runCatching { channel.send(JSObject().apply { put("tools", "closed") }) }
+                web.endBrowserSession(profile, origins) { step, state ->
+                    runCatching {
+                        channel.send(JSObject().apply {
+                            put("tools", "cleanup")
+                            put("step", step)
+                            put("state", state)
+                        })
+                    }
+                }
             }
             dialog.window?.let { window ->
                 androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -551,7 +627,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
             }
-            web.loadUrl(args.url)
+            menu.navigate(args.url, initial = true)
             invoke.resolve(JSObject())
         }
     }
@@ -714,6 +790,16 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
+    fun cloudTargets(invoke: Invoke) {
+        val value = invoke.parseArgs(BaiduAuthArgs::class.java).value
+        authWorker.execute {
+            try {
+                invoke.resolve(CloudTargets.manage(host.applicationContext, org.json.JSONObject(requireNotNull(value))))
+            } catch (_: Exception) { invoke.reject("无法访问云盘凭据") }
+        }
+    }
+
+    @Command
     fun readBaiduAuth(invoke: Invoke) {
         authWorker.execute {
             try {
@@ -732,6 +818,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             try {
                 if (value == null || org.json.JSONObject(value).isNull("tokens")) {
                     AlbumWorker.disable(host.applicationContext)
+                    CloudTargets.pauseAll(host.applicationContext)
                 }
                 baiduAuthStore.write(value)
                 invoke.resolve(JSObject())
@@ -935,11 +1022,17 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val frame = android.widget.FrameLayout(host)
             val web = WebView(host)
+            val profile = web.beginBrowserSession()
+            val origins = mutableSetOf<String>()
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
             web.webViewClient = object : WebViewClient() {
+                override fun onLoadResource(view: WebView, url: String) {
+                    if (profile == null) browserOrigin(url)?.let(origins::add)
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val uri = request.url
                     return uri.scheme != "https" &&
@@ -951,8 +1044,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             dialog.setContentView(frame)
             dialog.setOnDismissListener {
                 frame.removeView(web)
-                web.stopLoading()
-                web.destroy()
+                web.endBrowserSession(profile, origins)
             }
             dialog.show()
             web.loadUrl(address)

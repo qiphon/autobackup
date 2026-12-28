@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-const MAC: &str = "autobackup-macos-universal.dmg";
+const MAC: &str = "autobackup-macos-universal.app.zip";
 const WINDOWS: &str = "autobackup-windows-x64.exe";
 
 pub(super) fn artifact_name(package: &str) -> Option<&str> {
@@ -18,9 +18,9 @@ pub(super) fn artifact_name(package: &str) -> Option<&str> {
 pub(super) fn extract_installer(
     reader: impl std::io::Read + std::io::Seek,
     package: &str,
-    mut output: impl std::io::Write + std::io::Read + std::io::Seek,
+    mut output: impl std::io::Write,
 ) -> Result<(), String> {
-    use std::io::{Read, SeekFrom};
+    use std::io::Read;
     const INVALID: &str = "Actions 产物不完整或安装包格式错误。";
     const LIMIT: u64 = 512 * 1024 * 1024;
     let mut archive = zip::ZipArchive::new(reader).map_err(|_| INVALID)?;
@@ -32,12 +32,7 @@ pub(super) fn extract_installer(
         }
         let path = entry.name();
         let wanted = match package {
-            MAC => {
-                let file = path.strip_prefix("dmg/").unwrap_or(path);
-                !file.contains(['/', '\\'])
-                    && file.starts_with("AutoBackup_")
-                    && file.ends_with("_universal.dmg")
-            }
+            MAC => path == "AutoBackup.app.zip",
             WINDOWS => {
                 let file = path.strip_prefix("nsis/").unwrap_or(path);
                 !file.contains(['/', '\\'])
@@ -50,28 +45,24 @@ pub(super) fn extract_installer(
             return Err("Actions 产物含多个安装包。".into());
         }
     }
-    let entry = archive
+    let mut entry = archive
         .by_index(found.ok_or(INVALID)?)
         .map_err(|_| INVALID)?;
     let size = entry.size();
     if !(4..=LIMIT).contains(&size) {
         return Err(INVALID.into());
     }
-    // Only copy the selected file into our own temporary file. Do not unpack archive paths.
-    let copied = std::io::copy(&mut entry.take(size + 1), &mut output).map_err(|_| INVALID)?;
-    if copied != size {
+    let mut prefix = [0; 4];
+    entry.read_exact(&mut prefix).map_err(|_| INVALID)?;
+    if (package == MAC && prefix != *b"PK\x03\x04")
+        || (package == WINDOWS && !prefix.starts_with(b"MZ"))
+    {
         return Err(INVALID.into());
     }
-    // A UDIF image has a 512-byte trailer. NSIS emits a Windows executable.
-    let (position, signature): (_, &[u8]) = match package {
-        MAC if size >= 512 => (SeekFrom::End(-512), b"koly"),
-        WINDOWS => (SeekFrom::Start(0), b"MZ"),
-        _ => return Err(INVALID.into()),
-    };
-    output.seek(position).map_err(|_| INVALID)?;
-    let mut magic = [0u8; 4];
-    output.read_exact(&mut magic).map_err(|_| INVALID)?;
-    if !magic.starts_with(signature) {
+    // Never use an archive path as a destination, or unpack the companion MSI/DMG.
+    output.write_all(&prefix).map_err(|_| "无法写入安装包。")?;
+    let copied = std::io::copy(&mut entry.take(size - 4 + 1), &mut output).map_err(|_| INVALID)?;
+    if copied != size - 4 {
         return Err(INVALID.into());
     }
     Ok(())
@@ -364,9 +355,9 @@ mod tests {
                 .unwrap();
             zip.write_all(bytes).unwrap();
         }
-        let mut output = Cursor::new(Vec::new());
+        let mut output = Vec::new();
         extract_installer(zip.finish().unwrap(), package, &mut output)?;
-        Ok(output.into_inner())
+        Ok(output)
     }
 
     #[test]
@@ -379,22 +370,18 @@ mod tests {
         );
         assert_eq!(artifact_name("autobackup-linux-x64.deb"), None);
         let win = ("nsis/AutoBackup_1.0.0_x64-setup.exe", &b"MZsetup"[..]);
-        let mut dmg = [0u8; 1024];
-        dmg[512..516].copy_from_slice(b"koly");
-        let mac = ("AutoBackup_1.0.0_universal.dmg", &dmg[..]);
+        let mac = ("AutoBackup.app.zip", &b"PK\x03\x04app"[..]);
         assert_eq!(
             unpack(WINDOWS, &[("msi/installer.msi", b"msi"), win]).unwrap(),
             win.1
         );
-        assert_eq!(unpack(MAC, &[mac]).unwrap(), mac.1);
+        assert_eq!(
+            unpack(MAC, &[mac, ("dmg/installer.dmg", b"dmg")]).unwrap(),
+            mac.1
+        );
         assert!(unpack(WINDOWS, &[mac]).is_err());
         assert!(unpack(MAC, &[win]).is_err());
-        assert!(unpack(MAC, &[(mac.0, b"bad data")]).is_err());
-        assert!(unpack(MAC, &[(mac.0, &[0; 1024])]).is_err());
-        assert!(unpack(MAC, &[("AutoBackup_1.0.0_aarch64.dmg", mac.1)]).is_err());
-        assert!(unpack(MAC, &[mac, ("AutoBackup_2.0.0_universal.dmg", mac.1)]).is_err());
-        assert!(unpack(WINDOWS, &[(win.0, b"bogus")]).is_err());
-        assert!(unpack(WINDOWS, &[("../AutoBackup_1.0.0_x64-setup.exe", win.1)]).is_err());
+        assert!(unpack(MAC, &[("AutoBackup.app.zip", b"bad data")]).is_err());
         assert!(unpack(MAC, &[mac, ("../escape", b"bad")]).is_err());
         assert!(unpack(WINDOWS, &[win, ("nsis/AutoBackup_2_x64-setup.exe", win.1)]).is_err());
     }

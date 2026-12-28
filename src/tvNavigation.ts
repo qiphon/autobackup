@@ -1,3 +1,7 @@
+import { ref } from "vue";
+
+export const television = ref(false);
+
 const controls = "video[controls], audio[controls], button, a[href], input, textarea, select, summary, [tabindex], [contenteditable=true]";
 
 function visible(el: HTMLElement) {
@@ -13,7 +17,7 @@ function moveTo(el: HTMLElement) {
 }
 
 function editing(el: HTMLElement, key: string) {
-  if (el.isContentEditable) return true;
+  if (el.isContentEditable || el.matches("video,audio")) return true;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || el.readOnly) return false;
   if (el.type === "range") return key === "ArrowLeft" || key === "ArrowRight";
   if (el.selectionStart === null || el.selectionEnd === null) return false;
@@ -56,12 +60,21 @@ export function navigateTv(event: KeyboardEvent) {
   event.preventDefault();
   const horizontal = key === "ArrowLeft" || key === "ArrowRight";
   const direction = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
-  const from = active.getBoundingClientRect();
+  const log = active.closest('[role=log]');
+  if (log && !horizontal) {
+    const buttons = items.filter(el => log.contains(el));
+    const sibling = buttons[buttons.indexOf(active) + direction];
+    if (sibling) { moveTo(sibling); return; }
+  }
+  const from = (log ?? active).getBoundingClientRect();
   let best: HTMLElement | undefined;
   let score = Infinity;
   for (const el of items) {
     if (el === active) continue;
-    const to = el.getBoundingClientRect();
+    const otherLog = el.closest('[role=log]');
+    // Enter history at the latest message. Within it, step through messages in order.
+    if (otherLog && (otherLog === log || el !== otherLog.querySelector(".bubble:last-child button"))) continue;
+    const to = (otherLog ?? el).getBoundingClientRect();
     const gapX = Math.max(from.left - to.right, to.left - from.right, 0);
     const gapY = Math.max(from.top - to.bottom, to.top - from.bottom, 0);
     const dx = (to.left + to.right - from.left - from.right) / 2;
@@ -75,6 +88,7 @@ export function navigateTv(event: KeyboardEvent) {
 }
 
 export function enableTvNavigation() {
+  television.value = true;
   document.documentElement.classList.add("tv");
   window.addEventListener("keydown", navigateTv);
   if (document.activeElement === document.body) {

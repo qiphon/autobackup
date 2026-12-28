@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { invoke } from "./diagnostics";
-import LanSharing from "./LanSharing.vue";
 import { QrcodeSvg } from "qrcode.vue";
 import WebConversation from "./WebConversation.vue";
-import { Clipboard, Download, Globe, Send } from "@lucide/vue";
-import { onMounted, onUnmounted, ref } from "vue";
+import LanPhoto from "./LanPhoto.vue";
+import { History, Clipboard, Download, Radio, Send } from "@lucide/vue";
+import FeaturePanel from "./FeaturePanel.vue";
+import { invoke } from "./diagnostics";
+import { lanFileSize } from "./lanFileSize";
+import LanSharing from "./LanSharing.vue";
+import LanNavigation from "./LanNavigation.vue";
+import { onMounted, onUnmounted, ref, watch } from "vue";
 
-defineProps<{ settingsOpen?: boolean; syncStatus?: string }>();
-const emit = defineEmits<{ configurationChanged: [] }>();
+const props = withDefaults(defineProps<{ settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 
 type TransferRecord = { id: string; name: string; bytes: number; received_at: number };
 const invitation = ref<string | null>(null);
@@ -41,6 +45,19 @@ async function action(callback: () => Promise<void>) {
   }
 }
 
+const saving = ref("");
+function downloadRecord(record: TransferRecord) {
+  void action(async () => {
+    saving.value = record.id;
+    try {
+      const location = await invoke<string>("lan_download", { id: record.id });
+      message.value = "已保存到 " + location;
+    } finally {
+      saving.value = "";
+    }
+  });
+}
+
 async function copy() {
   if (!invitation.value) return;
   try {
@@ -53,93 +70,89 @@ async function copy() {
   }
 }
 
-function size(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
-}
-
+watch(() => props.visible, visible => {
+  if (visible) void action(refresh);
+}, { immediate:true });
 onMounted(() => {
-  void action(refresh);
   timer = setInterval(() => {
-    if (!busy.value && !document.hidden) void refresh().catch(() => {});
+    if (props.visible && !busy.value && !document.hidden) void refresh().catch(() => {});
   }, 2500);
 });
 onUnmounted(() => clearInterval(timer));
 </script>
 
 <template>
-  <main class="transfer">
+  <LanNavigation>
     <header>
       <h1>局域网互传</h1>
-      <p>在同一 Wi-Fi 或有线网络内分享内容。</p>
+      <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
 
-    <section class="card web-share" aria-labelledby="receive-heading">
-      <div class="heading">
-        <h2 id="receive-heading"><Globe :size="21" aria-hidden="true" />网页分享</h2>
-        <button v-if="invitation" type="button" :disabled="busy"
-          @click="action(async () => { await invoke('lan_stop'); invitation = null; await refresh(); })">停止接收</button>
-        <button v-else class="primary-action" type="button" :disabled="busy"
-          @click="action(async () => { invitation = await invoke<string>('lan_start'); })">开启接收</button>
-      </div>
-      <p v-if="!invitation">生成 15 分钟有效的链接和二维码。对方用浏览器打开，就能和你聊天、互发剪贴板文字和文件。</p>
-      <div v-else class="invitation">
-        <QrcodeSvg :value="invitation" :size="148" :margin="4" role="img" aria-label="网页分享二维码" />
-        <div>
-          <label for="invite">用浏览器扫码或打开链接</label>
+    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
+      @input-state="emit('inputState', $event)"
+      @sharing="emit('sharing', $event)" @cancel-resume="emit('cancelResume')"
+      @configuration-changed="emit('configurationChanged')" />
+
+    <div class="transfer-grid" :class="{ sharing: invitation }">
+      <FeaturePanel class="web-share" data-lan-section="接收文件" name="lan-receive" label="接收文件 · 网页分享" :icon="Radio" :pinned="!!invitation">
+        <p v-if="!invitation">生成 15 分钟有效的链接和二维码，用浏览器和你聊天、互发剪贴板文字和文件。</p>
+        <template v-else>
+          <p>链接 15 分钟后失效。请保持应用打开，持有链接的人均可查看本次分享。仅在可信网络使用。</p>
+          <QrcodeSvg :value="invitation" :size="148" :margin="4" role="img" aria-label="网页分享二维码" />
+          <label for="invite">接收链接</label>
           <div class="link-row">
             <input id="invite" ref="inviteInput" :value="invitation" readonly @focus="inviteInput?.select()" />
             <button type="button" @click="copy"><Clipboard :size="17" aria-hidden="true" />复制</button>
           </div>
-          <p>请保持应用打开。链接 15 分钟有效，持有链接的人均可查看本次分享。仅在可信网络使用。</p>
-        </div>
-      </div>
-      <p v-if="message" role="status">{{ message }}</p>
-      <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-      <WebConversation v-if="invitation" :key="invitation" :link="invitation" />
-      <form v-else @submit.prevent="action(async () => { await invoke('lan_send', { link: receiverLink }); })">
-        <label for="receiver-link">已有对方的链接？</label>
-        <div class="link-row">
+        </template>
+        <button v-if="invitation" type="button" :disabled="busy"
+          @click="action(async () => { await invoke('lan_stop'); invitation = null; await refresh(); })">停止接收</button>
+        <button v-else class="primary-action" type="button" :disabled="busy"
+          @click="action(async () => { invitation = await invoke<string>('lan_start'); })">开启接收</button>
+        <WebConversation v-if="invitation" :key="invitation" :link="invitation" />
+      </FeaturePanel>
+
+      <FeaturePanel data-lan-section="发送文件" name="lan-send" label="发送文件" :icon="Send">
+        <p>粘贴接收设备的链接，在浏览器选择要发送的文件。</p>
+        <form @submit.prevent="action(async () => { await invoke('lan_send', { link: receiverLink }); })">
+          <label for="receiver-link">接收设备的链接</label>
           <input id="receiver-link" v-model="receiverLink" type="url" required placeholder="http://192.168.1.10:…" />
-          <button :disabled="busy"><Send :size="16" aria-hidden="true" />打开发送页</button>
-        </div>
-      </form>
-    </section>
+          <button class="primary-action" :disabled="busy">打开发送页</button>
+        </form>
+      </FeaturePanel>
+    </div>
 
-    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" @configuration-changed="emit('configurationChanged')" />
-
-    <section class="history" aria-labelledby="history-heading">
-      <h2 id="history-heading">传输记录</h2>
+    <p v-if="message" role="status">{{ message }}</p>
+    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+    <FeaturePanel data-lan-section="传输记录" name="lan-history" class="history" label="传输记录"
+      :icon="History" :note="records.length + ' 条'" :pinned="!!saving">
       <p v-if="!records.length">成功接收的文件会显示在这里。</p>
       <ul v-else>
         <li v-for="record in records" :key="record.id">
+          <LanPhoto :name="record.name" :bytes="record.bytes" :source="record.id" compact />
           <div>
             <strong>{{ record.name }}</strong>
-            <p>已接收 · {{ size(record.bytes) }} · {{ new Date(record.received_at * 1000).toLocaleString() }}</p>
+            <p>已接收 · {{ lanFileSize(record.bytes) }} · {{ new Date(record.received_at * 1000).toLocaleString() }}</p>
           </div>
           <button type="button" :disabled="busy" :aria-label="`下载 ${record.name}`"
-            @click="action(async () => { await invoke('lan_download', { id: record.id }); })">
-            <Download :size="18" aria-hidden="true" /> 下载
+            @click="downloadRecord(record)">
+            <Download :size="18" aria-hidden="true" /> {{ saving === record.id ? "保存中…" : "下载" }}
           </button>
         </li>
       </ul>
-    </section>
-  </main>
+    </FeaturePanel>
+  </LanNavigation>
 </template>
 
 <style scoped>
+.history strong, [role=status] { overflow-wrap: anywhere; }
 header p, section p { margin-top: 6px; }
-.web-share { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
-.heading, h2, .invitation, .link-row, .history li { display: flex; align-items: center; gap: 10px; }
-.heading { justify-content: space-between; flex-wrap: wrap; }
-h2 svg { color: var(--primary); }
-.link-row { margin-top: 6px; }
-.link-row input, .invitation > div, .history li div { flex: 1; min-width: 0; }
+.transfer-grid { display: grid; gap: 16px; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
+form { display: flex; flex-direction: column; gap: 10px; }
+
+.transfer-grid.sharing { grid-template-columns: minmax(0,1fr); }
+.link-row, .history li { display: flex; align-items: center; gap: 10px; }
+.link-row input, .history li > div { flex: 1; min-width: 0; }
 .history li { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
-@media (max-width: 540px) {
-  .invitation { flex-direction: column; }
-  .invitation > div { width: 100%; }
-}
+@media (max-width: 700px) { .transfer-grid { grid-template-columns: minmax(0,1fr); } }
 </style>

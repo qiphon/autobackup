@@ -54,7 +54,7 @@ fn package() -> Option<&'static str> {
         }
         ("android", "aarch64") => Some("autobackup-android-arm64-debug.apk"),
         ("windows", "x86_64") => Some("autobackup-windows-x64.exe"),
-        ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.dmg"),
+        ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.app.zip"),
         ("linux", "x86_64") if std::path::Path::new("/etc/debian_version").exists() => {
             Some("autobackup-linux-x64.deb")
         }
@@ -220,7 +220,33 @@ fn metadata(http: &Client, url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn feed_tag(feed: &str) -> Option<&str> {
-    let entry = feed.split_once("<entry>")?.1.split_once("</entry>")?.0;
+    let mut tags = feed.split("<entry>").skip(1).filter_map(|entry| {
+        let (entry, _) = entry.split_once("</entry>")?;
+        entry_tag(entry)
+    });
+    // Keep the feed's channel and base version, but compare preview numbers numerically.
+    let first = tags.next()?;
+    let Some((base, number)) = first.rsplit_once("-preview.") else {
+        return Some(first);
+    };
+    let Ok(mut highest) = number.parse::<u64>() else {
+        return Some(first);
+    };
+    let mut newest = first;
+    for tag in tags {
+        if let Some((version, suffix)) = tag.rsplit_once("-preview.")
+            && version == base
+            && let Ok(n) = suffix.parse::<u64>()
+            && n > highest
+        {
+            highest = n;
+            newest = tag;
+        }
+    }
+    Some(newest)
+}
+
+fn entry_tag(entry: &str) -> Option<&str> {
     let prefix = format!("href=\"{REPOSITORY}/releases/tag/");
     let tag = entry.split_once(prefix.as_str())?.1.split_once('"')?.0;
     (tag.starts_with('v')
@@ -558,22 +584,57 @@ pub async fn install_update(
             tauri::async_runtime::spawn_blocking(move || fetch(&update, directory, &downloaded))
                 .await
                 .map_err(|_| "下载更新中断。")??;
-        use tauri_plugin_opener::OpenerExt;
-        #[cfg(target_os = "linux")]
-        if path.extension().is_some_and(|ext| ext == "AppImage") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| "无法设置运行权限。")?;
-            app.opener()
-                .reveal_item_in_dir(&path)
-                .map_err(|_| "无法打开更新目录。")?;
-            return Ok("已定位新版 AppImage，请替换旧文件。".into());
+        #[cfg(target_os = "macos")]
+        {
+            tauri::async_runtime::spawn_blocking(move || install_macos(path))
+                .await
+                .map_err(|_| "安装更新中断。")??;
+            app.exit(0);
+            Ok("已安装新版，正在重启 AutoBackup。".into())
         }
-        app.opener()
-            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
-            .map_err(|_| "打开安装包失败。")?;
-        Ok("已打开安装包，请按系统提示完成升级。".into())
+        #[cfg(not(target_os = "macos"))]
+        {
+            use tauri_plugin_opener::OpenerExt;
+            #[cfg(target_os = "linux")]
+            if path.extension().is_some_and(|ext| ext == "AppImage") {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|_| "无法设置运行权限。")?;
+                app.opener()
+                    .reveal_item_in_dir(&path)
+                    .map_err(|_| "无法打开更新目录。")?;
+                return Ok("已定位新版 AppImage，请替换旧文件。".into());
+            }
+            app.opener()
+                .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+                .map_err(|_| "打开安装包失败。")?;
+            Ok("已打开安装包，请按系统提示完成升级。".into())
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos(path: PathBuf) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|_| "无法定位当前应用。")?;
+    let result = std::process::Command::new("/bin/bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            include_str!("macos-update.sh"),
+        ])
+        .arg("autobackup-update")
+        .arg(path)
+        .arg(exe)
+        .arg(std::process::id().to_string())
+        .env_remove("BASH_ENV")
+        .output()
+        .map_err(|_| "无法启动自动安装程序。")?;
+    if !result.status.success() {
+        let error = String::from_utf8_lossy(&result.stderr);
+        return Err(error.lines().last().unwrap_or("自动安装失败。").to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -588,6 +649,21 @@ mod tests {
         assert_eq!(feed_tag(&feed.replace("qiphon", "other")), None);
         assert_eq!(feed_tag(&feed.replace("v0.1", "v../x")), None);
         assert_eq!(feed_tag("<html>login</html>"), None);
+    }
+
+    #[test]
+    fn preview_feed_uses_numeric_order_within_a_release_series() {
+        fn entry(tag: &str) -> String {
+            format!(r#"<entry><link href="{REPOSITORY}/releases/tag/{tag}"/></entry>"#)
+        }
+        let old = entry("v1.0.0-preview.99");
+        let new = entry("v1.0.0-preview.104");
+        let other = entry("v0.9.0-preview.999");
+        for feed in [format!("{old}{other}{new}"), format!("{new}{old}")] {
+            assert_eq!(feed_tag(&feed), Some("v1.0.0-preview.104"));
+        }
+        let stable = entry("v1.0.0");
+        assert_eq!(feed_tag(&format!("{stable}{new}")), Some("v1.0.0"));
     }
 
     fn release(build: u64) -> Release {
@@ -607,7 +683,7 @@ mod tests {
     #[test]
     fn desktop_download_uses_the_selected_source() {
         let mut update = latest(vec![release(42)], "app.apk", 0).unwrap();
-        update.name = "autobackup-macos-universal.dmg".into();
+        update.name = "autobackup-macos-universal.app.zip".into();
         assert_eq!(
             download_url(&update),
             format!(

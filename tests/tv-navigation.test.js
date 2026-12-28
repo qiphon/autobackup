@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
+import { mount, flushPromises } from "@vue/test-utils";
 import { navigateTv } from "../src/tvNavigation";
+import { copyLanText } from "../src/lanClipboard";
+import LanChat from "../src/LanChat.vue";
+import { invoke } from "../src/diagnostics";
+vi.mock("../src/diagnostics", () => ({ invoke: vi.fn() }));
 
 function place(el, left, top, width = 90) {
   el.getBoundingClientRect = () => new DOMRect(left,top,width,40);
@@ -48,6 +53,48 @@ it("keeps caret navigation inside text and permits leaving at its edge", () => {
   press("ArrowRight"); expect(document.activeElement).toBe(send);
 });
 
+it("uses WebView copy if Android rejects it and propagates a failure of both methods", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.spyOn(navigator,"userAgent","get").mockReturnValue("Android TV");
+  invoke.mockReset().mockRejectedValue(new Error("native"));
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied"));
+  Object.defineProperty(navigator, "clipboard", {configurable:true,value:{writeText}});
+  try {
+    await copyLanText("手机发来的文字");
+    expect(writeText).toHaveBeenCalledWith("手机发来的文字");
+    await expect(copyLanText("未复制")).rejects.toThrow("denied");
+  } finally { delete navigator.clipboard; }
+});
+
+it("receives a new message, enters at the latest, and copies only on a single OK press", async () => {
+  vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.spyOn(navigator,"userAgent","get").mockReturnValue("Android TV");
+  document.body.innerHTML = '<div class="app-shell"></div>';
+  const text = "你好 TV\nhttps://example.org/中文 ";
+  invoke.mockReset().mockResolvedValueOnce([]).mockResolvedValueOnce([
+    {mine:true,text:"旧消息"},{mine:false,text}
+  ]).mockResolvedValue(undefined);
+  const view = mount(LanChat,{attachTo:document.querySelector(".app-shell"),props:{name:"手机",link:"phone"}});
+  try {
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(1200);
+    await flushPromises();
+    const toggle = place(view.get(".toggle").element,0,0,400);
+    place(view.get("[role=log]").element,0,60,400);
+    const [old,latest] = view.findAll(".copy").map((btn,i)=>place(btn.element,200-i*100,70+i*60));
+    toggle.focus();
+    press("ArrowDown"); expect(document.activeElement).toBe(latest);
+    press("ArrowUp"); expect(document.activeElement).toBe(old);
+    press("ArrowDown"); expect(document.activeElement).toBe(latest);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    press("Enter"); press("Enter",{repeat:true});
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith("copy_lan_text",{text});
+    expect(view.text()).toContain("已复制到本机剪贴板");
+  } finally { view.unmount(); }
+});
 it("handles remote key codes and sends a single OK to the focused button", () => {
   document.body.innerHTML = '<div class="app-shell"><button>1</button><button>2</button></div>';
   const [a,b] = Array.from(document.querySelectorAll("button"),(el,i) => place(el, i*100, 0));

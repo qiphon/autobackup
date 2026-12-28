@@ -12,9 +12,13 @@ pub struct Interface {
 }
 
 fn default_ip() -> Option<Ipv4Addr> {
+    route_ip(Ipv4Addr::new(192, 0, 2, 1))
+}
+
+pub fn route_ip(target: Ipv4Addr) -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     // Select a route without transmitting anything.
-    socket.connect("192.0.2.1:9").ok()?;
+    socket.connect((target, 9)).ok()?;
     match socket.local_addr().ok()? {
         SocketAddr::V4(v4) if lan_ip(*v4.ip()) => Some(*v4.ip()),
         _ => None,

@@ -1,11 +1,19 @@
 #[cfg(target_os = "android")]
 mod album_worker;
+#[cfg(target_os = "android")]
+mod cloud_targets;
 mod auth_storage;
 mod baidu_auth;
 mod browser;
 mod browser_download;
+mod bt_engine;
+mod bt;
 mod config_backup;
 mod cast;
+#[cfg(desktop)]
+mod pointer;
+#[cfg(desktop)]
+mod clip_sync;
 mod drive;
 mod file_backup;
 mod lan;
@@ -15,27 +23,68 @@ mod input;
 mod input_desktop;
 #[cfg(desktop)]
 mod input_edge;
+mod known_devices;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod mac_folder;
 mod permissions;
 mod update;
 mod log_store;
+mod log_event;
 mod system_log;
+#[cfg(windows)]
+mod windows_admin;
 
 #[tauri::command]
-async fn television_mode(app: tauri::AppHandle) -> bool {
+fn windows_admin_status() -> Option<bool> {
+    #[cfg(windows)]
+    return Some(windows_admin::is_admin());
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn restart_as_admin(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅允许从主窗口重启。".into());
+    }
+    let owner = window.hwnd().map_err(|_| "无法获取主窗口。")?;
+    windows_admin::restart(owner.0)?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn television_mode(app: tauri::AppHandle) -> Result<bool, String> {
     #[cfg(target_os = "android")]
     {
-        let result: Result<serde_json::Value, _> = tauri_plugin_autobackup_permissions::handle(&app)
-            .run_mobile_plugin_async("televisionMode", serde_json::json!({}))
-            .await;
-        result.ok().and_then(|v| v["tv"].as_bool()).unwrap_or(false)
+        let result: serde_json::Value = lan_sharing::native(&app, "televisionMode", ()).await?;
+        Ok(result["tv"].as_bool().unwrap_or(false))
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        false
+        Ok(false)
     }
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn tv_startup(app: tauri::AppHandle, action: String) -> Result<serde_json::Value, String> {
+    lan_sharing::native(&app, "tvStartup", serde_json::json!({ "action": action }))
+        .await
+        .map_err(|_| "无法读取或修改电视启动设置".to_string())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn copy_lan_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    if text.is_empty() || text.len() > 65536 {
+        return Err("文字长度无效".into());
+    }
+    let _: serde_json::Value = lan_sharing::native(&app, "copyLanText", serde_json::json!({ "text": text }))
+        .await.map_err(|_| "系统剪贴板不可用")?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -51,6 +100,8 @@ fn supports_mac_folder_backup() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.manage(cast::Viewer::default()).manage(pointer::Receiver::default()).manage(pointer::CursorAnchor::default()).manage(clip_sync::Session::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_autobackup_permissions::init());
     builder
@@ -59,6 +110,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("drive", drive::protocol)
         .manage(baidu_auth::AuthSession::default())
         .manage(browser::BrowserDownloads::default())
+        .manage(bt::Downloads::default())
         .manage(update::Updater::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
@@ -66,10 +118,14 @@ pub fn run() {
         .manage(cast::Cast::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
+            windows_admin_status,
+            #[cfg(windows)]
+            restart_as_admin,
             system_log::write_system_log,
             system_log::read_system_log,
+            system_log::clear_system_log,
             baidu_auth::baidu_auth_status,
-            television_mode,
+            bt::bt_tasks,
             browser::open_browser,
             browser::browser_bookmarks,
             browser::bookmark_title,
@@ -94,6 +150,11 @@ pub fn run() {
             config_backup::read_cloud_config,
             config_backup::restore_cloud_name,
             supports_file_backup,
+            television_mode,
+            #[cfg(target_os = "android")]
+            tv_startup,
+            #[cfg(target_os = "android")]
+            copy_lan_text,
             supports_mac_folder_backup,
             #[cfg(target_os = "macos")]
             mac_folder::mac_folder_backup,
@@ -109,6 +170,8 @@ pub fn run() {
             #[cfg(target_os = "android")]
             album_worker::media_backup,
             #[cfg(target_os = "android")]
+            cloud_targets::cloud_targets,
+            #[cfg(target_os = "android")]
             baidu_auth::local_profile,
             #[cfg(target_os = "android")]
             baidu_auth::profile_history,
@@ -123,17 +186,35 @@ pub fn run() {
             lan::lan_status,
             lan::lan_history,
             lan::lan_send,
+            lan::lan_image_preview,
             lan::lan_download,
             lan::lan_web_messages,
             lan::lan_web_send,
             lan::lan_web_begin,
             lan::lan_web_append,
+            known_devices::lan_resume,
+            known_devices::restore_lan_devices,
+            known_devices::forget_lan_device,
+            known_devices::disable_auto_pair,
+            lan_sharing::browser_room,
+            lan_sharing::peer_file_start,
+            lan_sharing::peer_file_chunk,
+            lan_sharing::peer_file_finish,
+            lan_sharing::browser_file_start,
+            lan_sharing::browser_file_chunk,
+            lan_sharing::browser_file_finish,
+            lan_sharing::browser_cast_frame,
             lan_sharing::lan_sharing_start,
             lan_sharing::lan_sharing_stop,
             lan_sharing::lan_sharing_status,
+            lan_sharing::lan_answer_pair,
             lan_sharing::lan_sharing_connect,
             lan_sharing::lan_sharing_disconnect,
+            #[cfg(any(windows, target_os = "macos"))]
+            lan_sharing::remember_lan_input,
             lan_sharing::lan_scan_pair,
+            lan_sharing::lan_messages,
+            lan_sharing::lan_send_message,
             lan_sharing::lan_sharing_clipboard,
             #[cfg(desktop)]
             input_edge::edge_open,
@@ -146,6 +227,26 @@ pub fn run() {
             input::input_revoke,
             input::input_send,
             input::input_settings,
+            #[cfg(desktop)]
+            cast::open_cast_window,
+            #[cfg(desktop)]
+            cast::cast_window_peers,
+            #[cfg(desktop)]
+            clip_sync::clip_start,
+            #[cfg(desktop)]
+            clip_sync::clip_lease,
+            #[cfg(desktop)]
+            pointer::mouse_allow,
+            #[cfg(desktop)]
+            pointer::mouse_lease,
+            #[cfg(desktop)]
+            pointer::mouse_position,
+            #[cfg(target_os = "macos")]
+            pointer::mouse_show_error,
+            #[cfg(target_os = "macos")]
+            pointer::mouse_stream,
+            #[cfg(desktop)]
+            pointer::mouse_send,
             cast::screen_platform,
             cast::screen_start,
             cast::screen_stop,

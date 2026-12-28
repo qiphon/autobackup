@@ -1,4 +1,4 @@
-#[cfg(not(target_os = "ios"))]
+use tokio_util::io::ReaderStream;
 pub mod beacon;
 #[cfg(not(target_os = "ios"))]
 pub mod discovery;
@@ -6,6 +6,7 @@ pub mod network;
 pub mod sharing;
 pub mod web;
 pub use sharing::input;
+pub mod room;
 
 use axum::{
     Router,
@@ -30,7 +31,6 @@ use tokio::{
     sync::{Semaphore, watch},
     time::timeout,
 };
-use tokio_util::io::ReaderStream;
 use url::Url;
 use uuid::Uuid;
 
@@ -87,7 +87,15 @@ impl Session {
                 "LAN IPv4 required",
             ));
         }
-        let listener = TcpListener::bind((ip, 0)).await?;
+        // A predictable TCP port allows a narrow inter-VLAN firewall rule.
+        // Temporary upload links still use ephemeral ports.
+        let port = if name.is_some() { 45873 } else { 0 };
+        let listener = match TcpListener::bind((ip, port)).await {
+            Err(e) if port != 0 && e.kind() == io::ErrorKind::AddrInUse => {
+                TcpListener::bind((ip, 0)).await?
+            }
+            result => result?,
+        };
         let address = listener.local_addr()?;
         let token = Uuid::new_v4().simple().to_string();
         let url = format!("http://{address}/{token}");
@@ -147,6 +155,16 @@ fn receiver_routes(receiver: Receiver) -> Router {
             .route("/{token}/downloads/{id}", get(web::download));
     }
     routes
+        .route("/", get(room::page))
+        .route("/room/cast", post(room::cast_page).put(room::frame).layer(DefaultBodyLimit::max(800_000)))
+        .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
+        .route("/room/upload/{name}", put(room::upload))
+        .route("/room/download/{id}", post(room::download_file).layer(DefaultBodyLimit::max(256)))
+        .route("/pair/resume", post(sharing::resume_pair).layer(DefaultBodyLimit::max(2048)))
+        .route(
+            "/pair/request",
+            post(sharing::request_pair).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/pair",
             post(sharing::pair).layer(DefaultBodyLimit::max(2048)),
@@ -160,6 +178,23 @@ fn receiver_routes(receiver: Receiver) -> Router {
             post(sharing::register_peer).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/{token}/session", get(sharing::heartbeat).delete(sharing::leave))
+        .route(
+            "/{token}/typing",
+            post(sharing::typing).layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/{token}/keyboard",
+            post(sharing::keyboard).layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/{token}/clips",
+            post(sharing::clips).layer(DefaultBodyLimit::max(65536 + 64)),
+        )
+        .route(
+            "/{token}/pointer",
+            post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
+        )
+        .route("/{token}/message", post(sharing::message).layer(DefaultBodyLimit::max(4128)))
         .route("/{token}/screen", get(sharing::screen))
         .route(
             "/{token}/input",
@@ -173,7 +208,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
 pub fn lan_ip(ip: Ipv4Addr) -> bool {
     // Only the isolated Linux socket fixture opts in to its loopback aliases.
     #[cfg(all(test, target_os = "linux"))]
-    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 0, 2..=4]) {
+    if socket_tests::FIXTURE.get() && matches!(ip.octets(), [127, 77, 2..=4, 2..=4]) {
         return true;
     }
     ip.is_private() || ip.is_link_local()
@@ -232,7 +267,7 @@ async fn upload_page(
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:; frame-ancestors 'none'"),
     ], Html(page)).into_response())
 }
 
@@ -242,6 +277,14 @@ async fn receive(
     request: Request,
 ) -> Result<StatusCode, HttpError> {
     authorize_data(&receiver, &token).await?;
+    let record = save_upload(&receiver, name, request).await?;
+    if let Some(sharing) = &receiver.sharing {
+        sharing.received_file(&token, record).await;
+    }
+    Ok(StatusCode::CREATED)
+}
+
+async fn save_upload(receiver: &Receiver, name: String, request: Request) -> Result<Record, HttpError> {
     let _slot = receiver
         .slots
         .try_acquire()
@@ -272,13 +315,13 @@ async fn receive(
         .await
         .map_err(write_failed)?;
     fs::create_dir(&pending).await.map_err(write_failed)?;
-    let result = store(&receiver, &pending, &record, request.into_body()).await;
+    let result = store(receiver, &pending, &record, request.into_body()).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&pending).await;
     } else if let Some(room) = &receiver.web {
-        room.received(record).await;
+        room.received(record.clone()).await;
     }
-    result.map(|()| StatusCode::CREATED)
+    result.map(|()| record)
 }
 
 fn safe_name(name: &str) -> Option<String> {
@@ -394,42 +437,63 @@ fn attachment(name: &str) -> String {
     format!("attachment; filename*=UTF-8''{encoded}")
 }
 
-/// Serve one file only on this device so its browser can export it to Downloads.
-pub async fn download(directory: PathBuf, id: String) -> io::Result<String> {
-    let record = load_record(&directory, &id).await?;
-    let path = directory.join(id).join("data");
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let token = Uuid::new_v4().simple().to_string();
-    let url = format!("http://{}/{token}", listener.local_addr()?);
-    let disposition = attachment(&record.name);
-    let app = Router::new().route(
-        &format!("/{token}"),
-        get(move || {
-            let path = path.clone();
-            let disposition = disposition.clone();
-            async move {
-                let file = fs::File::open(path).await.map_err(write_failed)?;
-                Ok::<_, HttpError>(
-                    (
-                        [
-                            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-                            (header::CONTENT_DISPOSITION, disposition),
-                            (header::CONTENT_LENGTH, record.bytes.to_string()),
-                            (header::CACHE_CONTROL, "no-store".to_owned()),
-                        ],
-                        Body::from_stream(ReaderStream::new(file)),
-                    )
-                        .into_response(),
-                )
-            }
-        }),
-    );
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(tokio::time::sleep(Duration::from_secs(120)))
-            .await;
-    });
-    Ok(url)
+/// Resolve only a complete, app-managed transfer, never a caller-supplied path.
+pub async fn received_file(directory: &Path, id: &str) -> io::Result<(PathBuf, Record)> {
+    let record = load_record(directory, id).await?;
+    let folder = directory.join(id);
+    let path = folder.join("data");
+    let meta = fs::symlink_metadata(&path).await?;
+    if !fs::symlink_metadata(folder).await?.is_dir() || !meta.is_file() || meta.len() != record.bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((path, record))
+}
+
+/// Preview only a completed local receipt. The webview handles image decoding.
+pub async fn image_preview(directory: &Path, id: &str) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 20 * 1024 * 1024;
+
+    let (path, record) = received_file(directory, id).await?;
+    if !(1..=LIMIT).contains(&record.bytes) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (_, extension) = record.name.trim_end().rsplit_once('.').ok_or(io::ErrorKind::InvalidData)?;
+    let matches_header: fn(&[u8]) -> bool = match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => |b| b.len() > 4 && b.starts_with(b"\xff\xd8\xff"),
+        "png" => |b| b.len() >= 33 && b.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+        "gif" => |b| b.len() > 13 && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")),
+        "bmp" => |b| b.len() >= 26 && b.starts_with(b"BM"),
+        "webp" => |b| {
+            b.len() > 20 && b.starts_with(b"RIFF")
+                && matches!(b.get(8..16), Some(b"WEBPVP8 " | b"WEBPVP8L" | b"WEBPVP8X"))
+        },
+        "avif" => avif_header,
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    // Detect truncation or growth between the metadata check and the actual read.
+    let mut bytes = Vec::with_capacity(record.bytes as usize + 1);
+    fs::File::open(path).await?
+        .take(record.bytes + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 != record.bytes || !matches_header(&bytes) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+fn avif_header(bytes: &[u8]) -> bool {
+    let Some((size, rest)) = bytes.split_first_chunk::<4>() else { return false };
+    let size = u32::from_be_bytes(*size) as usize;
+    if !rest.starts_with(b"ftyp") || size >= bytes.len() {
+        return false;
+    }
+    // In the ftyp box, brands follow the box header, skipping the minor version.
+    let Some(payload) = bytes.get(8..size) else { return false };
+    payload.len() >= 8 && payload.len().is_multiple_of(4)
+        && payload.chunks_exact(4).enumerate()
+            .any(|(index, brand)| index != 1 && matches!(brand, b"avif" | b"avis"))
 }
 
 #[cfg(test)]
@@ -446,6 +510,56 @@ mod tests {
             .unwrap()
             .unwrap();
         response
+    }
+
+    // A single black pixel with a two-entry color table.
+    pub(super) const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\
+        ,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+    #[test]
+    fn avif_requires_a_brand_inside_a_complete_file_type_box() {
+        assert!(avif_header(b"\0\0\0\x14ftypmif1\0\0\0\0avif...."));
+        assert!(avif_header(b"\0\0\0\x10ftypavis\0\0\0\0...."));
+        assert!(!avif_header(b"\0\0\0\x10ftypmif1avif....")); // minor version
+        assert!(!avif_header(b"\0\0\0\x10ftypmif1\0\0\0\0avif")); // next box
+        assert!(!avif_header(b"\0\0\0\x18ftypavif\0\0\0\0")); // truncated
+        assert!(!avif_header(b"\0\0\0\x10ftypavif\0\0\0\0")); // no image data
+    }
+
+    #[tokio::test]
+    async fn image_preview_only_reads_complete_received_images_with_matching_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let id = Uuid::new_v4().simple().to_string();
+        let folder = directory.join(&id);
+        let path = folder.join("data");
+        fs::create_dir(&folder).await.unwrap();
+        fs::write(&path, GIF).await.unwrap();
+        let save = |name: &str, bytes| {
+            let record = Record { id: id.clone(), name: name.into(), bytes, received_at: 1 };
+            std::fs::write(folder.join("record.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+        assert!(image_preview(directory, &id).await.is_err());
+        save("照片.GiF", GIF.len() as u64);
+        assert_eq!(image_preview(directory, &id).await.unwrap(), GIF);
+        assert!(image_preview(directory, &format!("../{id}")).await.is_err());
+        assert!(image_preview(directory, path.to_str().unwrap()).await.is_err());
+        for name in ["image.jpg", "image.gif.txt", "image.svg", "../image.gif"] {
+            save(name, GIF.len() as u64);
+            assert!(image_preview(directory, &id).await.is_err(), "{name}");
+        }
+        save("image.gif", GIF.len() as u64);
+        fs::write(&path, vec![0; GIF.len()]).await.unwrap();
+        assert!(image_preview(directory, &id).await.is_err());
+        fs::write(&path, GIF).await.unwrap();
+        save("image.gif", GIF.len() as u64 + 1);
+        assert!(image_preview(directory, &id).await.is_err());
+        let oversized = 20 * 1024 * 1024 + 1;
+        let file = fs::OpenOptions::new().write(true).open(&path).await.unwrap();
+        file.set_len(oversized).await.unwrap();
+        save("image.gif", oversized);
+        assert!(image_preview(directory, &id).await.is_err());
+        assert!(received_file(directory, &id).await.is_ok());
     }
 
     #[tokio::test]
@@ -467,6 +581,11 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let page = http(address, "GET /test-token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+        let headers = String::from_utf8_lossy(&page);
+        assert!(headers.lines().any(|line| {
+            line.starts_with("content-security-policy:") && line.contains("img-src blob:;")
+        }));
         let wrong = http(address, "PUT /wrong/files/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
         assert!(wrong.starts_with(b"HTTP/1.1 404"));
         let traversal = http(address, "PUT /test-token/files/a%2Fb HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
@@ -481,19 +600,12 @@ mod tests {
         assert!(records.iter().all(|record| record.name == "照片.png"));
         assert_ne!(records[0].id, records[1].id);
         let first = records.iter().find(|record| record.bytes == 5).unwrap();
-        let url =
-            Url::parse(&download(directory.clone(), first.id.clone()).await.unwrap()).unwrap();
-        assert_eq!(url.host_str(), Some("127.0.0.1"));
-        let response = http(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, url.port().unwrap())),
-            &format!(
-                "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                url.path()
-            ),
-        )
-        .await;
-        assert!(response.starts_with(b"HTTP/1.1 200"));
-        assert!(response.ends_with(b"first"));
+        let (path, saved) = received_file(&directory, &first.id).await.unwrap();
+        assert_eq!(saved.name, first.name);
+        assert_eq!(fs::read(&path).await.unwrap(), b"first");
+        assert!(received_file(&directory, "../data").await.is_err());
+        fs::write(&path, b"bad").await.unwrap();
+        assert!(received_file(&directory, &first.id).await.is_err());
         let _ = stop.send(true);
         let closed = http(
             address,

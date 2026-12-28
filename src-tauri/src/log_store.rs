@@ -9,6 +9,20 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub const LIMIT: u64 = 5 * 1024 * 1024;
 const PAGE: u64 = 64 * 1024;
 
+// Serialize with page reads and rotation. Never walk the directory or remove
+// anything other than these two generations.
+pub fn clear(dir: &Path) -> io::Result<()> {
+    let _guard = LOCK.lock().map_err(|_| io::Error::other("log lock"))?;
+    for name in ["system.old.log", "system.log"] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn append(dir: &Path, line: &str) -> io::Result<()> {
     let _guard = LOCK.lock().map_err(|_| io::Error::other("log lock"))?;
     let size = line.len() as u64 + 1;
@@ -71,6 +85,25 @@ pub fn page(dir: &Path, offset: u64) -> io::Result<(String, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_removes_both_generations_and_allows_new_writes() {
+        let dir = std::env::temp_dir().join(format!("ab-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        clear(&dir).unwrap();
+        append(&dir, "current").unwrap();
+        fs::write(dir.join("system.old.log"), "previous\n").unwrap();
+        fs::write(dir.join("keep"), "untouched").unwrap();
+        clear(&dir).unwrap();
+        clear(&dir).unwrap();
+        assert_eq!(page(&dir, 0).unwrap(), (String::new(), None));
+        assert_eq!(fs::read_to_string(dir.join("keep")).unwrap(), "untouched");
+        append(&dir, "new").unwrap();
+        assert_eq!(page(&dir, 0).unwrap(), ("new\n".into(), None));
+        fs::create_dir(dir.join("system.old.log")).unwrap();
+        assert!(clear(&dir).is_err());
+        assert_eq!(fs::read_to_string(dir.join("system.log")).unwrap(), "new\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn rotation_and_pages() {
         let dir = std::env::temp_dir().join(format!("autobackup-log-test-{}", std::process::id()));

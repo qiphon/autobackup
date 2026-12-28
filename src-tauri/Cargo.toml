@@ -13,8 +13,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+librqbit = { version = "=8.1.1", default-features = false, features = ["rust-tls", "disable-upload"] }
 ring = "0.17"
 baidu-netdisk = { path = "../crates/baidu-netdisk" }
+backup-storage = { path = "../crates/backup-storage" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tempfile = "3"
 percent-encoding = "2"
@@ -43,10 +45,23 @@ zip = { version = "4.6", default-features = false, features = ["deflate"] }
 tauri-plugin-autobackup-permissions = { path = "../crates/mobile-permissions" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
+objc2 = "0.6.5"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFMachPort", "CFRunLoop"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGError", "CGEvent", "CGEventTypes", "CGRemoteOperation", "libc"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSPanel", "NSWindow", "NSResponder", "NSView", "NSEvent", "NSColor", "NSCursor",
+    "NSScreen", "NSGraphics", "NSApplication", "NSText", "NSTextView", "NSTextInputClient",
+    "objc2-core-foundation", "objc2-core-graphics",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSProcessInfo", "NSTimer", "NSRunLoop", "NSDate",
+    "NSString", "NSGeometry", "NSThread", "NSObject", "NSObjCRuntime", "NSArray", "NSEnumerator",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
@@ -57,6 +72,7 @@ jni = "0.21.1"
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 enigo = "0.6.1"
 keycode = "1"
+arboard = { version = "3.6", default-features = false }
 
 [dev-dependencies]
 zip = { version = "4.6", default-features = false, features = ["deflate"] }

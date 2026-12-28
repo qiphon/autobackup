@@ -52,6 +52,33 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         ring.add(spin, forKey: "spin")
     }
 
+    private var closed = false
+    func clearSession() {
+        guard !closed else { return }
+        closed = true
+        let channel = downloads
+        try? channel.send(["tools": "closed"])
+        loadingObservation = nil
+        web.navigationDelegate = nil
+        web.uiDelegate = nil
+        web.stopLoading()
+        web.configuration.userContentController.removeAllUserScripts()
+        let store = web.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        func report(_ state: String) {
+            try? channel.send(["tools": "cleanup", "step": "webkit", "state": state])
+        }
+        report("start")
+        let timeout = DispatchWorkItem { report("timedOut") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+        store.removeData(ofTypes: types, modifiedSince: Date.distantPast) {
+            store.fetchDataRecords(ofTypes: types) { records in
+                timeout.cancel()
+                report(records.isEmpty ? "verified" : "partial")
+            }
+        }
+    }
+
     func styleDot() {
         let side = CGFloat(min(max(dotSize, 44), 88))
         exit.bounds.size = CGSize(width: side, height: side)
@@ -75,18 +102,30 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private let downloads: Channel
     private let web: WKWebView
 
-    init(address: URL, downloads: Channel, userAgent: String?, videoDefaults: String) {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        let host = address.host?.lowercased() ?? ""
-        if host == "yangshipin.cn" || host.hasSuffix(".yangshipin.cn") {
-            config.mediaTypesRequiringUserActionForPlayback = []
-        }
-        config.userContentController.addUserScript(WKUserScript(
-            source: videoDefaults, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        self.web = WKWebView(frame: .zero, configuration: config)
+    init(address: URL, downloads: Channel, userAgent: String?, desktopViewport: String?, githubArtifacts: String?, videoDefaults: String?) {
         self.address = address
         self.downloads = downloads
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
+        if let host = address.host?.lowercased(), host == "yangshipin.cn" || host.hasSuffix(".yangshipin.cn") {
+            config.mediaTypesRequiringUserActionForPlayback = []
+        }
+        if let script = videoDefaults {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
+        if let script = githubArtifacts {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        if let script = desktopViewport {
+            config.defaultWebpagePreferences.preferredContentMode = .desktop
+            config.ignoresViewportScaleLimits = true
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        web = WKWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)
         web.customUserAgent = userAgent
         modalPresentationStyle = .fullScreen
@@ -110,6 +149,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         exit.setTitle("•••", for: .normal)
         exit.titleLabel?.font = .boldSystemFont(ofSize: 14)
         exit.accessibilityLabel = "浏览器操作"
+        exit.backgroundColor = UIColor(red: 0.06, green: 0.33, blue: 0.26, alpha: 1)
         styleDot()
         exit.addTarget(self, action: #selector(menu), for: .touchUpInside)
         exit.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragDot(_:))))
@@ -283,7 +323,10 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
                 try? self.downloads.send(["tools": "open", "url": url.absoluteString])
             }
         })
-        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in self.dismiss(animated: true) })
+        panel.addAction(UIAlertAction(title: "退出浏览器", style: .destructive) { _ in
+            self.clearSession()
+            self.dismiss(animated: true)
+        })
         panel.addAction(UIAlertAction(title: "收起", style: .cancel))
         present(panel, animated: true)
     }
@@ -291,7 +334,24 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let scheme = action.request.url?.scheme
+        if scheme?.lowercased() == "magnet", action.targetFrame?.isMainFrame != false,
+           let link = action.request.url?.absoluteString {
+            decisionHandler(.cancel)
+            clearSession()
+            dismiss(animated: true) {
+                try? self.downloads.send(["tools": "open", "url": link])
+            }
+            return
+        }
         guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel)
+            return
+        }
+        if scheme == "https", action.targetFrame?.isMainFrame == true,
+           action.navigationType == .linkActivated, action.request.httpMethod == "GET",
+           let url = action.request.url, url.host == "github.com" || url.host == "nightly.link",
+           url.fragment?.hasPrefix("ab-sha256=") == true {
+            enqueue(url, name: nil)
             decisionHandler(.cancel)
             return
         }
@@ -328,7 +388,8 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     private func enqueue(_ url: URL, name: String?) {
         guard let host = url.host?.lowercased() else { return }
-        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [downloads, agent = web.customUserAgent] cookies in
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self, downloads, agent = web.customUserAgent] cookies in
+            guard self?.closed == false else { return }
             let path = url.path.isEmpty ? "/" : url.path
             let matching = cookies.filter { cookie in
                 let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))

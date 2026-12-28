@@ -18,6 +18,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
   replies = {
     lan_sharing_status: { enabled: true, devices: [], connections: [peer, other], clipboard: null },
+    lan_messages: [],
     screen_platform: "linux",
     input_status: true,
   };
@@ -36,8 +37,14 @@ const click = async (root, label) => {
 async function select() {
   const view = mount(LanSharing, { attachTo: document.body });
   await flushPromises();
-  expect(view.text()).not.toContain("控制对方");
-  await click(view, "选择");
+  // The first connection is highlighted for chat. Neither pointing at it nor
+  // selecting a different contact grants remote control.
+  expect(calls("input_allow")).toEqual([]);
+  const contacts = view.findAll("button.contact");
+  await contacts[1].trigger("click");
+  await contacts[0].trigger("click");
+  await flushPromises();
+  expect(view.get('[aria-label="键盘和鼠标"]').text()).toContain(peer.name);
   return view;
 }
 async function control() {
@@ -57,7 +64,7 @@ it("选择不自动授权，授权只属于所选设备，切换时撤销", asyn
   expect(view.text()).toContain("停止授权");
   await vi.advanceTimersByTimeAsync(1000);
   expect(calls("input_status")).toContainEqual({ link });
-  await view.findAll("button").filter(b => b.text() === "选择")[1].trigger("click");
+  await view.findAll("button.contact")[1].trigger("click");
   expect(calls("input_revoke")).toEqual([{ link }]);
   expect(view.text()).not.toContain("停止授权");
 });
@@ -252,7 +259,7 @@ it("接收端心跳返回未授权后停止续期", async () => {
 it("正在控制时切换设备，只给原设备发复位事件", async () => {
   const [view, pad] = await control();
   await pad.trigger("keydown", { code: "KeyW" });
-  await view.findAll("button").filter(b => b.text() === "选择")[1].trigger("click");
+  await view.findAll("button.contact")[1].trigger("click");
   await flushPromises();
   expect(calls("input_send").at(-1)).toEqual({ link, events: [{ type: "reset" }] });
   expect(calls("input_send").every(args => args.link === link)).toBe(true);

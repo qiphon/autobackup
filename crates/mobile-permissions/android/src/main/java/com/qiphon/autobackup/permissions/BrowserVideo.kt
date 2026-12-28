@@ -7,8 +7,6 @@ import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.ComponentDialog
 import androidx.activity.addCallback
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 
 internal fun WebView.configurePlayback(url: String) {
     val host = Uri.parse(url).host.orEmpty().lowercase().trimEnd('.')
@@ -26,10 +24,7 @@ internal class BrowserVideo(
     private var custom: View? = null
     private var callback: CustomViewCallback? = null
     private var checkingBack = false
-    private val fallback = if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-        WebViewCompat.addDocumentStartJavaScript(web, script, setOf("*"))
-        null
-    } else script
+    private val fallback = web.installVideoDefaults(script)
 
     init {
         web.webChromeClient = this
