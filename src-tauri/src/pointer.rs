@@ -144,12 +144,20 @@ pub async fn mouse_allow(
     link: String,
     keyboard: Option<bool>,
     typing: Option<bool>,
+    upgrade: Option<bool>,
 ) -> Result<(), String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
     let typing = typing.unwrap_or(false);
     let keyboard = keyboard.unwrap_or(false);
+    if upgrade == Some(true) {
+        return if keyboard && !typing && sharing.upgrade_pointer(&link).await {
+            Ok(())
+        } else {
+            Err("鼠标授权已结束，请重新允许对方控制本机鼠标和键盘。".into())
+        };
+    }
     let mut inbox = if typing {
         if !keyboard {
             return Err("请先允许键盘共享。".into());
@@ -187,24 +195,24 @@ pub async fn mouse_allow(
             } else {
                 runtime.block_on(next)
             };
-            let Some((expected, bytes)) = item else { break };
-            let Ok(data) = open(&key, &mut bytes.to_vec()) else {
+            let Some(frame) = item else { break };
+            let Ok(data) = open(&key, &mut frame.body.to_vec()) else {
                 break;
             };
             let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data) else {
                 break;
             };
-            if nonce != expected {
+            if nonce != frame.challenge {
                 break;
             }
             if apply(&mut mouse, &mut held, &mut last_position, &packet, typing).is_err() {
                 break;
             }
             if !typing && let Some(gesture) = packet.gesture {
-                playback.apply(&mut mouse, gesture, keyboard && packet.gesture_keys);
+                playback.apply(&mut mouse, gesture, frame.keyboard && packet.gesture_keys);
             }
             if let Some(stroke) = &packet.stroke
-                && (!keyboard || input::type_key(&mut mouse, stroke).is_err())
+                && (!frame.keyboard || input::type_key(&mut mouse, stroke).is_err())
             {
                 break;
             }
@@ -256,7 +264,7 @@ pub async fn mouse_send(
     packet: Option<Packet>,
     keyboard: Option<bool>,
     typing: Option<bool>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
@@ -273,7 +281,8 @@ pub async fn mouse_send(
     };
     // The empty authorization probe can include a cold connection. Never
     // extend the deadline for input packets or replay them after a timeout.
-    let timeout = if packet.is_none() && !typing {
+    let probe = packet.is_none();
+    let timeout = if probe && !typing {
         Duration::from_secs(2)
     } else {
         Duration::from_millis(450)
@@ -287,20 +296,34 @@ pub async fn mouse_send(
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
         request = request.body(seal(&key, json)?);
     }
-    let mut response = request
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
+    mouse_reply(request.send().await, endpoint, probe).await
+}
+
+// Null tells the controller to negotiate a fresh pointer-only challenge.
+// Never retry a packet, a typing-only request, or a transport failure.
+async fn mouse_reply(
+    reply: reqwest::Result<reqwest::Response>,
+    endpoint: &str,
+    probe: bool,
+) -> Result<Option<String>, String> {
+    use reqwest::StatusCode;
+    if probe && endpoint == "keyboard" && reply.as_ref().is_ok_and(|response| {
+        matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
+    }) {
+        return Ok(None);
+    }
+    let mut response = reply
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|err| {
-            if typing {
+            if endpoint == "typing" {
                 "请确认双方已升级，并在对方设备上选择「仅允许键盘输入」。"
             } else if err.is_timeout() {
                 "跨屏连接超时，请检查两台设备的网络。"
             } else if err.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
                 "对方设备处理输入超时，请稍后重试。"
             } else if err.status() == Some(reqwest::StatusCode::FORBIDDEN) {
-                if keyboard.unwrap_or(false) {
-                    "请在对方电脑上允许控制鼠标和键盘。旧版不支持键盘时，请改用仅鼠标模式。"
+                if endpoint == "keyboard" {
+                    "请在对方电脑上重新允许控制鼠标和键盘。"
                 } else {
                     "请在对方电脑上选择「允许对方控制本机鼠标」。"
                 }
@@ -317,7 +340,7 @@ pub async fn mouse_send(
     }
     let nonce = String::from_utf8(data).map_err(|_| "鼠标响应无效")?;
     uuid::Uuid::parse_str(&nonce).map_err(|_| "鼠标响应无效")?;
-    Ok(nonce)
+    Ok(Some(nonce))
 }
 
 #[derive(Default, Serialize)]
@@ -467,7 +490,8 @@ async fn drive_panel(
             Some(keyboard),
             None,
         )
-        .await?;
+        .await?
+        .ok_or("跨屏授权已失效。")?;
         if target.is_some() {
             return Ok(target);
         }
@@ -624,6 +648,26 @@ pub async fn mouse_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fallback_is_limited_to_an_unavailable_keyboard_probe() {
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let response = |code: u16| {
+            Ok(reqwest::Response::from(
+                tauri::http::Response::builder().status(code).body(nonce.clone()).unwrap(),
+            ))
+        };
+        for code in [403, 404, 405] {
+            assert_eq!(mouse_reply(response(code), "keyboard", true).await.unwrap(), None);
+            assert!(mouse_reply(response(code), "keyboard", false).await.is_err());
+            assert!(mouse_reply(response(code), "typing", true).await.is_err());
+            assert!(mouse_reply(response(code), "pointer", true).await.is_err());
+        }
+        for code in [410, 500, 503] {
+            assert!(mouse_reply(response(code), "keyboard", true).await.is_err());
+        }
+        assert_eq!(mouse_reply(response(200), "keyboard", true).await.unwrap(), Some(nonce));
+    }
 
     #[derive(Default)]
     struct MockMouse {

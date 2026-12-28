@@ -29,6 +29,7 @@ type Snapshot = {
   known?: Known[];
   auto_paired?: Device[];
   input_preferences?: InputPreferences;
+  keyboard_request?: string | null;
   invitation?: Known & { id: string; auto_pair?: boolean };
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
   address?: string; scanner?: boolean; reconnecting?: string[];
@@ -592,6 +593,7 @@ onUnmounted(() => clearInterval(timer));
         :key="peer.link" :peer="peer" class="card" />
       <MouseShare v-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
         :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
+        :keyboard-request="snapshot.keyboard_request"
         @input-state="emit('inputState', $event)" @pick="selectPeer" />
       <ScreenCast v-if="visible && snapshot.connections.length" :peers="snapshot.connections" />
       <FeaturePanel v-if="snapshot.clipboard !== null" name="lan-clipboard" data-lan-section="剪贴板"

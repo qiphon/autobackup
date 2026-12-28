@@ -356,6 +356,84 @@ it("uses only one native receiver heartbeat at a time and stops immediately on a
   expect(renewals).toHaveLength(2);
 });
 
+it("keeps the authorized pointer when the keyboard probe is denied and retries keys at the next crossing", async () => {
+  await view.findAll("input")[1].setValue(true);
+  handshake = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("pointer-token")
+    .mockResolvedValueOnce("keyboard-token");
+  await enter();
+  expect(calls("mouse_send")).toEqual([
+    {link:peers[0].link, keyboard:true, challenge:"", packet:null},
+    {link:peers[0].link, challenge:"", packet:null},
+    expect.objectContaining({link:peers[0].link, challenge:"pointer-token", packet:expect.any(Object)}),
+  ]);
+  const surface = view.get(".capture");
+  expect(surface.text()).toContain("仅鼠标");
+  expect(surface.text()).toContain("允许对方同时控制键盘");
+  expect(view.find(".ime").exists()).toBe(false);
+  const key = new KeyboardEvent("keydown",{key:"a",cancelable:true});
+  window.dispatchEvent(key);
+  expect(key.defaultPrevented).toBe(false);
+  await surface.trigger("mousedown",{buttons:1});
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.buttons).toBe(1);
+  await surface.trigger("mouseup",{buttons:0});
+  await tick(12);
+  delta.x = -100;
+  await tick(12);
+  for (const args of calls("mouse_send").slice(1)) {
+    expect(args.keyboard).toBeUndefined();
+    expect(args.packet?.stroke).toBeUndefined();
+  }
+  expect(view.text()).not.toContain("键盘共享已开启");
+  expect(view.text()).toContain("下次跨屏");
+  point.x = 1500;
+  delta.x = 0;
+  await tick(35);
+  point.x = 1919;
+  await tick(35);
+  expect(calls("mouse_send").slice(-2)).toMatchObject([
+    {keyboard:true,challenge:"",packet:null}, {keyboard:true,challenge:"keyboard-token"}
+  ]);
+  await view.get(".ime").trigger("keydown",{key:"b"});
+  await tick(12);
+  expect(calls("mouse_send").at(-1).packet.stroke.key).toBe("b");
+});
+
+it("never captures either device when both probes are denied", async () => {
+  await view.findAll("input")[1].setValue(true);
+  handshake = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce("对方未允许鼠标");
+  await enter();
+  expect(calls("mouse_send")).toHaveLength(2);
+  expect(calls("mouse_position").every(a => a.mode === "edge")).toBe(true);
+  expect(view.get("[role=alert]").text()).toContain("对方未允许鼠标");
+  expect(view.text()).not.toContain("键盘共享已开启");
+});
+
+it("cancels a delayed mouse-only probe on Escape without sending an entry packet", async () => {
+  const pending = Promise.withResolvers();
+  handshake = vi.fn().mockResolvedValueOnce(null).mockReturnValueOnce(pending.promise);
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  expect(calls("mouse_send")).toHaveLength(2);
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  pending.resolve("late");
+  await tick(70);
+  expect(calls("mouse_position").every(a => a.mode === "edge")).toBe(true);
+  expect(calls("mouse_send").every(a => !a.packet)).toBe(true);
+});
+
+it("negotiates mouse-only capture and streaming on a minimized Mac", async () => {
+  const stream = minimizedMac();
+  handshake = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("pointer-token");
+  await view.findAll("input")[1].setValue(true);
+  await enter();
+  expect(calls("mouse_position").find(a => a.mode === "capture")).toMatchObject({keyboard:false});
+  expect(calls("mouse_stream")[0].route.keyboard).toBe(false);
+  expect(view.text()).toContain("仅鼠标");
+  stream.resolve(true);
+  await flushPromises();
+});
+
 it("keeps keyboard local in mouse-only mode", async () => {
   await enter();
   expect(view.find(".ime").exists()).toBe(false);
@@ -539,8 +617,14 @@ it("keeps short drags on the remote side and allows release at the boundary", as
 
 it("can reauthorize keyboard on an existing mouse-only receiver without renewing the old lease", async () => {
   await click("允许对方");
+  await view.setProps({keyboardRequest:peers[1].link});
+  expect(view.text()).not.toContain("请求同时使用键盘");
+  await view.setProps({keyboardRequest:peers[0].link});
+  expect(view.text()).toContain("first 请求同时使用键盘");
+  expect(calls("mouse_allow")).toEqual([{link:peers[0].link}]);
   await click("允许对方同时控制键盘");
-  expect(calls("mouse_allow")).toEqual([{link:peers[0].link},{link:peers[0].link,keyboard:true}]);
+  expect(view.text()).not.toContain("请求同时使用键盘");
+  expect(calls("mouse_allow")).toEqual([{link:peers[0].link},{link:peers[0].link,keyboard:true,upgrade:true}]);
   await tick(401);
   expect(calls("mouse_lease")).toEqual([{stop:false},{stop:false},{stop:false}]);
   await click("停止共享");

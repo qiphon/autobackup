@@ -48,6 +48,7 @@ pub struct Snapshot {
     auto_paired: Vec<Device>,
     #[cfg(any(windows, target_os = "macos"))]
     input_preferences: std::collections::HashMap<String, Option<autobackup_lan::sharing::trust::InputPreference>>,
+    keyboard_request: Option<String>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
     error: Option<String>,
@@ -319,6 +320,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         reconnecting: sharing.reconnecting().await,
         devices,
         error: trust_error.or(error).or_else(|| active.discovery_error.clone()),
+        keyboard_request: sharing.keyboard_request().await,
         connections: sharing.connections().await,
         clipboard: sharing.received_clipboard().await,
     })
