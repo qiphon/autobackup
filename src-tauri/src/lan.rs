@@ -5,7 +5,7 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 
 #[derive(Default)]
-pub struct Transfer(Mutex<Option<Session>>);
+pub struct Transfer(pub(crate) Mutex<Option<Session>>);
 
 pub(crate) fn directory(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -35,6 +35,8 @@ pub async fn lan_start(app: AppHandle) -> Result<String, String> {
     let session = Session::start(directory(&app)?, ip)
         .await
         .map_err(|_| "无法开启接收，请检查局域网权限和网络连接。")?;
+    #[cfg(target_os = "android")]
+    crate::android_transfer::protect_lan(&app, &session).await?;
     let url = session.url.clone();
     *running = Some(session);
     Ok(url)

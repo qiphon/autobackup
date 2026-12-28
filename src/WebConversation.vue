@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Clipboard, Copy, Download, Paperclip, Send } from "@lucide/vue";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
+import { androidPicker, androidSender, pickDocuments } from "./androidLan";
 import { invoke } from "./diagnostics";
 
 type Message = {
@@ -70,6 +71,23 @@ async function copy(text: string, event: MouseEvent) {
     window.getSelection()?.selectAllChildren(content);
     notice.value = document.execCommand?.("copy") ? "已复制到剪贴板。" : "文字已选中，请用系统菜单复制。";
   }
+}
+
+async function choose() {
+  if (!androidPicker) { picker.value?.click(); return; }
+  const link = props.link;
+  error.value = notice.value = "";
+  try {
+    const items = await pickDocuments();
+    if (!items.length || disposed || link !== props.link) return;
+    progress.value = "正在分享…";
+    await androidSender().send("web", link, items, ({ index, bytes }) => {
+      const item = items[index];
+      progress.value = item.name + " · " + Math.round(100 * bytes / (item.size || 1)) + "%";
+    });
+    await refresh();
+  } catch (e) { error.value = String(e); }
+  finally { progress.value = ""; }
 }
 
 function encode(chunk: Blob) {
@@ -147,7 +165,7 @@ onUnmounted(() => { disposed = true; clearInterval(timer); });
       @keydown.enter.exact="if (!$event.isComposing) { $event.preventDefault(); send('chat'); }"></textarea>
     <div class="tools">
       <input ref="picker" hidden multiple type="file" @change="upload" />
-      <button :disabled="!!progress" @click="picker?.click()"><Paperclip :size="17" aria-hidden="true" />分享文件</button>
+      <button :disabled="!!progress" @click="choose()"><Paperclip :size="17" aria-hidden="true" />分享文件</button>
       <button :disabled="sending || !draft.trim()" @click="send('clipboard')"><Clipboard :size="17" aria-hidden="true" />发送剪贴板</button>
       <button class="primary" :disabled="sending || !draft.trim()" @click="send('chat')"><Send :size="17" aria-hidden="true" />发送消息</button>
     </div>

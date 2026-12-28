@@ -80,7 +80,31 @@ impl BaiduClient {
         source: &mut (impl Read + Seek),
         part_size: usize,
         checkpoint: Option<&UploadCheckpoint>,
+        save: impl FnMut(&UploadCheckpoint) -> std::io::Result<()>,
+    ) -> Result<RemoteFile, Error> {
+        self.upload_observed(
+            access_token,
+            path,
+            source,
+            part_size,
+            checkpoint,
+            save,
+            |_| Ok(()),
+        )
+    }
+
+    /// Report remotely acknowledged bytes after each batch. Zero-byte calls
+    /// are cancellation points during hashing and before the final commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_observed(
+        &self,
+        access_token: &str,
+        path: &str,
+        source: &mut (impl Read + Seek),
+        part_size: usize,
+        checkpoint: Option<&UploadCheckpoint>,
         mut save: impl FnMut(&UploadCheckpoint) -> std::io::Result<()>,
+        mut progress: impl FnMut(u64) -> std::io::Result<()>,
     ) -> Result<RemoteFile, Error> {
         if access_token.is_empty() {
             return Err(Error::InvalidInput("access token"));
@@ -111,6 +135,7 @@ impl BaiduClient {
         let mut remaining = size;
         let mut content_hash = md5::Context::new();
         while remaining > 0 {
+            progress(0)?;
             let len = remaining.min(buffer.len() as u64) as usize;
             source.read_exact(&mut buffer[..len])?;
             checksums.push(checksum(&buffer[..len]));
@@ -159,6 +184,7 @@ impl BaiduClient {
                 "precreate",
             )
         };
+        progress(0)?;
         let prepared = match precreate(checkpoint.map(|saved| saved.upload_id.as_str())) {
             Err(Error::UploadSessionExpired) if checkpoint.is_some() => precreate(None)?,
             result => result?,
@@ -228,8 +254,14 @@ impl BaiduClient {
         // requests must finish before a retry can reuse this upload ID.
         let width = MAX_PARALLEL_PARTS.min(MAX_BUFFER_BYTES / part_size);
         for batch in parts.chunks(width) {
+            progress(0)?;
+            let acknowledged = batch
+                .iter()
+                .map(|&index| (size - index as u64 * part_size as u64).min(part_size as u64))
+                .sum::<u64>();
             if let [index] = batch {
                 send_part(*index, read_part(*index)?)?;
+                progress(acknowledged)?;
                 continue;
             }
             std::thread::scope(|scope| -> Result<(), Error> {
@@ -249,8 +281,9 @@ impl BaiduClient {
                 }
                 Ok(())
             })?;
+            progress(acknowledged)?;
         }
-
+        progress(0)?;
         state.finalizing = true;
         save(&state).map_err(Error::CheckpointIo)?;
         let created = netdisk_response(

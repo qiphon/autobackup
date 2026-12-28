@@ -140,6 +140,10 @@ impl Room {
         Ok(id)
     }
 
+    pub async fn cancel(&self, id: &str) {
+        self.pending.lock().await.take_if(|u| u.message.id == id);
+    }
+
     pub async fn append(&self, id: &str, offset: u64, data: &[u8]) -> Result<(), &'static str> {
         let mut pending = self.pending.lock().await;
         let upload = pending
@@ -224,7 +228,11 @@ pub(super) async fn download(
         .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "传输繁忙，请重试"))?;
     let file = fs::File::open(&*path).await.map_err(|_| missing)?;
     let mut stop = receiver.stop;
-    let stream = ReaderStream::new(file).take_until(async move {
+    let stream = ReaderStream::new(file).inspect(move |chunk| {
+        if let Ok(data) = chunk {
+            receiver.traffic.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }).take_until(async move {
         let _permit = permit;
         let _ = stop.wait_for(|stop| *stop).await;
     });

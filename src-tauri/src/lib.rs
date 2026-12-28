@@ -1,6 +1,12 @@
 #[cfg(target_os = "android")]
 mod album_worker;
 #[cfg(target_os = "android")]
+mod android_transfer;
+#[cfg(target_os = "android")]
+mod android_upload;
+#[cfg(target_os = "android")]
+mod android_lan;
+#[cfg(target_os = "android")]
 mod cloud_targets;
 mod auth_storage;
 mod baidu_auth;
@@ -180,7 +186,19 @@ pub fn run() {
             #[cfg(target_os = "android")]
             file_backup::android::upload_backup_file,
             #[cfg(target_os = "android")]
+            file_backup::android::upload_backup_batch,
+            #[cfg(target_os = "android")]
+            android_transfer::stop_manual_backup,
+            #[cfg(target_os = "android")]
             file_backup::android::download_backup_file,
+            #[cfg(target_os = "android")]
+            android_lan::pick_lan_files,
+            #[cfg(target_os = "android")]
+            android_lan::send_lan_files,
+            #[cfg(target_os = "android")]
+            android_lan::cancel_lan_files,
+            #[cfg(target_os = "android")]
+            android_lan::preview_lan_file,
             lan::lan_start,
             lan::lan_stop,
             lan::lan_status,

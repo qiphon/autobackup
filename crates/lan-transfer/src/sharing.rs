@@ -167,6 +167,7 @@ mod outgoing;
 pub mod trust;
 
 pub struct Sharing {
+    pub(crate) traffic: Arc<std::sync::atomic::AtomicU64>,
     trust_file: std::sync::OnceLock<std::path::PathBuf>,
     paused: Mutex<std::collections::HashSet<String>>,
     pub room: crate::room::Room,
@@ -200,6 +201,7 @@ impl Sharing {
 
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
+            traffic: Default::default(),
             trust_file: Default::default(),
             paused: Default::default(),
             room: Default::default(),
@@ -1183,6 +1185,7 @@ mod tests {
         let peer = Connection { name: "电脑".into(), link: link.clone() };
         sharing.remember(peer, grant.clone(), [1; 32], false, None).await.unwrap();
         let receiver = Receiver {
+            traffic: Default::default(),
             token,
             directory: PathBuf::new(),
             stop: watch::channel(false).1,
@@ -1284,6 +1287,7 @@ mod tests {
         let sharing = Arc::new(Sharing::new("发送端".into(), own.clone()));
         let (_stop, receiver_stop) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token: token.clone(),
             directory: PathBuf::new(),
             stop: receiver_stop,
@@ -1389,6 +1393,7 @@ mod tests {
         let sharing = Arc::new(Sharing::new("接收设备".into(), link.clone()));
         let (stop, receiver_stop) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token,
             directory: PathBuf::new(),
             stop: receiver_stop,
@@ -1479,6 +1484,7 @@ mod tests {
         ));
         let (_stop, stop) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token,
             directory: PathBuf::new(),
             stop,

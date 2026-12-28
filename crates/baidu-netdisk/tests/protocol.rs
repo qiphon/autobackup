@@ -787,3 +787,57 @@ fn drive_root_keeps_folders_and_original_names() {
         assert!(client(&server).list_drive(TOKEN, bad, 0).is_err());
     }
 }
+
+#[test]
+fn acknowledged_progress_can_cancel_before_commit_and_preserve_checkpoint() {
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[0,2]}"#,
+    );
+    let first = part(
+        &mut server,
+        "0",
+        "abc",
+        r#"{"md5":"900150983cd24fb0d6963f7d28e17f72"}"#,
+    );
+    let last = part(
+        &mut server,
+        "2",
+        "g",
+        r#"{"md5":"b2f5ff47436671b6e533d8dc3614845d"}"#,
+    );
+    let create = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .expect(0)
+        .create();
+    let mut saved = None;
+    let mut sent = 0;
+    let result = client(&server).upload_observed(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |state| {
+            saved = Some(serde_json::to_string(state).unwrap());
+            Ok(())
+        },
+        |bytes| {
+            sent += bytes;
+            if sent > 0 {
+                return Err(std::io::Error::other("stop"));
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::InputIo(_))));
+    assert_eq!(sent, 4);
+    let checkpoint = saved.unwrap();
+    assert!(!checkpoint.contains(TOKEN));
+    assert!(checkpoint.contains("session+1"));
+    for request in [prepared, first, last, create] {
+        request.assert();
+    }
+}

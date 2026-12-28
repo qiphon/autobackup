@@ -56,6 +56,12 @@ class AuthorizationPageArgs {
 }
 
 @InvokeArg
+class LanDocumentArgs {
+    var id: String = ""
+    var images: Boolean = false
+}
+
+@InvokeArg
 class BackupSelectionArgs {
     var append: Boolean = false
     lateinit var mode: String
@@ -63,6 +69,8 @@ class BackupSelectionArgs {
 
 @InvokeArg
 class BackupSourceArgs {
+    var job: Long = 0
+    var selection: String? = null
     var index: Int = -1
 }
 
@@ -97,6 +105,7 @@ class BrowserArgs {
 }
 
 @TauriPlugin(permissions = [
+    Permission(alias = "notifications", strings = [permission.POST_NOTIFICATIONS]),
     Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
     Permission(alias = "media", strings = [permission.READ_MEDIA_IMAGES, permission.READ_MEDIA_VIDEO]),
@@ -261,9 +270,45 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
+    // A declined notification permission must not block the underlying transfer.
+    private fun askNotifications(invoke: Invoke, callback: String): Boolean {
+        if (Build.VERSION.SDK_INT < 33 || granted(permission.POST_NOTIFICATIONS) ||
+            preferences.getBoolean("asked_notifications", false)) return false
+        preferences.edit().putBoolean("asked_notifications", true).apply()
+        host.runOnUiThread { requestPermissionForAliases(arrayOf("notifications"), invoke, callback) }
+        return true
+    }
+
+    @Command
+    fun requestNotifications(invoke: Invoke) {
+        if (!askNotifications(invoke, "mediaResult")) openSettings(invoke)
+    }
+
+    @Command
+    fun startTransfer(invoke: Invoke) {
+        if (!askNotifications(invoke, "transferAllowed")) transferAllowed(invoke)
+    }
+
+    @PermissionCallback
+    fun transferAllowed(invoke: Invoke) {
+        val args = invoke.parseArgs(TransferArgs::class.java)
+        try {
+            TransferService.start(host, args)
+            invoke.resolve(JSObject())
+        } catch (_: Exception) {
+            TransferHistory.note(host, "前台传输启动受限，请回到应用后重试")
+            invoke.reject("系统未允许启动前台传输，请回到应用后重试。")
+        }
+    }
+
+    @PermissionCallback
+    fun autoAllowed(invoke: Invoke) = mediaBackup(invoke)
+
     @Command
     fun mediaBackup(invoke: Invoke) {
         val args = invoke.parseArgs(AlbumOptions::class.java)
+        if (args.mode in listOf("images", "videos", "both", "pickFolder") &&
+            askNotifications(invoke, "autoAllowed")) return
         if (args.mode == "pickFolder") {
             host.runOnUiThread {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -828,7 +873,65 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
+    // A WebView File cannot be read reliably once Android suspends the page.
+    // Only opaque IDs leave the picker; never accept a caller-supplied URI/path.
+    private val lanSources = LinkedHashMap<String, Uri>()
+
+    @Command
+    fun pickLanFiles(invoke: Invoke) {
+        val images = invoke.parseArgs(LanDocumentArgs::class.java).images
+        host.runOnUiThread {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (images) "image/*" else "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+            }
+            startActivityForResult(invoke, intent, "lanFilesResult")
+        }
+    }
+
+    @ActivityCallback
+    fun lanFilesResult(invoke: Invoke, result: ActivityResult) = backupWork(invoke) {
+        val items = JSONArray()
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val uris = linkedSetOf<Uri>()
+            data.data?.let(uris::add)
+            data.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+            }
+            require(uris.size <= 512)
+            val columns = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE)
+            for (uri in uris) {
+                require(uri.scheme == "content")
+                checkNotNull(host.contentResolver.query(uri, columns, null, null, null)).use { cursor ->
+                    check(cursor.moveToFirst() && !cursor.isNull(1))
+                    val id = java.util.UUID.randomUUID().toString()
+                    if (lanSources.size >= 1024) lanSources.remove(lanSources.keys.first())
+                    lanSources[id] = uri
+                    items.put(JSObject().apply {
+                        put("id", id)
+                        put("name", cursor.getString(0) ?: "file")
+                        put("size", cursor.getLong(1))
+                    })
+                }
+            }
+        }
+        invoke.resolve(JSObject().apply { put("items", items) })
+    }
+
+    @Command
+    fun openLanSource(invoke: Invoke) = backupWork(invoke) {
+        val id = invoke.parseArgs(LanDocumentArgs::class.java).id
+        val uri = checkNotNull(lanSources[id])
+        val file = checkNotNull(host.contentResolver.openFileDescriptor(uri, "r"))
+        file.use { invoke.resolve(JSObject().apply { put("fd", file.detachFd()) }) }
+    }
+
     private val backupWorker = Executors.newSingleThreadExecutor()
+    private external fun manualActive(id: Long): Boolean
+    private var selection = java.util.UUID.randomUUID().toString()
     private val backupSources = mutableListOf<Uri>()
 
     private fun backupWork(invoke: Invoke, action: () -> Unit) {
@@ -947,30 +1050,42 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     private fun resolveBackupSources(invoke: Invoke, sources: List<Pair<Uri, String>>) {
-        if (!invoke.parseArgs(BackupSelectionArgs::class.java).append) backupSources.clear()
+        if (!invoke.parseArgs(BackupSelectionArgs::class.java).append) {
+            selection = java.util.UUID.randomUUID().toString()
+            backupSources.clear()
+        }
         val single = invoke.parseArgs(BackupSelectionArgs::class.java).mode == "single"
         val seen = backupSources.toHashSet()
         val items = JSONArray()
         sources.forEach { (uri, name) ->
             if (!seen.add(uri)) {
-                if (single) items.put(JSObject().apply { put("index", backupSources.indexOf(uri)); put("name", name) })
+                if (single) items.put(JSObject().apply { put("index", backupSources.indexOf(uri)); put("name", name); put("selection", selection) })
                 return@forEach
             }
             val index = backupSources.size
             backupSources.add(uri)
-            items.put(JSObject().apply { put("index", index); put("name", name) })
+            items.put(JSObject().apply { put("index", index); put("name", name); put("selection", selection) })
         }
         invoke.resolve(JSObject().apply { put("items", items) })
     }
 
     @Command
     fun stageBackupSource(invoke: Invoke) = backupWork(invoke) {
-        val index = invoke.parseArgs(BackupSourceArgs::class.java).index
-        val uri = backupSources[index]
+        val args = invoke.parseArgs(BackupSourceArgs::class.java)
+        check(args.selection == null || args.selection == selection)
+        val uri = backupSources[args.index]
         val file = File.createTempFile("backup-source-", ".tmp", host.cacheDir)
         try {
             checkNotNull(host.contentResolver.openInputStream(uri)).use { input ->
-                file.outputStream().use { output -> input.copyTo(output) }
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        check(manualActive(args.job))
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                    }
+                }
             }
             invoke.resolve(JSObject().apply { put("path", file.absolutePath) })
         } catch (error: Exception) {
@@ -1074,6 +1189,8 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         val restricted = Build.VERSION.SDK_INT >= 28 && manager.isBackgroundRestricted
         invoke.resolve(JSObject().apply {
             SpecialAccess(host).status(this)
+            put("notifications", host.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled())
+            put("transferHistory", TransferHistory.summary(host))
             put("media", mediaStatus())
             put("background", if (restricted) "restricted" else "system_managed")
         })

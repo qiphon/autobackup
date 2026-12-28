@@ -11,8 +11,9 @@ import { computed, onUnmounted, ref, watch } from "vue";
 
 import { readScopes, saveScopes, type Scope } from "./profileSettings";
 const emit = defineEmits<{ working: [busy:boolean] }>();
-type Source = { index: number; name: string; storedName?: string };
-type Selection = { items?: Source[]; cancelled?: boolean };
+type Source = { selection?: string; index: number; name: string; storedName?: string };
+let nativeBatch = false;
+type Selection = { nativeBatch?: boolean; items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number };
 const gallery = ref<{directory:string; files:Backup[]; id:string}>();
 const galleryView = ref<InstanceType<typeof Drive>>();
@@ -22,7 +23,7 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
 const android = ref(false);
-type Schedule = { allowMobile?: boolean; mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
+type Schedule = { running?: boolean; allowMobile?: boolean; mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
 const manualUpload = ref(Number(localStorage.getItem("backup.lastUpload") || 0));
 function timestamp(value?: number) {
@@ -43,7 +44,7 @@ async function configure(mode?: string) {
       schedule.value = result;
       if (mode !== undefined) {
         scheduleError.value = "";
-        if (mode !== "allowMobile" && mode !== "wifiOnly") {
+        if (mode !== "allowMobile" && mode !== "wifiOnly" && mode !== "stopOnce") {
           pendingMode.value = null;
           localStorage.removeItem("autobackup.pending-mode");
         }
@@ -87,6 +88,14 @@ const files = ref<Backup[]>([]);
 const problems = ref<{ source: Source; message: string }[]>([]);
 const queued = ref(new Set<number>());
 const retrying = ref<number>();
+const runningJob = ref<number>();
+async function stopManual() {
+  if (runningJob.value == null) return;
+  try {
+    await invoke("stop_manual_backup", {id:runningJob.value});
+    if (runningJob.value != null) progress.value = "正在停止备份…";
+  } catch { error.value = "停止失败，请从传输通知重试。"; }
+}
 const batch = ref<{ done: number; total: number; name: string }>();
 let generation = 0;
 const active = ref("");
@@ -157,6 +166,7 @@ function select() {
       const result = await invoke<Selection>("select_backup_sources", args);
       if (!mounted || generation !== current) return;
       if (result.cancelled) continue;
+      nativeBatch = !!result.nativeBatch;
       if (!combined.size) {
         problems.value = [];
         excluded.value.clear();
@@ -195,7 +205,10 @@ async function single() {
   const current = generation;
   await task("请选择要上传的文件…", async () => {
     const result = await invoke<Selection>("select_backup_sources", {mode:"single", append:true});
-    if (!result.cancelled && result.items?.length === 1) picked = result.items[0];
+    if (!result.cancelled && result.items?.length === 1) {
+      nativeBatch = !!result.nativeBatch;
+      picked = result.items[0];
+    }
   });
   if (picked && mounted && generation === current) upload([picked], true);
 }
@@ -213,6 +226,44 @@ function upload(queue: Source[], preserve = false) {
     try {
       while (queue.length && valid()) {
         batch.value = undefined;
+        if (nativeBatch) {
+          const { Channel } = await import("@tauri-apps/api/core");
+          const updates = new Channel<{ id:number; done:number; name:string }>();
+          const total = queue.length;
+          const previous = new Set(queue.map(item => item.index));
+          batch.value = {total, name:"", done:0};
+          const currentBatch = batch.value;
+          progress.value = "正在核对网盘文件名…";
+          updates.onmessage = ({ id, done, name }) => {
+            if (!valid() || batch.value !== currentBatch) return;
+            runningJob.value = id;
+            if (!name) return;
+            batch.value.done = done;
+            batch.value.name = name;
+            progress.value = "正在备份 " + (done + 1) + "/" + total;
+          };
+          for (const index of previous) queued.value.delete(index);
+          type Result = {saved:number; skipped:number; failed:{index:number; message:string}[]; stopped:boolean};
+          const result = await invoke<Result>("upload_backup_batch", {folder, items:queue, updates});
+          if (!valid()) return;
+          runningJob.value = undefined;
+          if (!preserve && !result.stopped) selected.value = [];
+          if (result.saved) {
+            manualUpload.value = Date.now();
+            try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
+          }
+          const byIndex = new Map(queue.map(source => [source.index, source]));
+          if (!result.stopped) problems.value = problems.value.filter(item => !previous.has(item.source.index));
+          for (const {index, message} of result.failed) {
+            const source = byIndex.get(index);
+            if (source && !problems.value.some(p => p.source.index === index)) problems.value.push({source, message});
+          }
+          progress.value = (result.stopped ? "已停止。" : "") + "已备份 " + result.saved +
+            " 个文件，已跳过 " + result.skipped + " 个同名文件，失败 " + result.failed.length + " 个。";
+          if (result.stopped) { queued.value.clear(); break; }
+          queue = nextRetries();
+          continue;
+        }
         try {
           for (let start = 0; ; start += 100) {
             progress.value = "正在核对网盘文件名 · 第 " + (start / 100 + 1) + " 页";
@@ -270,6 +321,7 @@ function upload(queue: Source[], preserve = false) {
         retryBatch = true;
       }
     } finally {
+      runningJob.value = undefined;
       batch.value = undefined;
       retrying.value = undefined;
     }
@@ -350,6 +402,8 @@ function download(file: Backup) {
           <small>{{ schedule.allowMobile ? "自动备份可能消耗移动流量。" : "仅在 Wi-Fi 下自动备份，手动上传不受限制。" }}</small>
           <button v-if="pendingMode && scheduleError" class="secondary" type="button"
             :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
+          <button v-if="schedule.running" type="button" class="secondary" :disabled="changing"
+            @click="configure('stopOnce')">停止本次自动备份</button>
           <div class="sync-times">
             <div>上次检查完成：{{ timestamp(schedule.lastCheck) }}</div>
             <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
@@ -366,6 +420,7 @@ function download(file: Backup) {
       <template v-if="batch">
         <progress :value="batch.done" :max="batch.total" aria-label="已处理文件数" />
         <span class="file-name" :title="batch.name">{{ batch.name }}</span>
+        <button v-if="runningJob != null" class="secondary" type="button" @click="stopManual">停止本次备份</button>
       </template>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>

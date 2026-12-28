@@ -1013,3 +1013,23 @@ async fn a_slow_peer_does_not_block_another_trusted_device() {
     assert!(receiver.invitation().await.is_none());
     assert_eq!(receiver.connections().await.len(), 1);
 }
+
+#[tokio::test]
+async fn transfer_notification_tracks_only_its_session_and_observes_stop() {
+    let fixture = Fixture::new();
+    let (left, _) = fixture.device(2).await;
+    let (right, device) = fixture.device(3).await;
+    let sender = left.sharing.as_ref().unwrap();
+    let receiver = right.sharing.as_ref().unwrap();
+    sender.connect(device, receiver.pin().await).await.unwrap();
+    let link = sender.connections().await.pop().unwrap().link;
+    let mut closed = left.shutdown_signal();
+    let id = sender.start_upload(link, "sample.bin", 96).await.unwrap();
+    sender.upload_chunk(&id, 0, &[1; 96]).await.unwrap();
+    sender.finish_upload(&id, false).await.unwrap();
+    assert_eq!(left.traffic.load(std::sync::atomic::Ordering::Relaxed), 96);
+    assert_eq!(right.traffic.load(std::sync::atomic::Ordering::Relaxed), 96);
+    drop(left);
+    assert!(*closed.wait_for(|value| *value).await.unwrap());
+    assert!(right.active());
+}

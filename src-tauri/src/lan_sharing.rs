@@ -162,6 +162,9 @@ pub(crate) async fn start(app: AppHandle, name: Option<String>, local_ip: Option
 }
 
 async fn advertise(app: &AppHandle, session: Session, interface: &network::Interface, name: String, automatic: bool) -> Result<Active, String> {
+    // Covers both initial sharing and replacing the listener on another interface.
+    #[cfg(target_os = "android")]
+    crate::android_transfer::protect_lan(app, &session).await?;
     let ip = interface.ip;
     let sharing = session.sharing.as_ref().ok_or("共享未开启")?;
     let file = known_devices::path(app)?;
@@ -225,8 +228,15 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
 
 #[tauri::command]
 pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
+    stop_session(app, None).await
+}
+
+pub(crate) async fn stop_session(app: AppHandle, expected: Option<&str>) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
+    if expected.is_some_and(|url| active.as_ref().is_none_or(|a| a.session.url != url)) {
+        return Ok(());
+    }
     active.take();
     crate::input::stop(&app, None).await;
     let saved = known_devices::set_resume(&app,false,None);
@@ -475,6 +485,14 @@ mod name_tests {
         write_name(path.clone(), Some("工作手机")).unwrap();
         assert_eq!(load_or_create_name(path).unwrap(), "工作手机");
     }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) async fn session_files(app: &AppHandle) -> Result<(std::sync::Arc<autobackup_lan::sharing::Sharing>, tokio::sync::watch::Receiver<bool>), String> {
+    let slot = app.state::<Nearby>();
+    let guard = slot.0.lock().await;
+    let session = &guard.as_ref().ok_or("局域网共享已关闭。")?.session;
+    Ok((session.sharing.clone().ok_or("请先开启共享。")?, session.shutdown_signal()))
 }
 
 pub(crate) async fn shared(app: &AppHandle) -> Result<std::sync::Arc<autobackup_lan::sharing::Sharing>, String> {

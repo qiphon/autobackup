@@ -52,11 +52,13 @@ struct Receiver {
     directory: PathBuf,
     stop: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
+    traffic: Arc<std::sync::atomic::AtomicU64>,
     sharing: Option<Arc<sharing::Sharing>>,
     web: Option<Arc<web::Room>>,
 }
 
 pub struct Session {
+    pub traffic: Arc<std::sync::atomic::AtomicU64>,
     pub url: String,
     pub sharing: Option<Arc<sharing::Sharing>>,
     stop: watch::Sender<bool>,
@@ -64,6 +66,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
     pub fn web(&self) -> Option<Arc<web::Room>> {
         self.web.upgrade().filter(|_| self.active())
     }
@@ -106,7 +112,9 @@ impl Session {
         // even when the app keeps the inactive Session until the next invitation.
         let room = expires.then(|| Arc::new(web::Room::new(directory.clone())));
         let web = room.as_ref().map(Arc::downgrade).unwrap_or_default();
+        let traffic = sharing.as_ref().map(|s| s.traffic.clone()).unwrap_or_default();
         let receiver = Receiver {
+            traffic: traffic.clone(),
             web: room,
             token: token.clone(),
             directory,
@@ -128,6 +136,7 @@ impl Session {
                 .await;
         });
         Ok(Self {
+            traffic,
             url,
             sharing,
             stop,
@@ -366,6 +375,7 @@ async fn store(
                 return Err((StatusCode::BAD_REQUEST, "文件长度不匹配"));
             }
             file.write_all(chunk).await.map_err(write_failed)?;
+            receiver.traffic.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
     if count != record.bytes {
@@ -567,6 +577,7 @@ mod tests {
         let directory = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
         let (stop, stopped) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token: "test-token".into(),
             directory: directory.clone(),
             stop: stopped,
