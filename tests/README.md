@@ -11,6 +11,20 @@ src=crates/mobile-permissions/android/src/main/java/com/qiphon/autobackup/permis
 kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.jar && java -jar /tmp/qr.jar
 ```
 
+## Windows 安装完成页
+
+在装有 NSIS 3 的 Windows x64 上，从仓库根目录运行以下 PowerShell 命令。测试直接点击完成页控件，验证默认普通启动、切换管理员启动、取消启动和独立创建快捷方式。测试在启动应用前退出，不会触发权限提示。
+
+```powershell
+$testExe = Join-Path $env:TEMP "AutoBackup-launch-options.exe"
+makensis "/DOUTPUT=$testExe" tests\windows-installer.nsi
+if ($LASTEXITCODE) { throw "无法编译安装页测试" }
+$result = Start-Process -FilePath $testExe -Wait -PassThru
+if ($result.ExitCode) { throw "安装页测试失败，退出码 $($result.ExitCode)" }
+```
+
+真机使用 Windows EXE 安装包，分别同意和取消管理员授权。同意时仅启动一个管理员实例，取消时保留安装并提示启动未成功。再次从桌面快捷方式启动应使用普通权限。
+
 ## 键鼠回归
 
 行为参考 [TwinDesk f8eb782](https://github.com/InukaAsith/TwinDesk/tree/f8eb78214ff691fc3c5306b96bd1f0857992d2ca)。先运行上面的前端、局域网和应用层测试。Tauri 首次生成 Android 的 Gradle 设置后，在 `src-tauri/gen/android` 中运行 `bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest`。
