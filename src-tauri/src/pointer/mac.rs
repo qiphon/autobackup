@@ -405,7 +405,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         dock: None,
     };
     session.recenter()?;
-    let has_tap = !session.taps.is_empty();
+    let has_tap = session.taps.iter().any(quartz::Tap::intercepts_system);
     ACTIVE.with_borrow_mut(|slot| *slot = Some(session));
     Ok((id, has_tap))
 }
@@ -469,16 +469,14 @@ impl Session {
 
 // Only the owner in the webview may renew the session. The native input
 // loop must never keep its own authorization alive after a crash or reload.
-pub(super) fn renew(id: u32) -> bool {
+pub(super) fn renew(id: u32) -> Option<bool> {
     ACTIVE.with_borrow_mut(|slot| {
-        let Some(s) = slot.as_mut().filter(|s| s.id == id) else {
-            return false;
-        };
+        let s = slot.as_mut().filter(|s| s.id == id)?;
         if s.renewed.elapsed() > super::LEASE {
-            return false;
+            return None;
         }
         s.renewed = Instant::now();
-        true
+        Some(quartz::Tap::refresh(&mut s.taps))
     })
 }
 

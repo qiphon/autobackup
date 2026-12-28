@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MacGestureAccess from "./MacGestureAccess.vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
@@ -535,7 +536,8 @@ function arm() {
     // Rust paces these heartbeats. They own the lease, never the frame clock.
     while (generation === id && nativeSession === session) {
       const current = await position("renew");
-      if (current.session !== session) return;
+      if (current.session !== session || nativeSession !== session || generation !== id) return;
+      if (current.gestureTap !== undefined) gestureTapUnavailable.value = !current.gestureTap;
     }
   }
   async function tick(delay?: number) {
@@ -786,6 +788,7 @@ onUnmounted(() => {
         如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
       </small>
       <p v-if="preferenceError" role="alert">{{ preferenceError }}</p>
+      <MacGestureAccess v-if="platform === 'macos' && (mode === 'idle' || mode === 'armed')" />
       <template v-if="mode === 'idle'">
         <div class="directions">
           <div>
@@ -844,7 +847,7 @@ onUnmounted(() => {
       <template v-else-if="mode === 'control' && background">
         <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · 移回{{ opposite[side] }}边缘返回</p>
         <small v-if="keyboardDeferred" role="status">{{ keyboardHint }}</small>
-        <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请在 macOS「隐私与安全性」的「辅助功能」中允许 AutoBackup，再重新跨屏。</small>
+        <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请检查 Mac「隐私与安全性」中的「辅助功能」和「输入监控」，退出并重新打开 AutoBackup。</small>
         <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>
       <Teleport v-else-if="mode === 'control'" to="body" :disabled="visible">

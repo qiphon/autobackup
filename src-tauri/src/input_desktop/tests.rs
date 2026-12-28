@@ -255,3 +255,25 @@ fn shortcut_keys_are_physical_and_ime_commit_is_one_unicode_operation() {
         .unwrap();
     assert_eq!(output.take(), [Output::Text("中文🙂".into())]);
 }
+
+#[test]
+fn edge_swipe_switches_desktops_and_releases_modifiers() {
+    let output = Recorder::default();
+    let mut desktop = Desktop::with_driver(output.clone());
+    let event = InputEvent::Action {
+        name: "spaceRight".into(),
+    };
+    desktop.apply(&event).unwrap();
+    let events = output.take();
+    assert!(events.contains(&Output::Key(Key::RightArrow, Direction::Click)));
+    assert_eq!(events.first(), Some(&Output::Key(Key::Control, Press)));
+    assert_eq!(events.last(), Some(&Output::Key(Key::Control, Release)));
+    assert!(
+        desktop
+            .apply(&InputEvent::Action {
+                name: "unknown".into()
+            })
+            .is_err()
+    );
+    assert!(output.take().is_empty());
+}

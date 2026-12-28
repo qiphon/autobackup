@@ -99,7 +99,7 @@ onUnmounted(() => {
       <strong>已允许 {{ peer.name }} 控制本机 · {{ scopes[scope] }} · 按 Esc 停止</strong>
       <button type="button" @click="revoke">停止授权</button>
     </div>
-    <InputEdge v-else-if="edge" :peer="peer" @stop="stop" />
+    <InputEdge v-else-if="edge" :mac="platform === 'macos'" :peer="peer" @stop="stop" />
     <InputControl v-else-if="controlling" :peer="peer" @stop="stop" />
     <template v-else>
       <small>控制前，请在对方设备选择本机并授权。请仅在可信网络上允许可信设备操作本机的鼠标和键盘。</small>

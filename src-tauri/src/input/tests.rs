@@ -61,6 +61,9 @@ fn restricted_grants_filter_mixed_batches_without_losing_reset() {
         key.clone(),
         text.clone(),
         home.clone(),
+        Action {
+            name: "spaceRight".into(),
+        },
         Reset,
     ];
     let mut keyboard = mouse.clone();

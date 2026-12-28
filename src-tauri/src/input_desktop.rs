@@ -170,8 +170,10 @@ impl<D: Keyboard + Mouse> Desktop<D> {
             } => self.key(code, down, mods, swap)?,
             InputEvent::Text { ref text } => self.driver.text(text)?,
             InputEvent::Reset => self.release()?,
-            InputEvent::Action { .. } => {
-                return Err(enigo::InputError::InvalidInput("phone action"));
+            InputEvent::Action { ref name } => {
+                if !crate::pointer::desktop_swipe(&mut self.driver, name) {
+                    return Err(enigo::InputError::InvalidInput("unsupported action"));
+                }
             }
         }
         Ok(())

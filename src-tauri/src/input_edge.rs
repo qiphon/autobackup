@@ -1,5 +1,5 @@
 // A visible, local WebView surface handles pointer entry and keyboard focus.
-// There is no desktop-wide input listener, cursor lock or polling of other apps.
+// On Mac, system swipes also need a gesture tap while this surface has focus.
 use tauri::{
     Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
@@ -172,7 +172,15 @@ pub async fn edge_open(window: WebviewWindow, side: String) -> Result<(), String
             .resizable(cfg!(target_os = "linux"))
             .build()
             .map_err(|_| UNAVAILABLE)?;
+    #[cfg(target_os = "macos")]
+    let owner = edge.ns_window().ok().map(|ptr| ptr as usize);
     edge.on_window_event(move |event| {
+        #[cfg(target_os = "macos")]
+        if matches!(event, WindowEvent::Destroyed | WindowEvent::Focused(false))
+            && let Some(owner) = owner
+        {
+            let _ = app.run_on_main_thread(move || crate::pointer::stop_edge(owner));
+        }
         if matches!(event, WindowEvent::Destroyed) {
             let _ = app.emit_to("main", "edge-input", "closed");
         }
@@ -251,6 +259,8 @@ pub async fn edge_cross(window: WebviewWindow, enter: bool, offset: f64) -> Resu
         let _ = window.destroy();
         return Err(error);
     }
+    #[cfg(target_os = "macos")]
+    crate::pointer::edge_gestures(&window, enter).await;
     edge.active = enter;
     Ok(())
 }

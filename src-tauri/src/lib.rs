@@ -262,6 +262,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             pointer::mouse_show_error,
             #[cfg(target_os = "macos")]
+            pointer::mouse_gesture_access,
+            #[cfg(target_os = "macos")]
             pointer::mouse_stream,
             #[cfg(desktop)]
             pointer::mouse_send,

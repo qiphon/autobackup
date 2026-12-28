@@ -764,6 +764,27 @@ it.each([false,true,undefined])("keeps native control active and explains unavai
   expect(view.text()).not.toContain("部分多指手势无法转发");
 });
 
+it("updates Mac gesture availability during a lease without restarting the mouse stream", async () => {
+  const stream = minimizedMac(async () => ({session:7, gestureTap:true}));
+  const normal = invoke.getMockImplementation();
+  let available = false;
+  invoke.mockImplementation(async (cmd, args) => {
+    const result = await normal(cmd, args);
+    return cmd === "mouse_position" && args.mode === "renew"
+      ? { ...result, gestureTap: available } : result;
+  });
+  await enter();
+  await tick(450);
+  expect(view.text()).toContain("部分多指手势无法转发");
+  available = true;
+  await tick(450);
+  expect(view.text()).not.toContain("部分多指手势无法转发");
+  expect(view.text()).toContain("正在控制 first");
+  expect(calls("mouse_stream")).toHaveLength(1);
+  stream.resolve(true);
+  await flushPromises();
+});
+
 it.each([true, false])("uses native edge pacing and one panel while inactive (minimized: %s)", async hidden => {
   const stream = minimizedMac();
   vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
@@ -807,8 +828,9 @@ it("hands the acknowledged session to one native stream and returns silently", a
   expect(view.find(".capture").exists()).toBe(false);
   expect(view.text()).toContain("正在控制 first");
   expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("mouse_")).map(([cmd,args]) =>
-    args.mode || (cmd === "mouse_stream" ? "stream" : args.packet ? "ack" : "handshake")))
-    .toEqual(["edge","edge","handshake","enter","ack","capture","stream","renew"]);
+    cmd === "mouse_gesture_access" ? "access" :
+      args.mode || (cmd === "mouse_stream" ? "stream" : args.packet ? "ack" : "handshake")))
+    .toEqual(["access","edge","edge","handshake","enter","ack","capture","stream","renew"]);
   expect(calls("mouse_position").find(a => a.mode === "capture")).toMatchObject({keyboard:true});
   expect(calls("mouse_stream")).toEqual([{session:7,link:peers[0].link,challenge:"next-token",
     route:{display:main,vertical:false,forward:true,x:512,y:30368,keyboard:true}}]);
@@ -889,4 +911,28 @@ it("does not undo a minimize during activation and can cross on the next edge", 
   expect(view.text()).toContain("正在控制 first");
   expect(calls("mouse_position").some(args => args.mode === "capture")).toBe(true);
   expect(calls("mouse_show_error")).toHaveLength(0);
+});
+
+it("warns before a Mac crossing when system gestures will stay local and opens settings only on request", async () => {
+  view.unmount();
+  const normal = invoke.getMockImplementation();
+  invoke.mockClear();
+  let missing = "accessibility";
+  invoke.mockImplementation((cmd,args) => cmd === "mouse_gesture_access"
+    ? Promise.resolve(missing) : normal(cmd,args));
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  expect(view.text()).toContain("三指、四指");
+  expect(calls("mouse_gesture_access")).toEqual([{request:false}]);
+  await click("打开辅助功能");
+  expect(calls("mouse_gesture_access").at(-1)).toEqual({request:true});
+  missing = "monitoring";
+  window.dispatchEvent(new Event("focus"));
+  await flushPromises();
+  expect(view.text()).toContain("打开输入监控");
+  missing = "ready";
+  window.dispatchEvent(new Event("focus"));
+  await flushPromises();
+  expect(view.text()).not.toContain("打开输入监控");
+  expect(calls("mouse_send")).toHaveLength(0);
 });

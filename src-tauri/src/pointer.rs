@@ -412,6 +412,54 @@ pub async fn mouse_show_error(window: WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn desktop_swipe(device: &mut impl enigo::Keyboard, name: &str) -> bool {
+    use gesture::Swipe;
+    let action = match name {
+        "spaceLeft" => Swipe::SpaceLeft,
+        "spaceRight" => Swipe::SpaceRight,
+        "overview" => Swipe::Overview,
+        "appWindows" => Swipe::AppWindows,
+        "desktop" => Swipe::Desktop,
+        "launcher" => Swipe::Launcher,
+        _ => return false,
+    };
+    action.perform(device, cfg!(target_os = "macos"));
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use quartz::stop_edge;
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn edge_gestures(window: &WebviewWindow, enter: bool) {
+    use tauri::Emitter;
+    let Ok(owner) = window.ns_window().map(|ptr| ptr as usize) else {
+        return;
+    };
+    let app = window.app_handle().clone();
+    let _ = on_main(window, move |_| {
+        if enter {
+            quartz::start_edge(owner, move |name| {
+                let event = serde_json::json!({ "type": "action", "name": name });
+                let _ = app.emit_to("main", "edge-input", event);
+            });
+        } else {
+            stop_edge(owner);
+        }
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn mouse_gesture_access(
+    window: WebviewWindow,
+    request: bool,
+) -> Result<&'static str, String> {
+    main_only(&window)?;
+    on_main(&window, move |_| quartz::access(request)).await?
+}
+
 #[cfg(target_os = "macos")]
 async fn on_main<T: Send + 'static>(
     window: &WebviewWindow,
@@ -584,8 +632,9 @@ pub async fn mouse_position(
                     // Pace the lease in Rust so a throttled JS timer cannot
                     // stall motion. A late ping cannot renew a newer panel.
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    if on_main(&window, move |_| mac::renew(id)).await? {
+                    if let Some(available) = on_main(&window, move |_| mac::renew(id)).await? {
                         sample.session = Some(id);
+                        sample.gesture_tap = Some(available);
                     }
                 }
                 "release" => on_main(&window, move |_| mac::finish(id, None)).await??,
@@ -842,6 +891,25 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn edge_commits_only_the_current_completed_mac_swipe() {
+        use gesture::{DockSwipe, Phase::*, Swipe, dock_frame};
+        let mut swipe = DockSwipe::default();
+        let mut send = |phase, motion, p| swipe.update(dock_frame(phase, motion, p, 0., false));
+        assert_eq!(send(End, 1, 0.6), None);
+        assert_eq!(send(Begin, 1, 0.), None);
+        assert_eq!(send(Change, 1, 0.6), None);
+        assert_eq!(send(End, 1, 0.), Some(Swipe::SpaceRight));
+        assert_eq!(send(End, 1, 0.6), None);
+        assert_eq!(send(Change, 2, -0.8), None);
+        assert_eq!(send(Cancel, 2, -0.8), None);
+        assert_eq!(send(End, 2, -0.8), None);
+        assert_eq!(send(Begin, 2, -0.8), None);
+        assert_eq!(send(End, 1, 0.), None);
+        assert_eq!(send(Change, 2, -0.7), None);
+        assert_eq!(send(End, 2, 0.), Some(Swipe::Overview));
     }
 
     #[test]

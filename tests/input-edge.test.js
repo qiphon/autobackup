@@ -95,3 +95,24 @@ it("主窗口只在穿屏时发送，子窗口关闭后释放，配置不含设�
   expect(invoke).toHaveBeenCalledWith("input_send",{link:peer.link,events:[{type:"reset"}]});
   expect(view.emitted("stop")).toHaveLength(1);
 });
+
+it("Mac 系统手势只在穿屏期间发往当前连接，回屏后不再转发", async () => {
+  const view = mount(InputEdge, { props: { peer, mac: true } });
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("mouse_gesture_access", { request: false });
+  await view.get(".primary").trigger("click");
+  await flushPromises();
+  const send = handlers["edge-input"];
+  const swipe = { type: "action", name: "spaceRight" };
+  send(swipe);
+  send("enter");
+  send(swipe);
+  await flushPromises();
+  send({ type: "reset" });
+  send(swipe);
+  await flushPromises();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "input_send")).toEqual([
+    ["input_send", { link: peer.link, events: [swipe] }],
+    ["input_send", { link: peer.link, events: [{ type: "reset" }] }],
+  ]);
+});

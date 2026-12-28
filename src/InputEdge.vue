@@ -3,9 +3,10 @@ import { onUnmounted, reactive, ref } from "vue";
 import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "./diagnostics";
 import { directions, type EdgeConfig, type EdgeMessage } from "./edge";
+import MacGestureAccess from "./MacGestureAccess.vue";
 import { inputChannel } from "./inputChannel";
 
-const props = defineProps<{ peer: { name: string; link: string } }>();
+const props = defineProps<{ mac?: boolean; peer: { name: string; link: string } }>();
 const emit = defineEmits<{ stop: [message?: string] }>();
 const settings = reactive<EdgeConfig>({ side: "right", hold: "", name: props.peer.name, swap: false, reverse: false });
 const running = ref(false);
@@ -67,6 +68,7 @@ onUnmounted(() => stop());
 <template>
   <div class="edge-options">
     <template v-if="!running">
+      <MacGestureAccess v-if="mac" />
       <label>对方屏幕位置
         <select v-model="settings.side">
           <option v-for="(label, side) in directions" :key="side" :value="side">{{ label }}</option>

@@ -77,6 +77,7 @@ fn validate(events: &[InputEvent]) -> Result<(), String> {
             Action { name } => matches!(
                 name.as_str(),
                 "back" | "home" | "recents" | "notifications" | "quickSettings" | "prevApp"
+                    | "spaceLeft" | "spaceRight" | "overview" | "appWindows" | "desktop" | "launcher"
             ),
         })
     {

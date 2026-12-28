@@ -31,6 +31,16 @@ fn bounds_apply_to_the_whole_batch_and_keepalives_are_valid() {
         ])
         .is_ok()
     );
+    for name in [
+        "spaceLeft",
+        "spaceRight",
+        "overview",
+        "appWindows",
+        "desktop",
+        "launcher",
+    ] {
+        assert!(validate(&[Action { name: name.into() }]).is_ok());
+    }
     for invalid in [
         Move {
             dx: i32::MIN,

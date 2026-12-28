@@ -104,6 +104,37 @@ impl Swipe {
     }
 }
 
+// The webview edge channel forwards one action per completed swipe, while
+// native pointer sessions stream all phases for interactive Mac playback.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(super) struct DockSwipe(Option<(u8, f64)>);
+
+#[cfg(any(target_os = "macos", test))]
+impl DockSwipe {
+    pub(super) fn update(&mut self, frame: Gesture) -> Option<Swipe> {
+        let previous = self.0.take();
+        let Gesture::Dock {
+            phase,
+            motion,
+            progress,
+            ..
+        } = frame.bounded()?
+        else {
+            return None;
+        };
+        match phase {
+            Phase::Begin | Phase::Change => self.0 = Some((motion, progress)),
+            Phase::End => {
+                let (_, last) = previous.filter(|(m, _)| *m == motion)?;
+                return Swipe::dock(motion, if progress == 0. { last } else { progress });
+            }
+            Phase::Cancel => {}
+        }
+        None
+    }
+}
+
 // Keep the existing wire convention (up is negative), regardless of the
 // sender's macOS version. Do not invert horizontal desktops or pinch.
 #[cfg(any(target_os = "macos", test))]
