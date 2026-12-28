@@ -1,11 +1,23 @@
 use crate::baidu_auth::AuthSession;
 use baidu_netdisk::{BaiduClient, DriveItem, DriveSource, Error, Playback};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{
     AppHandle, Manager, State,
     http::{Request, Response},
 };
 use uuid::Uuid;
+
+// Directory listings, thumbnails and filemetas use the same API host.
+// Keep the connection pool warm, never the credentials or signed file links.
+// Only call from blocking workers. Failed client creation can be retried.
+fn browse_client() -> Result<&'static BaiduClient, Error> {
+    static CLIENT: OnceLock<BaiduClient> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = BaiduClient::new()?;
+    Ok(CLIENT.get_or_init(|| client))
+}
 
 #[derive(serde::Serialize)]
 pub struct Page {
@@ -23,7 +35,7 @@ pub async fn drive_list(
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let (items, more) =
-            BaiduClient::new()?.list_drive(&tokens.access_token, &directory, offset)?;
+            browse_client()?.list_drive(&tokens.access_token, &directory, offset)?;
         Ok::<_, Error>(Page { items, more })
     })
     .await
@@ -41,7 +53,7 @@ pub async fn drive_thumbnail(
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        BaiduClient::new()?.thumbnail(&tokens.access_token, &directory, id)
+        browse_client()?.thumbnail(&tokens.access_token, &directory, id)
     })
     .await
     .map_err(|_| "读取缩略图中断")?
@@ -203,7 +215,7 @@ pub async fn drive_preview(
     let source = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         let (tokens, _) = auth.config_backup_credentials(&app).await?;
         tauri::async_runtime::spawn_blocking(move || {
-            BaiduClient::new()?.drive_source(&tokens.access_token, &directory, id)
+            browse_client()?.drive_source(&tokens.access_token, &directory, id)
         })
         .await
         .map_err(|_| "预览中断")?

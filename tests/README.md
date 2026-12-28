@@ -11,6 +11,12 @@ src=crates/mobile-permissions/android/src/main/java/com/qiphon/autobackup/permis
 kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.jar && java -jar /tmp/qr.jar
 ```
 
+## 百度网盘视频
+
+用同一段 H.264 视频分别测试索引在开头和末尾的 MP4，再用 MKV 检查内置播放器。固定带宽和请求延迟，每次关闭预览后重新打开，分别记录获取播放链接和从打开流到首帧显示的耗时。连续测试三次取中位数。播放后向前、向后拖动进度，确认画面继续更新，关闭预览后下载停止。
+
+`crates/baidu-netdisk/src/download/playback.rs` 中的测试覆盖首段停滞、尾部索引、跨段跳转和缓存失败回退。`tests/drive-video-range.test.js` 验证内置播放器的预读和文件末尾边界。升级 liberika 时检查 `scripts/drive-player.mjs`，构建后可在 `dist/licenses/liberika/source.js` 查看调整后的读取逻辑。
+
 ## Windows 安装完成页
 
 在装有 NSIS 3 的 Windows x64 上，从仓库根目录运行以下 PowerShell 命令。测试直接点击完成页控件，验证默认普通启动、切换管理员启动、取消启动和独立创建快捷方式。测试在启动应用前退出，不会触发权限提示。

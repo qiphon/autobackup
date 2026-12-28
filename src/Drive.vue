@@ -72,7 +72,7 @@ const playbackNotice = ref("");
 const hasCanvas = "OffscreenCanvas" in window;
 let tryErikaOnError = false;
 function supportsInlineMp4(file: Entry) {
-  // The bundled decoder waits for a full 2 MiB range before decoding.
+  // Prefer incremental playback without starting a WASM worker when supported.
   return /\.(mp4|m4v)$/i.test(file.name.trimEnd()) &&
     document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"') === "probably";
 }

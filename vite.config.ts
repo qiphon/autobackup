@@ -1,13 +1,26 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import vue from "@vitejs/plugin-vue";
+import { localPlayerSource } from "./scripts/drive-player.mjs";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
+function drivePlayer(): Plugin {
+  return {
+    name: "drive-player-ranges",
+    enforce: "pre",
+    transform(source, id) {
+      if (id.split("?")[0].endsWith("/@aimessoft/liberika-web/source.js")) {
+        return localPlayerSource(source);
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [vue()],
-  worker: { format: "es" },
+  plugins: [vue(), drivePlayer()],
+  worker: { format: "es" as const, plugins: () => [drivePlayer()] },
   optimizeDeps: { exclude: ["@aimessoft/liberika-web"] },
   define: { "import.meta.env.VITE_BUILD_NUMBER": JSON.stringify(process.env.GITHUB_RUN_NUMBER || "") },
 

@@ -11,7 +11,7 @@ use axum::{
 };
 use futures_util::stream;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     sync::{
         Arc,
@@ -261,7 +261,7 @@ async fn fetch_part(video: &Video, start: u64, end: u64) -> Result<Part, StatusC
 
 type LocalFile = Arc<std::sync::Mutex<std::fs::File>>;
 
-// Limit the data before an unaligned seek without making direct HTTP reads smaller.
+// Bound each cache transfer. A seek need not be aligned to this size.
 const CACHE_BLOCK: u64 = 512 * 1024;
 
 #[derive(Clone)]
@@ -273,27 +273,71 @@ struct VideoCache {
     requests: mpsc::Sender<u64>,
 }
 
-#[derive(Default)]
+// Disjoint, not-yet-scheduled byte intervals with exclusive ends. Reserve a
+// seek at its exact offset, leaving any gap for the background reader.
 struct Queue {
-    next: u64,
-    reserved: BTreeSet<u64>,
+    gaps: BTreeMap<u64, u64>,
 }
 
 impl Queue {
-    fn take(&mut self, requested: Option<u64>, count: u64) -> Option<u64> {
-        while self.reserved.remove(&self.next) {
-            self.next += 1;
+    fn new(start: u64, size: u64) -> Self {
+        let mut gaps = BTreeMap::new();
+        if start < size {
+            gaps.insert(start, size);
         }
-        let index = requested.unwrap_or(self.next);
-        if index < self.next || index >= count {
+        Self { gaps }
+    }
+
+    fn take(&mut self, requested: Option<u64>) -> Option<std::ops::Range<u64>> {
+        let (&left, &right) = match requested {
+            Some(pos) => self.gaps.range(..=pos).next_back()?,
+            None => self.gaps.first_key_value()?,
+        };
+        let start = requested.unwrap_or(left);
+        if start >= right {
             return None;
         }
-        if index == self.next {
-            self.next += 1;
-        } else if !self.reserved.insert(index) {
-            return None;
+        let stop = start.saturating_add(CACHE_BLOCK).min(right);
+        self.gaps.remove(&left);
+        if left < start {
+            self.gaps.insert(left, start);
         }
-        Some(index)
+        if stop < right {
+            self.gaps.insert(stop, right);
+        }
+        Some(start..stop)
+    }
+}
+
+// A non-fast-start MP4 commonly places moov immediately after mdat. Follow
+// top-level box sizes only, never search for tags in compressed video data.
+// The hint only changes download order. The player still parses the original file.
+fn mp4_index_hint(head: &[u8], size: u64) -> Option<u64> {
+    let mut offset = 0usize;
+    loop {
+        let header = head.get(offset..)?.get(..8)?;
+        let len = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let len = match len {
+            1 => {
+                let extended = head.get(offset + 8..)?.get(..8)?;
+                let len = u64::from_be_bytes(extended.try_into().ok()?);
+                if len < 16 {
+                    return None;
+                }
+                len
+            }
+            8.. => u64::from(len),
+            _ => return None,
+        };
+        let next = (offset as u64).checked_add(len)?;
+        match &header[4..] {
+            b"moov" | b"moof" => return None,
+            b"mdat" => {
+                return (next >= CACHE_BLOCK && size.checked_sub(next)? >= 8).then_some(next);
+            }
+            b"ftyp" | b"wide" | b"free" | b"skip" | b"uuid" => offset = next.try_into().ok()?,
+            _ => return None,
+        }
     }
 }
 
@@ -372,17 +416,20 @@ async fn fill_cache(
         CACHE_BLOCK
     };
     let endpoint = first.response.url().clone();
-    let count = size.div_ceil(span);
     let written = AtomicU64::new(0);
-    let download = |index: u64, initial: Option<Part>| {
+    let download = |bytes: std::ops::Range<u64>, initial: Option<Part>| {
         let video = video.clone();
         let endpoint = &endpoint;
         let file = &file;
         let publish = &publish;
         let written = &written;
         async move {
-            let start = index * span;
-            let end = start.saturating_add(span - 1).min(size - 1);
+            let start = bytes.start;
+            let end = bytes.end - 1;
+            let mut probe = (start == 0
+                && span < size
+                && matches!(video.mime, "video/mp4" | "video/quicktime" | "video/3gpp"))
+            .then(Vec::new);
             let part = match initial {
                 Some(part) => part,
                 None => cache_range(&video, endpoint, start, end).await?,
@@ -396,7 +443,24 @@ async fn fill_cache(
             };
             while reader.cursor <= end {
                 let offset = reader.cursor;
-                let data = reader.batch(offset == start).await?;
+                let data = reader.batch(offset == start || offset < 64 * 1024).await?;
+                if let Some(head) = &mut probe {
+                    const LIMIT: usize = 4096;
+                    head.extend_from_slice(&data[..data.len().min(LIMIT - head.len())]);
+                    if let Some(pos) = mp4_index_hint(head, size) {
+                        // Use the same queue as a player seek so racing reads
+                        // never start a second download of the same bytes.
+                        if let Some(cache) = reader.video.cache.get() {
+                            // Chromium probes the containing 32 KiB media block.
+                            // Include that prefix to avoid a separate round trip.
+                            const BLOCK: u64 = 32 * 1024;
+                            let _ = cache.requests.try_send(pos - pos % BLOCK);
+                        }
+                        probe = None;
+                    } else if head.len() == LIMIT {
+                        probe = None;
+                    }
+                }
                 let output = file.clone();
                 tokio::task::spawn_blocking(move || {
                     use std::io::{Seek, SeekFrom, Write};
@@ -413,31 +477,30 @@ async fn fill_cache(
                 });
                 written.fetch_add(reader.cursor - offset, Ordering::Relaxed);
             }
-            Ok::<_, io::Error>(())
+            Ok::<_, io::Error>(start)
         }
     };
-    let mut queue = Queue {
-        next: 1,
-        ..Default::default()
-    };
+    let first_end = span.min(size);
+    let mut queue = Queue::new(first_end, size);
     let mut active = stream::FuturesUnordered::new();
-    active.push(download(0, Some(first)));
+    active.push(download(0..first_end, Some(first)));
     let mut reports = tokio::time::interval(Duration::from_millis(250));
     let mut reported = 0;
-    // Give the first block the full connection. After startup, at most two
-    // sequential transfers can run, leaving a slot for a seek or MP4 index.
+    // An index probe may finish before the first block. Do not let that
+    // start a background download competing with the initial video data.
+    let mut head_complete = false;
     while !active.is_empty() {
         tokio::select! {
-            Some(index) = pending.recv(), if active.len() < 3 => {
-                if let Some(index) = queue.take(Some(index), count) {
-                    active.push(download(index, None));
+            Some(pos) = pending.recv(), if active.len() < 3 => {
+                if let Some(bytes) = queue.take(Some(pos)) {
+                    active.push(download(bytes, None));
                 }
             }
             Some(result) = active.next() => {
-                result?;
-                while active.len() < 2 {
-                    let Some(index) = queue.take(None, count) else { break };
-                    active.push(download(index, None));
+                head_complete |= result? == 0;
+                while head_complete && active.len() < 2 {
+                    let Some(bytes) = queue.take(None) else { break };
+                    active.push(download(bytes, None));
                 }
             }
             _ = reports.tick() => {
@@ -475,7 +538,7 @@ impl VideoCache {
                 result = self.ends.changed() => {
                     result.map_err(|_| io::Error::other("cache interrupted"))?;
                 }
-                _ = self.requests.send(pos / CACHE_BLOCK), if !requested => {
+                _ = self.requests.send(pos), if !requested => {
                     requested = true;
                 }
             }
@@ -523,15 +586,15 @@ impl Reader {
         Body::from_stream(chunks)
     }
 
-    // Publish the first packet immediately for probes and seeks. Coalesce
-    // subsequent writes, but never hold available data behind a slow read.
-    async fn batch(&mut self, first: bool) -> io::Result<Vec<u8>> {
+    // Publish the startup bytes and the first packet of each seek immediately.
+    // Coalesce later writes without waiting indefinitely on a slow network.
+    async fn batch(&mut self, immediate: bool) -> io::Result<Vec<u8>> {
         let packet = self
             .next()
             .await?
             .ok_or_else(|| io::Error::other("short video"))?;
         let mut data = packet.to_vec();
-        if !first {
+        if !immediate {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
             while data.len() < 128 * 1024
                 && matches!(&self.source, Input::Network(part) if self.cursor < part.stop)
@@ -711,15 +774,69 @@ mod tests {
 
     #[test]
     fn seek_priority_visits_each_range_once() {
-        let mut q = Queue::default();
-        for n in [0, 7, 5] {
-            assert_eq!(q.take(Some(n), 8), Some(n));
+        let n = CACHE_BLOCK;
+        let mut q = Queue::new(0, 8 * n);
+        for pos in [0, 7 * n, 5 * n] {
+            assert_eq!(q.take(Some(pos)), Some(pos..pos + n));
         }
-        for n in [5, 7, 0, u64::MAX] {
-            assert_eq!(q.take(Some(n), 8), None);
+        for pos in [5 * n, 7 * n, 0, u64::MAX] {
+            assert_eq!(q.take(Some(pos)), None);
         }
-        let order = std::iter::from_fn(|| q.take(None, 8)).collect::<Vec<_>>();
+        let order = std::iter::from_fn(|| q.take(None))
+            .map(|r| r.start / n)
+            .collect::<Vec<_>>();
         assert_eq!(order, [1, 2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn seeks_split_only_unreserved_bytes_and_background_fills_every_gap_once() {
+        let n = CACHE_BLOCK;
+        let mut q = Queue::new(n, 6 * n);
+        let mut parts = Vec::new();
+        for pos in [
+            3 * n + 7,
+            3 * n - 3,
+            6 * n - 5,
+            n + 1,
+            4 * n + 1,
+            0,
+            n - 1,
+            6 * n,
+            u64::MAX,
+        ] {
+            if let Some(r) = q.take(Some(pos)) {
+                assert_eq!(r.start, pos);
+                assert_eq!(q.take(Some(pos)), None);
+                parts.push(r);
+            }
+        }
+        parts.extend(std::iter::from_fn(|| q.take(None)));
+        parts.sort_by_key(|r| r.start);
+        let mut cursor = n;
+        for r in parts {
+            assert_eq!(r.start, cursor);
+            assert!(!r.is_empty() && r.end - r.start <= n);
+            cursor = r.end;
+        }
+        assert_eq!(cursor, 6 * n);
+    }
+
+    #[test]
+    fn mp4_probe_handles_extended_sizes_and_ignores_incomplete_or_front_indexes() {
+        let mut head = b"\0\0\0\x08wide\0\0\0\x01mdat".to_vec();
+        let large = 1_u64 << 33;
+        head.extend_from_slice(&large.to_be_bytes());
+        for end in 0..head.len() {
+            assert_eq!(mp4_index_hint(&head[..end], large + 64), None);
+        }
+        assert_eq!(mp4_index_hint(&head, large + 64), Some(8 + large));
+        assert_eq!(mp4_index_hint(&head, large + 8), None);
+        head[4..8].copy_from_slice(b"moov");
+        assert_eq!(mp4_index_hint(&head, large + 64), None);
+        head[4..8].copy_from_slice(b"free");
+        head[16..].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(mp4_index_hint(&head, u64::MAX), None);
+        assert_eq!(mp4_index_hint(b"\0\0\0\0mdat", u64::MAX), None);
     }
 
     #[tokio::test]
@@ -759,7 +876,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(pending.try_recv().unwrap(), 0);
+        assert_eq!(pending.try_recv().unwrap(), 2);
         drop(playback);
         assert!(body.next().await.unwrap().is_err());
         drop(body);
@@ -770,7 +887,7 @@ mod tests {
     async fn cache_serves_probe_and_seek_while_first_block_is_stalled() {
         use futures_util::StreamExt;
         const SIZE: u64 = 16 * 1024 * 1024;
-        const SEEK: u64 = 8 * 1024 * 1024;
+        const SEEK: u64 = 8 * 1024 * 1024 + 412_345;
 
         let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let link = format!("http://{}/video", socket.local_addr().unwrap());
@@ -788,8 +905,11 @@ mod tests {
                         let prefix = Bytes::from(vec![b'h'; len.min(4096)]);
                         let first = stream::once(async move { Ok::<_, io::Error>(prefix) });
                         Body::from_stream(first.chain(stream::pending()))
-                    } else {
+                    } else if start == SEEK {
                         Body::from(vec![b's'; len])
+                    } else {
+                        // No bandwidth for the unrelated bytes preceding the seek.
+                        Body::from_stream(stream::pending::<Result<Bytes, io::Error>>())
                     };
                     Response::builder()
                         .status(206)
@@ -824,6 +944,72 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(result.is_err());
+        server.abort();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mp4_index_is_requested_before_the_player_seeks_or_the_first_block_finishes() {
+        use futures_util::StreamExt;
+        const INDEX: u64 = 4 * CACHE_BLOCK + 390_123;
+        const PROBE: u64 = (INDEX / 32768) * 32768;
+        const SIZE: u64 = INDEX + 8;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let link = format!("http://{}/video", socket.local_addr().unwrap());
+        let router = Router::new().route(
+            "/video",
+            get(move |headers: HeaderMap| {
+                let tx = tx.clone();
+                async move {
+                    let (start, end) = range(headers["range"].to_str().unwrap(), SIZE).unwrap();
+                    let _ = tx.send((start, end));
+                    let body = match start {
+                        0 => {
+                            let mut head = b"\0\0\0\x10ftypisom0000".to_vec();
+                            head.extend_from_slice(&((INDEX - 16) as u32).to_be_bytes());
+                            head.extend_from_slice(b"mdat");
+                            Body::from_stream(
+                                stream::once(async { Ok::<_, io::Error>(head) })
+                                    .chain(stream::pending()),
+                            )
+                        }
+                        PROBE => {
+                            let mut tail = vec![0; (INDEX - PROBE) as usize];
+                            tail.extend_from_slice(b"\0\0\0\x08moov");
+                            Body::from(tail)
+                        }
+                        _ => Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()),
+                    };
+                    Response::builder()
+                        .status(206)
+                        .header("content-range", format!("bytes {start}-{end}/{SIZE}"))
+                        .body(body)
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let playback = session(link.parse().unwrap(), SIZE).await;
+        let (path, file) = cache_file();
+        let task = tokio::spawn(playback.cache_video(file, |_, _| {}));
+        assert_eq!(rx.recv().await, Some((0, CACHE_BLOCK - 1)));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap(),
+            Some((PROBE, SIZE - 1))
+        );
+        let response = reqwest::Client::new()
+            .get(playback.url())
+            .header("range", format!("bytes={INDEX}-"))
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"\0\0\0\x08moov");
+        drop(playback);
+        assert!(task.await.unwrap().is_err());
         server.abort();
         std::fs::remove_file(path).unwrap();
     }
