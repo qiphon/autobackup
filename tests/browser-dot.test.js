@@ -61,3 +61,33 @@ it("updates contrast and diameter without accepting unsafe settings", () => {
   expect(dot.style.width).toBe("44px");
   expect(dot.style.color).toBe("white");
 });
+
+it("only offers video fullscreen when the page has a video, without unmuting other sites", async () => {
+  window.eval((await import("../src-tauri/src/browser-video.js?raw")).default);
+  const original = HTMLElement.prototype.attachShadow;
+  let menu;
+  vi.spyOn(HTMLElement.prototype, "attachShadow").mockImplementation(function(opts) {
+    menu = original.call(this,opts);
+    return menu;
+  });
+  const dot = openBrowser();
+  const panel = document.querySelector("dialog");
+  panel.showModal = panel.close = vi.fn();
+  const item = () => Array.from(menu.querySelectorAll("button")).find(el=>!el.hidden && /全屏/.test(el.textContent));
+  dot.click();
+  expect(item()).toBeUndefined();
+  const video = document.createElement("video");
+  video.muted = true;
+  document.body.append(video);
+  video.dispatchEvent(new Event("playing"));
+  expect(video.muted).toBe(true);
+  dot.click();
+  expect(item().textContent).toBe("视频全屏");
+  item().click();
+  dot.click();
+  expect(item().textContent).toBe("退出全屏");
+  item().click();
+  video.remove();
+  dot.click();
+  expect(item()).toBeUndefined();
+});

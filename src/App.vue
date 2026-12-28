@@ -258,7 +258,8 @@ async function requestExit() {
   exitDialog.value?.showModal?.();
 }
 function back(event: Event) {
-  if (confirmingExit.value) confirmingExit.value = false;
+  if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+  else if (confirmingExit.value) confirmingExit.value = false;
   else if (settingsOpen.value) settingsOpen.value = false;
   else if (!(page.value === "backup" ? backupView.value?.back() : driveView.value?.back())) return;
   event.preventDefault();

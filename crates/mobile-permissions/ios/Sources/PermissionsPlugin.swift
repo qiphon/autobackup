@@ -21,6 +21,7 @@ private struct BrowserArgs: Decodable {
     let dotSize: Int
     let resume: Bool
     let userAgent: String?
+    let videoDefaults: String
     let url: URL
     let downloads: Channel
 }
@@ -209,7 +210,7 @@ final class PermissionsPlugin: Plugin {
                     browser = paused
                 } else {
                     browser = BrowserViewController(address: args.url, downloads: args.downloads,
-                                                    userAgent: args.userAgent)
+                                                    userAgent: args.userAgent, videoDefaults: args.videoDefaults)
                 }
                 self.pausedBrowser = nil
                 browser.dotColor = args.dotColor

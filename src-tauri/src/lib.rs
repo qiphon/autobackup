@@ -23,6 +23,22 @@ mod log_store;
 mod system_log;
 
 #[tauri::command]
+async fn television_mode(app: tauri::AppHandle) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let result: Result<serde_json::Value, _> = tauri_plugin_autobackup_permissions::handle(&app)
+            .run_mobile_plugin_async("televisionMode", serde_json::json!({}))
+            .await;
+        result.ok().and_then(|v| v["tv"].as_bool()).unwrap_or(false)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+#[tauri::command]
 fn supports_file_backup() -> bool {
     cfg!(target_os = "android")
 }
@@ -53,6 +69,7 @@ pub fn run() {
             system_log::write_system_log,
             system_log::read_system_log,
             baidu_auth::baidu_auth_status,
+            television_mode,
             browser::open_browser,
             browser::browser_bookmarks,
             browser::bookmark_title,

@@ -108,11 +108,20 @@
     }
     input.oninput = () => input.setCustomValidity("");
     input.onkeydown = e => { if (e.key === "Enter") go(); };
+    let fullscreen;
     for (const [title, action] of [
       ["前往", go], ["后退", () => history.back()], ["前进", () => history.forward()],
-      ["刷新", () => location.reload()], ["全部功能与设置", () => location.assign("https://tools.autobackup.invalid/__DOT_SESSION__")], ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
+      ["刷新", () => location.reload()],
+      ["视频全屏", () => {
+        const video = window.__autoBackupVideo;
+        if (video?.state() === "fullscreen") video.exit();
+        else video?.enter(true);
+      }],
+      ["全部功能与设置", () => location.assign("https://tools.autobackup.invalid/__DOT_SESSION__")],
+      ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
     ]) {
       const item = document.createElement("button");
+      if (title === "视频全屏") fullscreen = item;
       item.textContent = title;
       item.style.cssText = "border:none;border-radius:12px;padding:12px;margin:3px;background:#125440;color:white;cursor:pointer";
       item.onclick = () => { if (action !== go) panel.close(); action(); };
@@ -121,6 +130,9 @@
     document.documentElement.append(panel);
     button.onclick = event => {
       if (dragged && event.detail !== 0) return;
+      const state = window.__autoBackupVideo?.state();
+      fullscreen.hidden = !state || state === "none";
+      fullscreen.textContent = state === "fullscreen" ? "退出全屏" : "视频全屏";
       input.value = location.href;
       input.setCustomValidity("");
       panel.showModal();

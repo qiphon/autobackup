@@ -1530,6 +1530,23 @@ it("网盘 JPG 优先使用本机流，失败仅回退一次并在重试时换�
   expect(image().attributes("src")).toBe(responses.drive_preview.url);
 });
 
+it("系统返回先退出视频全屏并保留当前页面", async () => {
+  const view = await render(App);
+  await click(view,"设置");
+  const exit = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(document,"fullscreenElement",{configurable:true,value:document.createElement("video")});
+  document.exitFullscreen = exit;
+  try {
+    expect(window.dispatchEvent(new Event("autobackup-back",{cancelable:true}))).toBe(false);
+    await flushPromises();
+    expect(exit).toHaveBeenCalledOnce();
+    expect(view.find("#update-settings").exists()).toBe(true);
+  } finally {
+    delete document.fullscreenElement;
+    delete document.exitFullscreen;
+  }
+});
+
 it("系统返回可取消正在获取的预览", async () => {
   responses.baidu_auth_status = connected;
   responses.drive_list = {items:[{id:"5",name:"照片.jpg",size:20}],more:false};

@@ -397,6 +397,8 @@ pub async fn open_browser(
                 "openBrowser",
                 serde_json::json!({
                     "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
+                    "videoDefaults": include_str!("browser-video.js"),
+                    "remoteNavigation": include_str!("browser-remote.js"),
                     "dotColor": color, "dotSize": size, "resume": resume,
                 }),
             )
@@ -440,6 +442,7 @@ pub async fn open_browser(
             .title("AutoBackup 浏览器")
             .inner_size(1024.0, 720.0)
             .incognito(true)
+            .initialization_script_for_all_frames(include_str!("browser-video.js"))
             .initialization_script(include_str!("browser_exit.js")
                 .replace("__DOT_POSITION__", &dot::position(&position_file))
                 .replace("__DOT_SESSION__", &token)

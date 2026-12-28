@@ -73,6 +73,8 @@ class BaiduAuthArgs {
 
 @InvokeArg
 class BrowserArgs {
+    lateinit var videoDefaults: String
+    lateinit var remoteNavigation: String
     var dotColor: String = "#105442"
     var dotSize: Int = 58
     var resume: Boolean = false
@@ -457,6 +459,17 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         invoke.resolve(JSObject().apply { put("code", value.contents.orEmpty()) })
     }
 
+    private fun isTelevision(): Boolean {
+        val mode = host.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
+        return mode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            host.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+
+    @Command
+    fun televisionMode(invoke: Invoke) {
+        invoke.resolve(JSObject().apply { put("tv", isTelevision()) })
+    }
+
     @Command
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
@@ -465,16 +478,22 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 invoke.resolve(JSObject())
                 return@runOnUiThread
             }
-            val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
+            val dialog = androidx.activity.ComponentDialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val web = WebView(host)
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
             args.userAgent?.let { web.settings.userAgentString = it }
             web.settings.allowFileAccess = false
             web.settings.allowContentAccess = false
-            val menu = BrowserMenu(host, web, dialog, args)
+            web.configurePlayback(args.url)
+            val frame = android.widget.FrameLayout(host)
+            frame.addView(web)
+            val control = addFloatingExit(frame, dialog, "浏览器操作", true)
+            val video = BrowserVideo(dialog, frame, web, control, args.videoDefaults)
+            val menu = BrowserMenu(host, web, dialog, args, isTelevision())
             web.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    view.configurePlayback(url)
                     menu.setLoading(true)
                 }
 
@@ -482,7 +501,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     if (request.isForMainFrame) menu.setLoading(false)
                 }
 
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    video.pageReady()
+                }
+
                 override fun onPageFinished(view: WebView, url: String) {
+                    video.pageReady()
                     if (view.url == url || view.progress == 100) menu.setLoading(false)
                 }
 
@@ -500,14 +524,13 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 })
                 android.widget.Toast.makeText(host, "开始下载，轻触悬浮按钮查看进度", android.widget.Toast.LENGTH_SHORT).show()
             }
-            val frame = android.widget.FrameLayout(host)
-            frame.addView(web)
             browserMenu = menu
-            menu.attach(addFloatingExit(frame, dialog, "浏览器操作", true))
+            menu.attach(control)
             dialog.setContentView(frame)
             dialog.setOnDismissListener {
                 if (browserMenu === menu) browserMenu = null
                 menu.close()
+                video.onHideCustomView()
                 frame.removeView(web)
                 web.stopLoading()
                 web.destroy()
