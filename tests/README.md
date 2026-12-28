@@ -25,9 +25,20 @@ if ($result.ExitCode) { throw "安装页测试失败，退出码 $($result.ExitC
 
 真机使用 Windows EXE 安装包，分别同意和取消管理员授权。同意时仅启动一个管理员实例，取消时保留安装并提示启动未成功。再次从桌面快捷方式启动应使用普通权限。
 
+## Android 单元测试
+
+Tauri 首次生成 Android 的 Gradle 设置后，在 `src-tauri/gen/android` 中运行以下命令。首次运行需要联网，Gradle 会缓存测试依赖并校验 Robolectric 使用的 Android 14 SDK。第二条命令清理插件构建目录后离线复跑，覆盖传输服务、键鼠控制和更新包校验。
+
+```sh
+bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest
+bash gradlew --offline :tauri-plugin-autobackup-permissions:clean :tauri-plugin-autobackup-permissions:testDebugUnitTest
+```
+
+升级 Robolectric 或调整 `TransferTest` 的 API 级别时，请同步核对 `crates/mobile-permissions/android/build.gradle.kts` 中的 `android-all-instrumented` 版本和 Maven Central 发布的 SHA-512。
+
 ## 键鼠回归
 
-行为参考 [TwinDesk f8eb782](https://github.com/InukaAsith/TwinDesk/tree/f8eb78214ff691fc3c5306b96bd1f0857992d2ca)。先运行上面的前端、局域网和应用层测试。Tauri 首次生成 Android 的 Gradle 设置后，在 `src-tauri/gen/android` 中运行 `bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest`。
+行为参考 [TwinDesk f8eb782](https://github.com/InukaAsith/TwinDesk/tree/f8eb78214ff691fc3c5306b96bd1f0857992d2ca)。先运行上面的前端、局域网、应用层和 Android 单元测试。
 
 | 参考行为 | 自动测试 |
 | --- | --- |
