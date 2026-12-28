@@ -7,6 +7,10 @@ mod motion;
 mod quartz;
 #[cfg(any(target_os = "macos", test))]
 mod stream;
+#[cfg(any(windows, test))]
+mod touchpad;
+#[cfg(windows)]
+mod windows;
 use crate::{
     cast::{cipher, open, seal},
     lan_sharing::shared,
@@ -350,9 +354,12 @@ pub struct Sample {
     displays: Vec<[f64; 5]>,
     #[cfg(target_os = "macos")]
     background: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<u32>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swipe: Option<gesture::Gesture>,
     #[cfg(target_os = "macos")]
     #[serde(rename = "gestureTap", skip_serializing_if = "Option::is_none")]
     gesture_tap: Option<bool>,
@@ -513,6 +520,48 @@ pub async fn mouse_position(
     let mut sample = Sample::default();
     #[cfg(not(target_os = "macos"))]
     let _ = (session, keyboard, delay);
+    #[cfg(windows)]
+    {
+        if mode == "touchpad" && keyboard == Some(true) && focused(&window)? {
+            let owner = window.hwnd().map_err(fail)?.0 as usize;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window
+                .run_on_main_thread(move || {
+                    let _ = tx.send(windows::start(owner));
+                })
+                .map_err(fail)?;
+            if let Ok(Some(id)) = rx.await {
+                sample.session = Some(id);
+                // Release the raw input subscription even if the view disappears.
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(LEASE).await;
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        if window
+                            .run_on_main_thread(move || {
+                                let _ = tx.send(windows::release(id, true));
+                            })
+                            .is_err()
+                            || rx.await != Ok(false)
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            return Ok(sample);
+        }
+        if let Some(id) = session
+            && mode == "release"
+        {
+            window
+                .run_on_main_thread(move || {
+                    windows::release(id, false);
+                })
+                .map_err(fail)?;
+            return Ok(sample);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         // Hidden WKWebViews throttle JS timers. Pace the next sample natively.
@@ -594,6 +643,10 @@ pub async fn mouse_position(
         return Err("窗口已失去焦点".into());
     }
     if mode == "move" {
+        #[cfg(windows)]
+        if let Some(id) = session {
+            sample.swipe = windows::take(id);
+        }
         let cursor_pos = cursor(&window)?;
         let (delta, recenter) = slot
             .as_mut()
@@ -757,6 +810,111 @@ mod tests {
             .bounded()
             .is_none()
         );
+    }
+
+    #[test]
+    fn mac_swipe_direction_and_shortcuts_match_across_system_versions() {
+        use enigo::Key;
+        use gesture::{Gesture, Phase, Swipe, dock_frame};
+        for (modern, motion, offset, action, key) in [
+            (false, 2, -0.5, Swipe::Overview, Key::UpArrow),
+            (true, 2, 0.5, Swipe::Overview, Key::UpArrow),
+            (true, 2, -0.5, Swipe::AppWindows, Key::DownArrow),
+            (true, 1, -0.5, Swipe::SpaceLeft, Key::LeftArrow),
+            (true, 1, 0.5, Swipe::SpaceRight, Key::RightArrow),
+        ] {
+            let Gesture::Dock {
+                progress, velocity, ..
+            } = dock_frame(Phase::End, motion, offset, offset * 2., modern)
+            else {
+                unreachable!()
+            };
+            assert_eq!(Swipe::dock(motion, progress), Some(action));
+            assert_eq!(velocity, progress * 2.);
+            let mut device = MockMouse::default();
+            action.perform(&mut device, true);
+            assert_eq!(
+                device.keys,
+                [
+                    (Key::Control, Direction::Press),
+                    (key, Direction::Click),
+                    (Key::Control, Direction::Release),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn precision_swipes_only_send_bounded_actions_with_keyboard_consent() {
+        use enigo::Key;
+        let mut device = MockMouse::default();
+        let mut player = gesture::Playback::default();
+        for (action, expected) in [
+            ("spaceRight", Key::RightArrow),
+            ("spaceLeft", Key::LeftArrow),
+            ("nextApp", Key::Tab),
+            ("previousApp", Key::Tab),
+        ] {
+            let swipe: gesture::Gesture = serde_json::from_value(serde_json::json!({
+                "kind":"swipe", "action":action
+            }))
+            .unwrap();
+            player.apply(&mut device, swipe, false);
+            assert!(device.keys.is_empty());
+            player.apply(&mut device, swipe, true);
+            assert!(
+                device.keys.contains(&(expected, Direction::Click)),
+                "{action}"
+            );
+            device.keys.clear();
+        }
+        let invalid = serde_json::from_str(r#"{"kind":"swipe","action":"arbitrary"}"#).unwrap();
+        player.apply(&mut device, invalid, true);
+        assert!(device.keys.is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn dock_end_without_progress_uses_last_change_once_and_honors_cancel() {
+        use gesture::{Gesture, Phase::*};
+        let mut mouse = MockMouse::default();
+        let mut player = gesture::Playback::default();
+        let dock = |phase, progress| Gesture::Dock {
+            phase,
+            motion: 2,
+            progress,
+            velocity: 0.,
+        };
+        for g in [
+            dock(Begin, 0.),
+            dock(Change, -0.6),
+            dock(End, 0.),
+            dock(End, 0.),
+        ] {
+            player.apply(&mut mouse, g, true);
+        }
+        assert_eq!(
+            mouse.keys,
+            [
+                (enigo::Key::Meta, Direction::Press),
+                (enigo::Key::Tab, Direction::Click),
+                (enigo::Key::Meta, Direction::Release),
+            ]
+        );
+        mouse.keys.clear();
+        for g in [
+            dock(Begin, 0.),
+            dock(Change, -0.6),
+            dock(Change, 0.),
+            dock(End, 0.),
+            dock(Begin, 0.),
+            dock(Change, 0.5),
+            dock(Cancel, 0.),
+            dock(End, 0.),
+        ] {
+            player.apply(&mut mouse, g, true);
+        }
+        assert!(mouse.keys.is_empty());
     }
 
     #[cfg(not(target_os = "macos"))]

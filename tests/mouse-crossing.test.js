@@ -643,6 +643,55 @@ it("switches an armed sender to the keyboard endpoint and preserves physical cli
     ["a"," ","F5","ArrowUp"].map(key=>({key,physical:true})));
 });
 
+it.each([true,false])("Windows touchpad swipes follow the negotiated keyboard grant (%s)", async grant => {
+  view.unmount();
+  invoke.mockResolvedValueOnce("windows");
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  await view.findAll("input")[1].setValue(true);
+  const normal = invoke.getMockImplementation();
+  const swipe = {kind:"swipe",action:"spaceRight"};
+  invoke.mockImplementation((cmd, args) => {
+    if (cmd === "mouse_send" && args.keyboard && !grant) return Promise.resolve(null);
+    if (cmd === "mouse_position" && args.mode === "touchpad") return Promise.resolve({session:82});
+    if (cmd === "mouse_position" && args.mode === "move") return Promise.resolve({...delta, swipe});
+    return normal(cmd,args);
+  });
+  await enter();
+  await tick(12);
+  const pad = calls("mouse_position").filter(a => a.mode === "touchpad");
+  expect(pad.length).toBe(grant ? 1 : 0);
+  const swipes = () => calls("mouse_send").filter(a => a.packet?.gesture);
+  expect(swipes()).toHaveLength(grant ? 1 : 0);
+  if (grant) {
+    expect(swipes()[0]).toMatchObject({keyboard:true, packet:{gesture:swipe}});
+    expect(calls("mouse_position").at(-1)).toMatchObject({mode:"move",session:82});
+  }
+  delta.x = -100;
+  await tick(12);
+  expect(swipes()).toHaveLength(grant ? 1 : 0);
+  if (grant) expect(calls("mouse_position")).toContainEqual({mode:"release",target:null,session:82});
+});
+
+it("drops a late Windows touchpad subscription on Escape without sending a swipe", async () => {
+  view.unmount();
+  invoke.mockResolvedValueOnce("windows");
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  await view.findAll("input")[1].setValue(true);
+  const pending = Promise.withResolvers();
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation((cmd,args) => args?.mode === "touchpad" ? pending.promise : normal(cmd,args));
+  await enter();
+  expect(calls("mouse_position").at(-1).mode).toBe("touchpad");
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  pending.resolve({session:91});
+  await flushPromises();
+  expect(calls("mouse_position").at(-1)).toMatchObject({mode:"release",session:91});
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(calls("mouse_send").some(a => a.packet?.gesture)).toBe(false);
+});
+
 it("forwards Windows Ctrl chords reported as Process but never sends IME preedit", async () => {
   view.unmount();
   invoke.mockResolvedValueOnce("windows");

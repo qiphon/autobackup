@@ -279,15 +279,20 @@ let crossingTrace: ReturnType<typeof beginTrace> | undefined;
 const background = ref(false);
 const gestureTapUnavailable = ref(false);
 let nativeSession: number | undefined;
+let padSession: number | undefined;
+type Swipe = {kind:"swipe"; action:"nextApp" | "previousApp" | "spaceLeft" | "spaceRight" | "overview" | "desktop"};
 type ControlSample = Sample & {
   background?: boolean;
   session?: number;
   gestureTap?: boolean;
+  swipe?: Swipe;
 };
 function releaseInput(session: number) {
   void invoke("mouse_position", { mode:"release", target:null, session }).catch(() => {});
 }
 function endCapture() {
+  if (padSession !== undefined) releaseInput(padSession);
+  padSession = undefined;
   if (nativeSession !== undefined) releaseInput(nativeSession);
   nativeSession = undefined;
   background.value = false;
@@ -499,10 +504,11 @@ function arm() {
   const position = (mode: string, target?: number[], delay?: number) =>
     invoke<ControlSample>("mouse_position", { mode, target: target ?? null,
       ...(delay ? { delay } : {}),
-      ...(mode === "capture" ? { keyboard: keyboardActive.value } : {}),
-      ...(nativeSession !== undefined ? { session: nativeSession } : {}) });
+      ...(mode === "capture" || mode === "touchpad" ? { keyboard: keyboardActive.value } : {}),
+      ...(nativeSession !== undefined ? { session: nativeSession } : {}),
+      ...(mode === "move" && padSession !== undefined ? {session:padSession} : {}) });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
-  async function send(gesture?: ReturnType<typeof takeZoom>) {
+  async function send(gesture?: ReturnType<typeof takeZoom> | Swipe) {
     const packet = { x, y, buttons, wheel: Math.trunc(wheel) || 0, horizontal: Math.trunc(horizontal) || 0,
       ...(gesture ? {gesture} : {}),
       ...(keyboardActive.value && strokes.length && !changes.length ? {stroke:strokes.shift()} : {}) };
@@ -514,8 +520,7 @@ function arm() {
     lastSent = performance.now();
   }
   function returned() {
-    nativeSession = undefined;
-    background.value = false;
+    endCapture();
     entryBlurred = false;
     record("cross_screen", "ok", { step: "return" });
     strokes.length = 0;
@@ -602,7 +607,19 @@ function arm() {
             if (id !== generation) return releaseInput(session);
             nativeSession = session;
             gestureTapUnavailable.value = gestureTap === false;
-          } else if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          } else {
+            if (platform.value === "windows" && keyboardActive.value) {
+              // Only subscribe after an authenticated entry. Missing precision
+              // touchpad support must not prevent normal mouse/keyboard use.
+              const pad = await position("touchpad").catch(() => undefined);
+              if (id !== generation) {
+                if (pad?.session !== undefined) releaseInput(pad.session);
+                return;
+              }
+              padSession = pad?.session;
+            }
+            if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          }
           crossingTrace?.("ok", "control");
           crossingTrace = undefined;
           edgeAttempt = false;
@@ -650,7 +667,8 @@ function arm() {
         else overshoot += Math.max(0, outward - remaining);
         const back = overshoot >= (buttons ? 64 : 6) * source[4];
         if (back) strokes.length = 0;
-        const gesture = takeZoom(back);
+        const swipe = !back && keyboardActive.value && padSession !== undefined ? delta.swipe : undefined;
+        const gesture = swipe ?? takeZoom(back);
         const pending = changes.length || strokes.length || Math.trunc(wheel) || Math.trunc(horizontal) || gesture;
         buttons = back ? 0 : changes.shift() ?? buttons;
         // Keep the receiver lease alive while dragging, without driving the
