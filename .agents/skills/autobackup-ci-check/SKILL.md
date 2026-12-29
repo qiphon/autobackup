@@ -5,6 +5,12 @@ description: 完成 qiphon/autobackup 项目改动后自动提交并推送，推
 
 # AutoBackup 自动推送与构建检查
 
+## 版本基线
+
+首个正式版为 `v1.0.0`。后续版本从最近的正式标签递增。分支构建沿用当前开发版本和 Actions 运行编号，例如 `v1.0.1-preview.195`。普通推送无需改动开发版本。
+
+发布正式版时，标签使用 `v` 加 `src-tauri/tauri.conf.json` 的版本号。进入下一轮开发时，优先使用用户指定的版本，未指定时递增补丁版本。同步更新 Tauri 配置、`package.json`、`package-lock.json` 和 `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 中的应用版本，保持已发布标签指向原提交。
+
 ## 完成改动后自动推送
 
 1. 完成代码、测试、文档或配置改动后，检查 `git status` 和差异，运行对应的测试、构建或文档校验。验证失败时先处理问题。用户明确要求不提交或不推送时遵照执行。只读任务和没有待发布改动的任务直接结束。
