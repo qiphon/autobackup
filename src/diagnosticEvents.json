@@ -9,7 +9,7 @@
     "media_backup": "自动备份设置", "select_backup_sources": "选择备份来源", "upload_backup_file": "上传备份",
     "list_file_backups": "查询备份列表", "download_backup_file": "恢复备份文件", "mac_folder_backup": "Mac 文件夹备份",
     "backup_permissions": "备份权限", "tv_startup": "电视启动设置", "restart_as_admin": "管理员重启",
-    "drive_list": "网盘目录", "drive_preview": "获取预览链接",
+    "drive_list": "网盘目录", "drive_text": "网盘文本预览", "drive_preview": "获取预览链接",
     "drive_delete": "删除网盘文件", "drive_download": "网盘下载", "drive_native_video": "系统播放器",
     "check_update": "检查更新", "install_update": "启动更新", "reset_update": "重置更新", "finish_update": "校验与安装",
     "lan_resume": "恢复局域网共享", "lan_sharing_start": "启动局域网共享", "lan_sharing_stop": "关闭局域网共享",

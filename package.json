@@ -15,6 +15,7 @@
     "@aimessoft/liberika-web": "0.3.9",
     "@lucide/vue": "^1.89.0",
     "@tauri-apps/api": "^2.13.0",
+    "hls.js": "1.7.5",
     "qrcode.vue": "3.6.0",
     "vue": "^3.5.13"
   },

@@ -1,5 +1,6 @@
 //! Per-preview loopback endpoint. WebViews can seek using ordinary HTTP without
 //! receiving a Baidu credential or buffering a whole response in the IPC layer.
+mod hls;
 use super::{DriveSource, permitted};
 use axum::body::Bytes;
 use axum::{
@@ -10,6 +11,7 @@ use axum::{
     routing::get,
 };
 use futures_util::stream;
+pub use hls::Quality;
 use std::{
     collections::BTreeMap,
     io,
@@ -61,13 +63,36 @@ impl Playback {
     }
 
     pub async fn start(source: &DriveSource, mime: &'static str, ticket: &str) -> io::Result<Self> {
+        Self::start_inner(source, mime, ticket, None).await
+    }
+
+    pub async fn transcoded(
+        source: &DriveSource,
+        ticket: &str,
+        token: &str,
+        quality: Quality,
+    ) -> io::Result<Self> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Self::start_inner(source, "video/mp2t", ticket, Some((token, quality))),
+        )
+        .await
+        .map_err(|_| io::Error::other("streaming unavailable"))?
+    }
+
+    async fn start_inner(
+        source: &DriveSource,
+        mime: &'static str,
+        ticket: &str,
+        quality: Option<(&str, Quality)>,
+    ) -> io::Result<Self> {
         if ticket.len() < 32 || !ticket.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(io::Error::other("invalid ticket"));
         }
         let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
         let authority = socket.local_addr()?.to_string();
         let path = format!("/{ticket}");
-        let url = format!("http://{authority}{path}");
+        let mut url = format!("http://{authority}{path}");
         let (lifetime, mut closed) = watch::channel(());
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -88,9 +113,16 @@ impl Playback {
             client,
             closed: closed.clone(),
         };
-        let router = Router::new()
-            .route(&path, get(serve))
-            .with_state(video.clone());
+        let router = if let Some((token, quality)) = quality {
+            url.push_str("/index.m3u8");
+            hls::router(video.clone(), ticket, token, source.path(), quality)
+                .await
+                .ok_or_else(|| io::Error::other("streaming unavailable"))?
+        } else {
+            Router::new()
+                .route(&path, get(serve))
+                .with_state(video.clone())
+        };
         tokio::spawn(async move {
             let _ = axum::serve(socket, router)
                 .with_graceful_shutdown(async move {
@@ -658,20 +690,16 @@ impl Reader {
     }
 }
 
-async fn serve(
-    State(video): State<Video>,
-    method: Method,
-    headers: HeaderMap,
-) -> Result<Response<Body>, StatusCode> {
+fn response_builder(
+    video: &Video,
+    headers: &HeaderMap,
+) -> Result<axum::http::response::Builder, StatusCode> {
     if headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(video.authority.as_str())
         || video.closed.has_changed().is_err()
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    let size = video.size;
     let mut builder = Response::builder()
-        .header(header::CONTENT_TYPE, video.mime)
-        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff");
     // The bundled player reads ranges in a Web Worker. Keep the ticket private
@@ -692,6 +720,18 @@ async fn serve(
             .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range")
             .header(header::VARY, "Origin");
     }
+    Ok(builder)
+}
+
+async fn serve(
+    State(video): State<Video>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response<Body>, StatusCode> {
+    let size = video.size;
+    let mut builder = response_builder(&video, &headers)?
+        .header(header::CONTENT_TYPE, video.mime)
+        .header(header::ACCEPT_RANGES, "bytes");
     let (start, end) = if let Some(raw) = headers.get(header::RANGE) {
         let Some((a, b)) = raw.to_str().ok().and_then(|v| range(v, size)) else {
             return Ok(builder

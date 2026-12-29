@@ -169,6 +169,7 @@ pub fn run() {
             mac_folder::mac_folder_backup,
             drive::drive_list,
             drive::drive_thumbnail,
+            drive::drive_text,
             drive::drive_delete,
             drive::drive_download,
             drive::drive_preview,

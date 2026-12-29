@@ -766,11 +766,12 @@ fn drive_root_keeps_folders_and_original_names() {
             ("limit", "100"),
             ("order", "time"),
             ("desc", "1"),
+            ("web", "web"),
         ]))
         .with_body(
             r#"{"errno":0,"list":[
             {"fs_id":9007199254740993,"size":0,"path":"/旅行","isdir":1},
-            {"fs_id":2,"size":12,"path":"/普通.mp4","isdir":0},
+            {"fs_id":2,"size":12,"path":"/普通.mp4","isdir":0,"thumbs":{"url1":"https://thumbnail0.baidupcs.com/thumbnail?signature=private"}},
             {"fs_id":3,"size":1,"path":"/旅行/a","isdir":0},
             {"fs_id":4,"size":0,"path":"/..","isdir":1}
         ]}"#,
@@ -781,6 +782,8 @@ fn drive_root_keeps_folders_and_original_names() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].id, "9007199254740993");
     assert!(items[0].folder);
+    assert!(items[1].thumbnail.is_some());
+    assert!(!serde_json::to_string(&items).unwrap().contains("private"));
     assert_eq!(items[1].name, "普通.mp4");
     list.assert();
     for bad in ["", "rel", "/a/", "/a/../b", "//b"] {

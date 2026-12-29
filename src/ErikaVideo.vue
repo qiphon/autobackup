@@ -13,6 +13,7 @@ const firstFrame = ref(false);
 const phase = ref("正在初始化 liberika…");
 const duration = ref(0);
 const time = ref(props.start);
+defineExpose({ currentTime: time });
 const scrubbing = ref<number>();
 let player: Player | undefined;
 let stopped = false;

@@ -2,7 +2,10 @@
 mod directory;
 pub use directory::backup_directory;
 mod download;
-pub use download::{DriveItem, DriveSource, playback::Playback};
+pub use download::{
+    DriveItem, DriveSource, Thumbnail,
+    playback::{Playback, Quality},
+};
 pub mod loopback;
 mod oauth;
 mod ranges;

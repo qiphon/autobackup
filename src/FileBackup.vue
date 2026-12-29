@@ -3,6 +3,7 @@ import { CloudDownload, CloudUpload, RefreshCw, Folder, FileText } from "@lucide
 import FeaturePanel from "./FeaturePanel.vue";
 import Drive from "./Drive.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
+import { previewKind } from "./drivePreview";
 import { isPhoto } from "./photo";
 import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
@@ -115,7 +116,7 @@ function kind(name: string) {
   if (/\.(jpg|jpeg|png|gif|webp|heic|heif|avif|bmp|dng|tiff?)$/i.test(name)) return "图片";
   if (/\.(mp4|mov|m4v|3gp|avi|mkv|webm|flv|wmv|mpeg)$/i.test(name)) return "视频";
   if (/\.(mp3|aac|wav|flac|ogg|m4a)$/i.test(name)) return "音频";
-  if (/\.(pdf|docx?|xlsx?|pptx?|txt|md|csv)$/i.test(name)) return "文档";
+  if (previewKind(name) === "text" || /\.(pdf|docx?|xlsx?|pptx?)$/i.test(name)) return "文档";
   return "其他";
 }
 const visibleFiles = computed(() => category.value ? files.value.filter(f => kind(f.name) === category.value) : files.value);
@@ -471,7 +472,7 @@ function download(file: Backup) {
             </div>
             <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
               :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
-            <button v-if="isPhoto(file.name)" type="button" class="secondary" :disabled="!!active"
+            <button v-if="previewKind(file.name) !== 'file'" type="button" class="secondary" :disabled="!!active"
               :aria-label="`预览 ${file.name}`" @click="gallery = {directory:'/apps/' + folder.trim(), files:visibleFiles, id:file.id}">预览</button>
           </li>
         </ul>

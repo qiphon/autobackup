@@ -1,7 +1,7 @@
 pub mod playback;
 use crate::{BaiduClient, Error, decode, endpoint, netdisk_response, send};
 use serde::Deserialize;
-use std::io::Write;
+use std::{io::Write, time::Duration};
 use url::Url;
 
 #[derive(Deserialize)]
@@ -15,6 +15,8 @@ struct Entry {
     path: String,
     size: u64,
     isdir: u8,
+    #[serde(default)]
+    thumbs: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -48,8 +50,15 @@ fn thumbnail_url(item: &serde_json::Value, directory: &str, id: u64) -> Option<U
     {
         return None;
     }
-    ["url1", "url2", "url3", "url0"].iter().find_map(|key| {
-        let mut url = Url::parse(item["thumbs"][*key].as_str()?).ok()?;
+    signed_thumbnail(&item["thumbs"])
+}
+
+// An opaque, validated URL. Never serialized to the WebView.
+pub struct Thumbnail(Url);
+
+fn signed_thumbnail(thumbs: &serde_json::Value) -> Option<Url> {
+    ["url2", "url3", "url1", "url0"].iter().find_map(|key| {
+        let mut url = Url::parse(thumbs[*key].as_str()?).ok()?;
         if url.scheme() == "http" {
             url.set_scheme("https").ok()?;
         }
@@ -70,7 +79,7 @@ impl BaiduClient {
         directory: &str,
         offset: usize,
     ) -> Result<(Vec<crate::RemoteFile>, bool), Error> {
-        let (items, more) = self.list_drive(token, directory, offset)?;
+        let (items, more) = self.list_page(token, directory, offset, false)?;
         Ok((
             items
                 .into_iter()
@@ -91,24 +100,35 @@ impl BaiduClient {
         directory: &str,
         offset: usize,
     ) -> Result<(Vec<DriveItem>, bool), Error> {
+        self.list_page(token, directory, offset, true)
+    }
+
+    fn list_page(
+        &self,
+        token: &str,
+        directory: &str,
+        offset: usize,
+        thumbnails: bool,
+    ) -> Result<(Vec<DriveItem>, bool), Error> {
         validate_directory(directory)?;
-        let result: FileList<Entry> = decode(
-            netdisk_response(
-                self.http
-                    .get(endpoint(&self.netdisk, "/rest/2.0/xpan/file")?)
-                    .query(&[
-                        ("method", "list"),
-                        ("access_token", token),
-                        ("dir", directory),
-                        ("start", &offset.to_string()),
-                        ("limit", "100"),
-                        ("order", "time"),
-                        ("desc", "1"),
-                    ]),
-                "list",
-            )?,
-            "list",
-        )?;
+        let request = self
+            .http
+            .get(endpoint(&self.netdisk, "/rest/2.0/xpan/file")?)
+            .query(&[
+                ("method", "list"),
+                ("access_token", token),
+                ("dir", directory),
+                ("start", &offset.to_string()),
+                ("limit", "100"),
+                ("order", "time"),
+                ("desc", "1"),
+            ]);
+        let request = if thumbnails {
+            request.query(&[("web", "web")])
+        } else {
+            request
+        };
+        let result: FileList<Entry> = decode(netdisk_response(request, "list")?, "list")?;
         let has_more = result.list.len() == 100;
         let items = result
             .list
@@ -121,6 +141,11 @@ impl BaiduClient {
                 path: file.path,
                 size: file.size,
                 folder: file.isdir != 0,
+                thumbnail: if file.isdir == 0 {
+                    signed_thumbnail(&file.thumbs).map(Thumbnail)
+                } else {
+                    None
+                },
             })
             .collect();
         Ok((items, has_more))
@@ -199,8 +224,6 @@ impl BaiduClient {
     }
 
     pub fn thumbnail(&self, token: &str, directory: &str, id: u64) -> Result<Vec<u8>, Error> {
-        use std::io::Read;
-        const LIMIT: u64 = 512 * 1024;
         let timeout = std::time::Duration::from_secs(12);
         validate_directory(directory)?;
         let metadata = netdisk_response(
@@ -215,8 +238,15 @@ impl BaiduClient {
                 ]),
             "filemetas",
         )?;
-        let mut url = thumbnail_url(&metadata["list"][0], directory, id)
+        let url = thumbnail_url(&metadata["list"][0], directory, id)
             .ok_or(Error::Protocol("missing thumbnail"))?;
+        self.fetch_thumbnail(Thumbnail(url))
+    }
+
+    pub fn fetch_thumbnail(&self, Thumbnail(mut url): Thumbnail) -> Result<Vec<u8>, Error> {
+        use std::io::Read;
+        const LIMIT: u64 = 512 * 1024;
+        let timeout = std::time::Duration::from_secs(12);
         // Only follow the signed thumbnail URL. Never give the WebView a token or fetch the original.
         for _ in 0..4 {
             let response = send(
@@ -294,13 +324,14 @@ impl BaiduClient {
         &self,
         source: &DriveSource,
         range: Option<(u64, u64)>,
+        timeout: Duration,
     ) -> Result<(Url, reqwest::blocking::Response), Error> {
         let mut link = source.link.clone();
         for _ in 0..6 {
             let request = self
                 .http
                 .get(link.clone())
-                .timeout(std::time::Duration::from_secs(3600))
+                .timeout(timeout)
                 .header("User-Agent", "pan.baidu.com");
             let response = send(if let Some((start, end)) = range {
                 request.header("Range", format!("bytes={start}-{end}"))
@@ -325,6 +356,42 @@ impl BaiduClient {
         Err(Error::Protocol("too many download redirects"))
     }
 
+    /// One byte beyond the display limit tells the decoder whether a final
+    /// partial character should be discarded. Never buffer a whole large log,
+    /// even on CDNs that return 200 and ignore Range.
+    pub fn text_prefix(&self, source: &DriveSource) -> Result<Vec<u8>, Error> {
+        use std::io::Read;
+        let size = source.size();
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let count = size.min(1024 * 1024 + 1);
+        let (_, response) = self.open_source(
+            source,
+            (count < size).then_some((0, count - 1)),
+            Duration::from_secs(25),
+        )?;
+        if response.status().as_u16() == 206 {
+            let expected = format!("bytes 0-{}/{size}", count - 1);
+            if response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                != Some(expected.as_str())
+            {
+                return Err(Error::Protocol("text range"));
+            }
+        } else if response.status().as_u16() != 200 {
+            return Err(Error::Protocol("text response"));
+        }
+        let mut bytes = Vec::new();
+        response.take(count).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != count {
+            return Err(Error::Protocol("text length"));
+        }
+        Ok(bytes)
+    }
+
     pub fn media_bytes(
         &self,
         source: &DriveSource,
@@ -337,7 +404,11 @@ impl BaiduClient {
             return Err(Error::InvalidInput("media range"));
         }
         let partial = start != 0 || end + 1 != size;
-        let (_, response) = self.open_source(source, partial.then_some((start, end)))?;
+        let (_, response) = self.open_source(
+            source,
+            partial.then_some((start, end)),
+            Duration::from_secs(3600),
+        )?;
         if partial || response.status().as_u16() == 206 {
             let expected = format!("bytes {start}-{end}/{size}");
             if response.status().as_u16() != 206
@@ -366,7 +437,7 @@ impl BaiduClient {
         output: &mut impl Write,
     ) -> Result<String, Error> {
         let source = self.drive_source(token, directory, id)?;
-        let (link, response) = self.open_source(&source, None)?;
+        let (link, response) = self.open_source(&source, None, Duration::from_secs(3600))?;
         let entry = source.entry;
         let tag = response
             .headers()
@@ -427,6 +498,8 @@ pub struct DriveItem {
     pub id: String,
     pub name: String,
     pub folder: bool,
+    #[serde(skip)]
+    pub thumbnail: Option<Thumbnail>,
     pub size: u64,
     #[serde(skip)]
     fs_id: u64,
@@ -576,6 +649,39 @@ mod tests {
             post.assert();
             meta.remove();
             post.remove();
+        }
+    }
+
+    #[test]
+    fn text_reads_only_a_prefix_even_when_the_cdn_ignores_range() {
+        let mut server = mockito::Server::new();
+        let source = DriveSource {
+            entry: Metadata {
+                fs_id: 1,
+                path: "/test.log".into(),
+                size: 2 * 1024 * 1024,
+                dlink: String::new(),
+                md5: None,
+            },
+            link: Url::parse(&format!("{}/log", server.url())).unwrap(),
+        };
+        let client = BaiduClient::new().unwrap();
+        for (status, start) in [(200, 0), (206, 0), (206, 1)] {
+            let response = server
+                .mock("GET", "/log")
+                .match_header("range", "bytes=0-1048576")
+                .with_status(status)
+                .with_header("content-range", &format!("bytes {start}-1048576/2097152"))
+                .with_body(vec![b'x'; if status == 200 { 2097152 } else { 1048577 }])
+                .create();
+            let result = client.text_prefix(&source);
+            if start == 0 {
+                assert_eq!(result.unwrap().len(), 1048577);
+            } else {
+                assert!(result.is_err());
+            }
+            response.assert();
+            server.reset();
         }
     }
 

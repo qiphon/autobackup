@@ -1,5 +1,7 @@
 use crate::baidu_auth::AuthSession;
-use baidu_netdisk::{BaiduClient, DriveItem, DriveSource, Error, Playback};
+use baidu_netdisk::{
+    BaiduClient, DriveItem, DriveSource, Error, Playback, Quality, Thumbnail, Tokens,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{
     AppHandle, Manager, State,
@@ -28,37 +30,123 @@ pub struct Page {
 #[tauri::command]
 pub async fn drive_list(
     app: AppHandle,
+    preview: State<'_, Preview>,
     auth: State<'_, AuthSession>,
     directory: String,
     offset: usize,
 ) -> Result<Page, String> {
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let session = Arc::downgrade(&tokens);
+    let (mut items, more, directory) = tauri::async_runtime::spawn_blocking(move || {
         let (items, more) =
             browse_client()?.list_drive(&tokens.access_token, &directory, offset)?;
-        Ok::<_, Error>(Page { items, more })
+        Ok::<_, Error>((items, more, directory))
     })
     .await
     .map_err(|_| "读取任务中断")?
-    .map_err(|e| format!("无法读取目录，请检查网盘授权及应用的文件列表权限（{e}）。"))
+    .map_err(|e| format!("无法读取目录，请检查网盘授权及应用的文件列表权限（{e}）。"))?;
+    // Use the last page's thumbnail hints once, scoped to this authorization
+    // and folder. Missing/expired hints take the usual filemetas path.
+    let hints = items
+        .iter_mut()
+        .filter_map(|item| Some((item.id.clone(), item.thumbnail.take()?)))
+        .collect();
+    *preview.thumbnails.lock().unwrap() = Some(ThumbnailPage {
+        session,
+        directory,
+        hints,
+        loaded: std::time::Instant::now(),
+    });
+    Ok(Page { items, more })
+}
+
+struct ThumbnailPage {
+    session: std::sync::Weak<Tokens>,
+    directory: String,
+    loaded: std::time::Instant,
+    hints: std::collections::HashMap<String, Thumbnail>,
 }
 
 #[tauri::command]
 pub async fn drive_thumbnail(
     app: AppHandle,
+    preview: State<'_, Preview>,
     auth: State<'_, AuthSession>,
     directory: String,
     id: String,
 ) -> Result<tauri::ipc::Response, String> {
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    let hint = preview
+        .thumbnails
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|page| {
+            page.directory == directory
+                && page.loaded.elapsed().as_secs() < 120
+                && page.session.ptr_eq(&Arc::downgrade(&tokens))
+        })
+        .and_then(|page| page.hints.remove(&id.to_string()));
     tauri::async_runtime::spawn_blocking(move || {
-        browse_client()?.thumbnail(&tokens.access_token, &directory, id)
+        let client = browse_client()?;
+        if let Some(hint) = hint
+            && let Ok(data) = client.fetch_thumbnail(hint)
+        {
+            return Ok(data);
+        }
+        client.thumbnail(&tokens.access_token, &directory, id)
     })
     .await
     .map_err(|_| "读取缩略图中断")?
     .map(tauri::ipc::Response::new)
     .map_err(|_| "缩略图暂不可用".to_owned())
+}
+
+fn text_file(path: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Formats {
+        names: Vec<String>,
+        extensions: Vec<String>,
+    }
+    static FORMATS: std::sync::LazyLock<Formats> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../src/textFormats.json"))
+            .expect("bundled text formats")
+    });
+    let name = crate::file_backup::display_name(path)
+        .trim_end()
+        .to_ascii_lowercase();
+    FORMATS.names.contains(&name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| FORMATS.extensions.iter().any(|s| s == ext))
+}
+
+#[tauri::command]
+pub async fn drive_text(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    auth: State<'_, AuthSession>,
+    directory: String,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可预览文本。".into());
+    }
+    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
+    let (tokens, _) = auth.config_backup_credentials(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = browse_client()?;
+        let source = client.drive_source(&tokens.access_token, &directory, id)?;
+        if !text_file(source.path()) {
+            return Err(Error::InvalidInput("text type"));
+        }
+        client.text_prefix(&source)
+    })
+    .await
+    .map_err(|_| "文本读取中断")?
+    .map(tauri::ipc::Response::new)
+    .map_err(|_| "无法读取文本，请刷新目录或下载原文件。".to_owned())
 }
 
 #[tauri::command]
@@ -158,11 +246,13 @@ pub enum PreviewLocation {
         ticket: String,
         url: String,
         native_video: bool,
+        hls: bool,
     },
 }
 
 #[derive(Default)]
 pub struct Preview {
+    thumbnails: Mutex<Option<ThumbnailPage>>,
     active: Mutex<Option<Arc<Media>>>,
     latest: Mutex<String>,
 }
@@ -203,6 +293,7 @@ pub async fn drive_preview(
     app: AppHandle,
     webview: tauri::Webview,
     progress: Option<tauri::ipc::JavaScriptChannelId>,
+    quality: Option<Quality>,
     auth: State<'_, AuthSession>,
     preview: State<'_, Preview>,
     directory: String,
@@ -212,10 +303,12 @@ pub async fn drive_preview(
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let ticket = Uuid::new_v4().to_string();
     *preview.latest.lock().unwrap() = ticket.clone();
-    let source = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+    let (source, tokens) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         let (tokens, _) = auth.config_backup_credentials(&app).await?;
         tauri::async_runtime::spawn_blocking(move || {
-            browse_client()?.drive_source(&tokens.access_token, &directory, id)
+            browse_client()?
+                .drive_source(&tokens.access_token, &directory, id)
+                .map(|source| (source, tokens))
         })
         .await
         .map_err(|_| "预览中断")?
@@ -227,10 +320,22 @@ pub async fn drive_preview(
     if source.size() == 0 || (mime.starts_with("image/") && source.size() > 32 * 1024 * 1024) {
         return Err("空文件或图片超过 32 MiB，请下载后查看。".into());
     }
-    let playback = match Playback::start(&source, mime, &ticket).await {
-        Ok(stream) => Some(stream),
-        Err(_) if mime.starts_with("image/") => None,
-        Err(_) => return Err("无法启动本机媒体流。".into()),
+    let reduced = if let Some(quality) = quality.filter(|_| mime.starts_with("video/")) {
+        Playback::transcoded(&source, &ticket, &tokens.access_token, quality)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let hls = reduced.is_some();
+    let playback = if hls {
+        reduced
+    } else {
+        match Playback::start(&source, mime, &ticket).await {
+            Ok(stream) => Some(stream),
+            Err(_) if mime.starts_with("image/") => None,
+            Err(_) => return Err("无法启动本机媒体流。".into()),
+        }
     };
     let media = Arc::new(Media {
         playback,
@@ -247,6 +352,7 @@ pub async fn drive_preview(
         Some(stream) => {
             // Register before the player can probe the first range.
             if mime.starts_with("video/")
+                && quality.is_none()
                 && let Some(progress) = progress
             {
                 cache_video(&app, stream, progress);
@@ -254,7 +360,8 @@ pub async fn drive_preview(
             PreviewLocation::Stream {
                 ticket: media.ticket.clone(),
                 url: stream.url().to_owned(),
-                native_video: cfg!(target_os = "android") && mime.starts_with("video/"),
+                native_video: !hls && cfg!(target_os = "android") && mime.starts_with("video/"),
+                hls,
             }
         }
         None => PreviewLocation::Image(media.ticket.clone()),
@@ -430,6 +537,24 @@ mod tests {
         assert_eq!(media_type("/photos/a.heif"), Some("image/heif"));
         assert_eq!(media_type("/photos/a.TIF"), Some("image/tiff"));
         assert_eq!(media_type("/photos/a.tiff"), Some("image/tiff"));
+    }
+
+    #[test]
+    fn text_preview_checks_the_actual_drive_name() {
+        for name in [
+            "/docs/notes.TXT ",
+            "/a.json",
+            "/a.ts",
+            "/app.vue",
+            "/scripts/Dockerfile",
+            "/.gitignore",
+            "/autobackup-file-28a64e32-b58c-4b52-a14d-f8ee58bbd33e-Makefile",
+        ] {
+            assert!(text_file(name), "{name}");
+        }
+        for name in ["/docs.json/program.exe", "/notes.txt.mp4", "/a.pdf"] {
+            assert!(!text_file(name));
+        }
     }
 
     #[test]
