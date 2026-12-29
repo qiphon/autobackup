@@ -1,5 +1,6 @@
 {
   "commands": {
+    "camera_discover": "搜索局域网摄像头", "camera_open": "打开摄像头", "camera_stop": "停止摄像头预览",
     "baidu_start_device_auth": "百度授权申请", "baidu_open_device_page": "百度授权页", "baidu_reset_auth": "重置百度授权",
     "backup_configuration": "配置备份", "read_cloud_config": "读取云端配置", "local_profile": "本机配置",
     "restore_cloud_name": "恢复局域网用户名", "restore_lan_devices": "恢复设备列表", "cloud_targets": "云盘备份目标",
@@ -32,6 +33,7 @@
     "open_download_folder": "打开下载目录", "bt_tasks": "BT 任务"
   },
   "monitors": {
+    "camera_frame": "读取摄像头画面",
     "baidu_auth_status": "百度授权状态", "baidu_poll_device_auth": "等待百度授权", "profile_history": "配置历史",
     "drive_thumbnail": "图片缩略图", "drive_close": "释放预览资源", "update_info": "读取版本信息", "update_progress": "更新下载",
     "preview_lan_file": "预览待发送文件",

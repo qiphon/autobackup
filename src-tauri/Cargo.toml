@@ -15,6 +15,12 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 librqbit = { version = "=8.1.1", default-features = false, features = ["rust-tls", "disable-upload"] }
 ring = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["now"] }
+futures-util = "0.3"
+http-auth = "0.1"
+retina = "0.4.23"
+socket2 = "0.6"
+roxmltree = "0.21"
 baidu-netdisk = { path = "../crates/baidu-netdisk" }
 backup-storage = { path = "../crates/backup-storage" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

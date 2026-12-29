@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import LanPhoto from "./LanPhoto.vue";
 import { useSentPhotos } from "./lanPhoto";
-import { Network, History, Globe, QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
+import LanCamera from "./LanCamera.vue";
+import { Cctv, Network, History, Globe, QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import InlineDetails from "./InlineDetails.vue";
 import { QrcodeSvg } from "qrcode.vue";
@@ -408,6 +409,11 @@ onUnmounted(() => clearInterval(timer));
         <small v-if="resumeNotice && !snapshot?.enabled" role="status">{{ resumeNotice }}</small>
         <button v-if="waiting && !snapshot?.enabled" type="button" :disabled="busy" @click="cancelStartup">取消自动恢复</button>
       </form>
+    </FeaturePanel>
+
+    <FeaturePanel name="lan-camera" data-lan-section="局域网摄像头" label="局域网摄像头" :icon="Cctv"
+      hint="搜索 ONVIF 设备或播放 RTSP 视频流" collapsed v-slot="{ expanded }">
+      <LanCamera v-if="expanded && visible && !settingsOpen" :local-ip="snapshot?.address?.split(':')[0] || localIp" />
     </FeaturePanel>
 
     <div v-if="snapshot?.invitation" role="alert" class="pairing">

@@ -60,6 +60,7 @@ export function invoke<T>(command: string, args?: InvokeArgs, options?: InvokeOp
   const quiet = owns(catalog.monitors, command) || step === "status" || step === "list";
   const finish = quiet ? undefined : beginTrace(command, step);
   function failed(error: unknown) {
+    if (command === "camera_frame" && error === "播放已停止。") return;
     if (command === "screen_read" && error === "等待对方向本机投屏…") return;
     const reason = reasonFor(error);
     if (finish) finish(reason === "cancel" ? "cancel" : "error", step, reason);

@@ -16,6 +16,7 @@ mod bt_engine;
 mod bt;
 mod config_backup;
 mod cast;
+mod camera;
 #[cfg(desktop)]
 mod pointer;
 #[cfg(desktop)]
@@ -123,6 +124,7 @@ pub fn run() {
         .manage(lan::Transfer::default())
         .manage(input::Input::default())
         .manage(cast::Cast::default())
+        .manage(camera::Preview::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
             windows_admin_status,
@@ -200,6 +202,10 @@ pub fn run() {
             android_lan::cancel_lan_files,
             #[cfg(target_os = "android")]
             android_lan::preview_lan_file,
+            camera::camera_discover,
+            camera::camera_open,
+            camera::camera_frame,
+            camera::camera_stop,
             lan::lan_start,
             lan::lan_stop,
             lan::lan_status,
