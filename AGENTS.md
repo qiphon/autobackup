@@ -1,5 +1,9 @@
 # AutoBackup 仓库协作
 
+## 开发分支
+
+开始开发前，按 [项目 skill 的分支规则](.agents/skills/autobackup-ci-check/SKILL.md#选择开发分支) 同步远端，默认在版本号最高的 `release-X.Y.Z` 分支开发和推送。用户明确指定分支时以用户要求为准。
+
 ## 完成任务与构建检查
 
 每次完成代码、测试、文档或项目配置改动后，按 [自动推送与构建检查](.agents/skills/autobackup-ci-check/SKILL.md) 验证、提交并自动推送到 `qiphon/autobackup` 的目标分支。每次成功更新远端分支（含自动修复）后，在推送完成 10 分钟后检查一次该提交的 GitHub Actions。执行已调度的检查时直接进入「到点检查一次」。用户明确要求仅本地处理时按用户要求执行。

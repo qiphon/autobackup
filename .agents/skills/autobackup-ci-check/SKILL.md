@@ -1,9 +1,16 @@
 ---
 name: autobackup-ci-check
-description: 完成 qiphon/autobackup 项目改动后自动提交并推送，推送完成 10 分钟后检查一次 GitHub Actions。也用于执行已安排的检查和修复编译失败。
+description: 在 qiphon/autobackup 最新 release 分支开发，完成改动后自动提交并推送，推送完成 10 分钟后检查一次 GitHub Actions。也用于执行已安排的检查和修复编译失败。
 ---
 
 # AutoBackup 自动推送与构建检查
+
+## 选择开发分支
+
+1. 开始开发前检查 `git status` 和远端地址，确认 `origin` 指向 `qiphon/autobackup`，执行 `git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'`。保护用户未提交的改动，必要时使用独立工作树。
+2. 默认使用远端版本号最高的 `release-X.Y.Z`。可用 `git for-each-ref --sort=-version:refname --format='%(refname:strip=3)' refs/remotes/origin | grep -E '^release-[0-9]+[.][0-9]+[.][0-9]+$' | head -n 1` 选择。按数字比较，`release-1.0.10` 高于 `release-1.0.9`。忽略标签、预览后缀、提交时间和本地旧分支。
+3. 切换到所选分支并用 `git merge --ff-only origin/<分支>` 同步。若本地不存在，使用 `git switch --track origin/<分支>`。用户明确指定开发分支或新分支基线时遵照执行。创建下一版分支时默认从已同步的最新 release 分支切出，首次建分支时核实最新代码基线。获取远端失败或分支分叉时先解决同步问题，不要默默回退到 `main` 或 `work`。
+4. 已调度的 Actions 检查和对应编译修复始终针对原推送分支和提交，直接按「到点检查一次」执行。
 
 ## 版本基线
 
@@ -15,7 +22,7 @@ description: 完成 qiphon/autobackup 项目改动后自动提交并推送，推
 
 1. 完成代码、测试、文档或配置改动后，检查 `git status` 和差异，运行对应的测试、构建或文档校验。验证失败时先处理问题。用户明确要求不提交或不推送时遵照执行。只读任务和没有待发布改动的任务直接结束。
 2. 只暂存本次任务相关文件，检查暂存差异并执行 `git diff --cached --check`。使用描述改动的提交信息，保留其他本地改动，避免提交凭据和构建产物。已有本次任务的提交时直接推送，禁止空提交。
-3. 核实远端是 `qiphon/autobackup`。优先使用用户指定的目标分支，否则使用当前分支的上游分支。无上游时推送到同名远端分支。确认待推送范围后自动执行 `git push <远端> HEAD:refs/heads/<目标分支>`，首次推送可加 `-u`。不需要另行询问是否推送。若目标不明确、存在无关提交或远端拒绝推送，保留本地提交并说明原因，禁止强推。
+3. 核实远端是 `qiphon/autobackup`，推送到上面选定的同名 release 分支，用户指定其他目标时遵照执行。推送前复核远端分支和待推送范围，自动执行 `git push <远端> HEAD:refs/heads/<目标分支>`，首次推送可加 `-u`。不需要另行询问是否推送。若目标不明确、存在无关提交或远端拒绝推送，保留本地提交并说明原因，禁止强推。
 4. 每次实际更新远端分支后立即进入下节。一次推送包含多个提交时，只检查该次推送的分支头。
 
 ## 推送成功后
