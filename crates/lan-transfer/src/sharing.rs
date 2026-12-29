@@ -147,6 +147,7 @@ fn random_token() -> String {
 }
 
 struct Peer {
+    library: library::Library,
     trust_id: Option<String>,
     upload: Option<outgoing::Pending>,
     // Dropping this specific session wakes viewers even on remote leave or replacement.
@@ -163,6 +164,7 @@ struct Peer {
 
 type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
 
+pub mod library;
 mod outgoing;
 pub mod trust;
 
@@ -323,6 +325,7 @@ impl Sharing {
         peers.insert(
             link.clone(),
             Peer {
+                library: Default::default(),
                 trust_id,
                 upload: None,
                 lifetime: tokio::sync::watch::channel(()).0,

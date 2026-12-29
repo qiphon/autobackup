@@ -203,6 +203,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
             "/{token}/pointer",
             post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
         )
+        .route("/{token}/library", post(sharing::library::serve).layer(DefaultBodyLimit::max(512)))
         .route("/{token}/message", post(sharing::message).layer(DefaultBodyLimit::max(4128)))
         .route("/{token}/screen", get(sharing::screen))
         .route(

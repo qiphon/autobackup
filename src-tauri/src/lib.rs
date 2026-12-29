@@ -24,6 +24,7 @@ mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
+mod lan_library;
 mod input;
 #[cfg(desktop)]
 mod input_desktop;
@@ -214,6 +215,13 @@ pub fn run() {
             known_devices::restore_lan_devices,
             known_devices::forget_lan_device,
             known_devices::disable_auto_pair,
+            lan_library::lan_library,
+            lan_library::library_file_start,
+            lan_sharing::library_file_chunk,
+            lan_library::library_file_finish,
+            lan_library::lan_library_remote,
+            lan_library::lan_library_preview,
+            lan_library::lan_library_save,
             lan_sharing::browser_room,
             lan_sharing::peer_file_start,
             lan_sharing::peer_file_chunk,

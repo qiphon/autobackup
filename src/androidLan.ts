@@ -34,7 +34,7 @@ export function androidSender() {
     cancel() {
       if (current) void invoke("cancel_lan_files", { id: current }).catch(() => {});
     },
-    async send(kind: "peer" | "room" | "web", link: string, items: DocumentFile[], update: (value: Update) => void) {
+    async send(kind: "peer" | "room" | "web" | "photos" | "files", link: string, items: DocumentFile[], update: (value: Update) => void) {
       const { Channel } = await import("@tauri-apps/api/core");
       const updates = new Channel<Update>();
       const id = current = items[0].id;

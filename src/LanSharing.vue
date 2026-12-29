@@ -13,6 +13,7 @@ import LanInput from "./LanInput.vue";
 import MouseShare from "./MouseShare.vue";
 import type { InputPreferences } from "./sharedInput";
 import LanChat from "./LanChat.vue";
+import LanLibrary from "./LanLibrary.vue";
 import { copyLanText } from "./lanClipboard";
 import { invoke } from "./diagnostics";
 import { record } from "./operationLog";
@@ -564,6 +565,8 @@ onUnmounted(() => clearInterval(timer));
               </ul>
               <div class="panes">
                 <p v-if="!peer">请选择要聊天与共享的设备。</p>
+                <LanLibrary v-if="peer" :key="'library-' + peer.link" :link="peer.link" :name="peer.name"
+                  :visible="visible && expanded && !settingsOpen && !snapshot.reconnecting?.includes(peer.link)" />
                 <LanChat v-for="connection in snapshot.connections" v-show="peer?.link === connection.link"
                   :key="connection.link" :link="connection.link" :name="connection.name" :active="peer?.link === connection.link" :visible="visible && expanded"
                   @unread="markUnread(connection.link, $event)" />

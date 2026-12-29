@@ -1,7 +1,7 @@
 //! Android document handles stay in the plugin. One native command streams the
 //! entire selection, including when WebView timers and callbacks are suspended.
 use crate::{lan, lan_sharing};
-use autobackup_lan::{sharing::Sharing, web::Room};
+use autobackup_lan::{sharing::{Sharing, library::Kind}, web::Room};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -91,6 +91,7 @@ pub struct Document {
 
 enum Target {
     Peer(Arc<Sharing>, String),
+    Library(Arc<Sharing>, String, Kind),
     Shared(Arc<Sharing>),
     Web(Arc<Room>),
 }
@@ -99,6 +100,10 @@ impl Target {
     async fn begin(&self, app: &AppHandle, file: &Document) -> Result<String, String> {
         match self {
             Self::Peer(s, link) => s.start_upload(link.clone(), &file.name, file.size).await,
+            Self::Library(s, link, kind) => {
+                let dir = app.path().app_cache_dir().map_err(|_| READ_ERROR)?;
+                s.library_begin(link, *kind, &dir, &file.name, file.size).await
+            }
             Self::Shared(s) => {
                 let dir = app
                     .path()
@@ -114,6 +119,7 @@ impl Target {
     async fn write(&self, id: &str, offset: u64, data: &[u8]) -> Result<(), String> {
         match self {
             Self::Peer(s, _) => s.upload_chunk(id, offset, data).await,
+            Self::Library(s, ..) => s.library_append(id, offset, data).await,
             Self::Shared(s) => s.room.append_file(id, offset, data).await,
             Self::Web(room) => Ok(room.append(id, offset, data).await?),
         }
@@ -122,6 +128,7 @@ impl Target {
     async fn finish(&self, id: &str, cancel: bool) -> Result<(), String> {
         match self {
             Self::Peer(s, _) => s.finish_upload(id, cancel).await,
+            Self::Library(s, ..) => s.library_finish(id, cancel).await,
             Self::Shared(s) => s.room.finish_file(id, cancel).await,
             Self::Web(room) => {
                 if cancel {
@@ -154,6 +161,8 @@ pub async fn send_lan_files(
         let (sharing, closed) = lan_sharing::session_files(app).await?;
         match kind.as_str() {
             "peer" => (Target::Peer(sharing, link), closed),
+            "photos" => (Target::Library(sharing, link, Kind::Photos), closed),
+            "files" => (Target::Library(sharing, link, Kind::Files), closed),
             "room" if sharing.room.code == link => (Target::Shared(sharing), closed),
             _ => return Err(STOPPED.into()),
         }

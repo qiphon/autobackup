@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Files from "../src/FileBackup.vue";
 import Permissions from "../src/BackupPermissions.vue";
 import PeerFiles from "../src/PeerFiles.vue";
+import LanLibrary from "../src/LanLibrary.vue";
 import { androidSender } from "../src/androidLan";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke:vi.fn(), Channel:class {}, convertFileSrc:vi.fn() }));
@@ -102,4 +103,18 @@ it("stops the current manual transfer from the app when notifications are unavai
   await flushPromises();
   expect(view.text()).toContain("已停止");
   expect(view.text()).toContain("备份 2 个文件");
+});
+
+it.each([["photos","添加照片"],["files","添加文件"]])("stages Android %s only in the selected peer's library", async (kind, label) => {
+  const link = "paired";
+  calls.lan_library = {revision:1, photos:[], files:[]};
+  calls.pick_lan_files = {items:[{id:"picker-id", name:"test.jpg", size:100}]};
+  calls.send_lan_files = () => ["shared-id"];
+  const view = mount(LanLibrary, {props:{link, name:"笔记本", visible:true}});
+  await flushPromises();
+  expect(invoke).not.toHaveBeenCalledWith("pick_lan_files", expect.anything());
+  await click(view, label);
+  expect(invoke).toHaveBeenCalledWith("pick_lan_files", {images:kind === "photos"});
+  expect(invoke).toHaveBeenCalledWith("send_lan_files", expect.objectContaining({kind,link,items:calls.pick_lan_files.items}));
+  expect(invoke).not.toHaveBeenCalledWith("library_file_start", expect.anything());
 });

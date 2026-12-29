@@ -1033,3 +1033,206 @@ async fn transfer_notification_tracks_only_its_session_and_observes_stop() {
     assert!(*closed.wait_for(|value| *value).await.unwrap());
     assert!(right.active());
 }
+
+#[tokio::test]
+async fn library_is_read_only_scoped_to_one_pair_and_revoked_on_disconnect() {
+    use sharing::library::Kind::{Files, Photos};
+    let fixture = Fixture::new();
+    let (a, _) = fixture.device(2).await;
+    let (b, b_device) = fixture.device(3).await;
+    let (c, _) = fixture.device(4).await;
+    let owner = b.sharing.as_ref().unwrap();
+    let viewer = a.sharing.as_ref().unwrap();
+    let other = c.sharing.as_ref().unwrap();
+    viewer
+        .connect(b_device.clone(), owner.pin().await)
+        .await
+        .unwrap();
+    let to_owner = viewer.connections().await[0].link.clone();
+    let to_viewer = owner.connections().await[0].link.clone();
+    other
+        .connect(b_device.clone(), owner.pin().await)
+        .await
+        .unwrap();
+    let from_other = other.connections().await[0].link.clone();
+    let initial = viewer
+        .remote_library(&to_owner, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(initial.files.is_none() && initial.photos.is_none());
+    assert!(
+        owner
+            .library_begin(&to_viewer, Photos, &fixture.0, "x.jpg", 3)
+            .await
+            .is_err()
+    );
+    owner.library_set(&to_viewer, Photos, true).await.unwrap();
+    owner.library_set(&to_viewer, Files, true).await.unwrap();
+    assert!(
+        owner
+            .library_begin(&to_viewer, Photos, &fixture.0, "note.txt", 4)
+            .await
+            .is_err()
+    );
+    assert!(
+        owner
+            .library_begin(&to_viewer, Files, &fixture.0, "../secret", 4)
+            .await
+            .is_err()
+    );
+    let photo = owner
+        .library_begin(&to_viewer, Photos, &fixture.0, "照片.jpg", 3)
+        .await
+        .unwrap();
+    owner.library_append(&photo, 0, b"pic").await.unwrap();
+    let before = viewer
+        .remote_library(&to_owner, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.photos.unwrap().is_empty());
+    owner.library_finish(&photo, false).await.unwrap();
+    let file = owner
+        .library_begin(&to_viewer, Files, &fixture.0, "note.txt", 4)
+        .await
+        .unwrap();
+    owner.library_append(&file, 0, b"note").await.unwrap();
+    owner.library_finish(&file, false).await.unwrap();
+    let list = viewer
+        .remote_library(&to_owner, Some(before.revision))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(list.photos.unwrap()[0].name, "照片.jpg");
+    assert_eq!(list.files.unwrap()[0].bytes, 4);
+    assert!(
+        viewer
+            .remote_library(&to_owner, Some(list.revision))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        viewer.library_preview(&to_owner, &photo).await.unwrap(),
+        b"pic"
+    );
+    assert_eq!(
+        viewer.library_preview(&to_owner, &file).await.unwrap(),
+        b"note"
+    );
+    assert!(
+        other
+            .remote_library(&from_other, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .photos
+            .is_none()
+    );
+    assert!(other.library_preview(&from_other, &photo).await.is_err());
+    assert!(owner.room.list().await.is_empty());
+    assert!(history(&fixture.0.join("设备2")).await.unwrap().is_empty());
+    let cached = viewer
+        .library_save(&to_owner, &file, &fixture.0.join("saved"))
+        .await
+        .unwrap();
+    assert_eq!(cached.name, "note.txt");
+    let (path, _) = received_file(&fixture.0.join("saved"), &cached.id)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(path).await.unwrap(), b"note");
+    owner.library_set(&to_viewer, Photos, false).await.unwrap();
+    assert!(viewer.library_preview(&to_owner, &photo).await.is_err());
+    assert_eq!(
+        viewer.library_preview(&to_owner, &file).await.unwrap(),
+        b"note"
+    );
+    owner.library_remove(&to_viewer, &file).await.unwrap();
+    assert!(viewer.library_preview(&to_owner, &file).await.is_err());
+    let pending = owner
+        .library_begin(&to_viewer, Files, &fixture.0, "unfinished", 1)
+        .await
+        .unwrap();
+    owner.library_set(&to_viewer, Files, false).await.unwrap();
+    owner.library_set(&to_viewer, Files, true).await.unwrap();
+    assert!(owner.library_finish(&pending, false).await.is_err());
+    owner.disconnect(&to_viewer).await.unwrap();
+    assert!(viewer.remote_library(&to_owner, None).await.is_err());
+    viewer.connect(b_device, owner.pin().await).await.unwrap();
+    let fresh = viewer.connections().await[0].link.clone();
+    assert!(
+        viewer
+            .remote_library(&fresh, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .files
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn library_checks_pairing_and_never_publishes_an_incomplete_file() {
+    use sharing::library::Kind::Files;
+    let fixture = Fixture::new();
+    let (a, _) = fixture.device(2).await;
+    let (b, target) = fixture.device(3).await;
+    let owner = b.sharing.as_ref().unwrap();
+    let viewer = a.sharing.as_ref().unwrap();
+    viewer.connect(target, owner.pin().await).await.unwrap();
+    let to_owner = viewer.connections().await[0].link.clone();
+    let to_viewer = owner.connections().await[0].link.clone();
+    owner.library_set(&to_viewer, Files, true).await.unwrap();
+    let data = vec![17u8; 1024 * 1024];
+    let id = owner
+        .library_begin(
+            &to_viewer,
+            Files,
+            &fixture.0,
+            "a.bin",
+            data.len() as u64 + 1,
+        )
+        .await
+        .unwrap();
+    assert!(owner.library_append(&id, 1, &data).await.is_err());
+    owner.library_append(&id, 0, &data).await.unwrap();
+    assert!(owner.library_finish(&id, false).await.is_err());
+    assert!(viewer.library_preview(&to_owner, &id).await.is_err());
+    owner
+        .library_append(&id, data.len() as u64, &[42])
+        .await
+        .unwrap();
+    owner.library_finish(&id, false).await.unwrap();
+    let bytes = viewer.library_preview(&to_owner, &id).await.unwrap();
+    assert_eq!(&bytes[..data.len()], data);
+    assert_eq!(bytes.last(), Some(&42));
+
+    // A room link or an unauthenticated request must not disclose names or bytes.
+    for url in [&b.url, &to_owner] {
+        let response = viewer
+            .client()
+            .unwrap()
+            .post(format!("{url}/library"))
+            .body(r#"{"List":null}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!response.text().await.unwrap().contains("a.bin"));
+    }
+    let second = owner
+        .library_begin(&to_viewer, Files, &fixture.0, "a.bin", 0)
+        .await
+        .unwrap();
+    owner.library_finish(&second, true).await.unwrap();
+    assert!(viewer.library_preview(&to_owner, &second).await.is_err());
+    owner.library_set(&to_viewer, Files, false).await.unwrap();
+    assert!(
+        viewer
+            .library_save(&to_owner, &id, &fixture.0.join("saved"))
+            .await
+            .is_err()
+    );
+    assert!(!fixture.0.join("saved").exists());
+}

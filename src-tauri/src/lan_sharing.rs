@@ -487,7 +487,6 @@ mod name_tests {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) async fn session_files(app: &AppHandle) -> Result<(std::sync::Arc<autobackup_lan::sharing::Sharing>, tokio::sync::watch::Receiver<bool>), String> {
     let slot = app.state::<Nearby>();
     let guard = slot.0.lock().await;
@@ -544,18 +543,27 @@ pub async fn browser_file_start(
 pub async fn browser_file_chunk(
     window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    append_chunk(window, request, false).await
+    append_chunk(window, request, Destination::Room).await
 }
 
 #[tauri::command]
 pub async fn peer_file_chunk(
     window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    append_chunk(window, request, true).await
+    append_chunk(window, request, Destination::Peer).await
 }
 
+#[tauri::command]
+pub async fn library_file_chunk(
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    append_chunk(window, request, Destination::Library).await
+}
+
+enum Destination { Room, Peer, Library }
+
 async fn append_chunk(
-    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>, paired: bool,
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>, target: Destination,
 ) -> Result<(), String> {
     if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
     let headers = request.headers();
@@ -574,10 +582,10 @@ async fn append_chunk(
         _ => return Err("不支持的文件分片。".into()),
     };
     let sharing = shared(window.app_handle()).await?;
-    if paired {
-        sharing.upload_chunk(id, offset, bytes).await
-    } else {
-        sharing.room.append_file(id, offset, bytes).await
+    match target {
+        Destination::Peer => sharing.upload_chunk(id, offset, bytes).await,
+        Destination::Room => sharing.room.append_file(id, offset, bytes).await,
+        Destination::Library => sharing.library_append(id, offset, bytes).await,
     }
 }
 
