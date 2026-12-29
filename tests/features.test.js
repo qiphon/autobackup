@@ -337,6 +337,43 @@ it("配置上传失败后可修改目录重试", async () => {
   expect(view.text()).toContain("/apps/demo/config.json");
 });
 
+it("多级网盘目录在配置、文件查重、上传、后台相册和恢复中保持一致", async () => {
+  responses.baidu_auth_status = connected;
+  responses.media_backup = {mode:"images", message:""};
+  const folder = "autobackup/aaa/家庭 照片";
+  responses.backup_configuration = `/apps/${folder}/config.json`;
+  const view = await render(App);
+  const input = view.get("#connected-backup-folder");
+  await input.setValue(folder);
+  await input.element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  expect(localStorage.getItem("autobackup.baidu-app-folder")).toBe(folder);
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder, bookmarks:[]});
+  expect(invoke).toHaveBeenCalledWith("media_backup", {folder, mode:"destination"});
+  responses.select_backup_sources = {items:[{index:5,name:"a.jpg"}]};
+  await click(view, "上传单个文件");
+  expect(invoke).toHaveBeenCalledWith("list_file_backups", {folder, offset:0, forUpload:true});
+  expect(invoke).toHaveBeenCalledWith("upload_backup_file", {folder, index:5, name:"a.jpg"});
+  invoke.mockClear();
+  await click(view, "从百度网盘恢复");
+  expect(invoke).toHaveBeenCalledWith("list_file_backups", {folder, offset:0});
+});
+
+it("无效子目录不会替换保存的目录或重设后台备份", async () => {
+  responses.baidu_auth_status = connected;
+  const view = await render(App);
+  const input = view.get("#connected-backup-folder");
+  invoke.mockClear();
+  for (const bad of ["/apps/other", "app/../other", "app//dir", "app/.", "app/", "app\\dir"]) {
+    await input.setValue(bad);
+    await input.element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await flushPromises();
+    expect(view.text()).toContain("请输入有效的网盘备份目录");
+  }
+  expect(localStorage.getItem("autobackup.baidu-app-folder")).toBeNull();
+  expect(invoke.mock.calls.filter(([cmd]) => ["backup_configuration","media_backup"].includes(cmd))).toEqual([]);
+});
+
 it("取消文件选择不会自动上传", async () => {
   responses.select_backup_sources = { cancelled: true };
   const view = await render(Files);

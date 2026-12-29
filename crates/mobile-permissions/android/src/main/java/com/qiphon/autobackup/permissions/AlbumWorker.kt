@@ -127,8 +127,20 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             }
         }
 
+        // A new destination invalidates upload checkpoints but keeps the local
+        // tree grant and media selection, including tree-only schedules.
+        internal fun changeDestination(c: Context, folder: String): Boolean {
+            val p = prefs(c)
+            if (!p.contains("generation") || p.getString("folder", null) == folder) return false
+            check(p.edit().putString("folder", folder)
+                .putString("generation", UUID.randomUUID().toString())
+                .putString("message", if (mobile(c)) "等待联网后扫描。" else "等待 Wi-Fi 后扫描。").commit())
+            return true
+        }
+
         fun configure(c: Context, args: AlbumOptions, picked: Uri? = null): JSObject {
             val p = prefs(c)
+            if (args.mode == "destination" && changeDestination(c, args.folder)) schedule(c)
             if (args.mode == "stopOnce") {
                 WorkManager.getInstance(c).cancelUniqueWork(NOW).result.get()
                 p.edit().putString("message", "已停止本次自动备份，下次检查将继续。").apply()
@@ -148,7 +160,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 "removeFolder", "off" -> null
                 else -> previous
             }
-            val mode = if (networkChange || args.mode == "stopOnce") null else when (args.mode) {
+            val mode = if (networkChange || args.mode == "stopOnce" || args.mode == "destination") null else when (args.mode) {
                 "pickFolder", "removeFolder" -> p.getString("mode", "off") ?: "off"
                 "mediaOff" -> "off"
                 else -> args.mode

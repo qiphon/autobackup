@@ -126,7 +126,15 @@ mod tests {
             backup_path(" 相册备份 ", id).unwrap(),
             "/apps/相册备份/autobackup-config-00000000-0000-0000-0000-000000000000.json"
         );
-        for invalid in ["", "..", "../other", "one/two", "one\\two", "a\nb"] {
+        assert_eq!(
+            backup_path(" autobackup/aaa/家庭 照片 ", id).unwrap(),
+            "/apps/autobackup/aaa/家庭 照片/autobackup-config-00000000-0000-0000-0000-000000000000.json"
+        );
+        assert_eq!(app_directory("autobackup/aaa").unwrap(), "/apps/autobackup/aaa");
+        for invalid in [
+            "", ".", "..", "../other", "one/../other", "one/.", "one//two", "one/",
+            "/apps/one", "/one", "one/ /two", "one\\two", "one/a\nb", "one/bad:name",
+        ] {
             assert!(backup_path(invalid, id).is_err());
         }
     }
@@ -220,15 +228,8 @@ fn configuration(
 }
 
 pub(crate) fn app_directory(folder: &str) -> Result<String, String> {
-    let folder = folder.trim();
-    if folder.is_empty()
-        || matches!(folder, "." | "..")
-        || folder.contains(['/', '\\'])
-        || folder.chars().any(char::is_control)
-    {
-        return Err("请输入百度网盘应用目录名，不含 /apps/ 或其他路径。".into());
-    }
-    Ok(format!("/apps/{folder}"))
+    baidu_netdisk::backup_directory(folder)
+        .map_err(|_| "请输入有效的网盘备份目录，例如 autobackup/aaa，无需填写 /apps/。".to_owned())
 }
 
 fn backup_path(folder: &str, id: Uuid) -> Result<String, String> {
@@ -257,6 +258,10 @@ pub async fn backup_configuration(
     let content = configuration(mode, name, bookmarks, homepage, known_devices::saved(&app)?, browser)?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = BaiduClient::new().map_err(|error| error.to_string())?;
+        if folder.contains('/') {
+            client.ensure_backup_directory(&tokens.access_token, &folder)
+                .map_err(|error| format!("无法准备网盘备份目录，请检查目录名和网盘授权（{error}）。"))?;
+        }
         client
             .upload(
                 &tokens.access_token,
@@ -265,7 +270,7 @@ pub async fn backup_configuration(
                 4 * 1024 * 1024,
             )
             .map(|file| file.path)
-            .map_err(|error| format!("配置上传失败。请检查应用目录名和网盘授权（{error}）。"))
+            .map_err(|error| format!("配置上传失败。请检查备份目录和网盘授权（{error}）。"))
     })
     .await
     .map_err(|_| "配置备份任务中断，请重试。")?

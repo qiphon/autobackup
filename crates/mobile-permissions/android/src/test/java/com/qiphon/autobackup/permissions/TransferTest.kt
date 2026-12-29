@@ -100,6 +100,26 @@ class TransferTest {
         }
     }
 
+    @Test fun nestedDestinationPreservesActiveBackupScopesAndInvalidatesOldCheckpoints() {
+        val c = RuntimeEnvironment.getApplication()
+        val p = c.getSharedPreferences("album-sync", 0)
+        val folder = "autobackup/aaa/家庭 照片"
+        assertFalse(AlbumWorker.changeDestination(c, folder))
+        assertFalse(p.contains("generation"))
+        for (mode in listOf("off", "images", "both")) {
+            p.edit().putString("tree", "content://local/tree/abc").putString("mode", mode)
+                .putString("folder", "autobackup").putString("generation", "old").commit()
+            assertTrue(AlbumWorker.changeDestination(c, folder))
+            val generation = p.getString("generation", null)
+            assertNotEquals("old", generation)
+            assertEquals(folder, p.getString("folder", null))
+            assertEquals("content://local/tree/abc", p.getString("tree", null))
+            assertEquals(mode, p.getString("mode", null))
+            assertFalse(AlbumWorker.changeDestination(c, folder))
+            assertEquals(generation, p.getString("generation", null))
+        }
+    }
+
     @Test fun batchesAndSpeedAreBounded() {
         assertFalse(batchFull(31, 1000))
         assertTrue(batchFull(32, 1000))

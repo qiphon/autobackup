@@ -60,7 +60,7 @@ fn execute(job: &Value, progress: impl FnMut(u64) -> std::io::Result<()>) -> Opt
             let start = usize::try_from(job["offset"].as_u64()?).ok()?;
             let (items, more) = BaiduClient::new()
                 .ok()?
-                .list_file_backups(job["token"].as_str()?, &directory, start)
+                .list_for_upload(job["token"].as_str()?, &directory, start)
                 .ok()?;
             let names: Vec<_> = items
                 .iter()

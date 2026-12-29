@@ -55,13 +55,17 @@ pub async fn list_file_backups(
     auth: State<'_, AuthSession>,
     folder: String,
     offset: usize,
+    for_upload: Option<bool>,
 ) -> Result<BackupPage, String> {
     let directory = app_directory(&folder)?;
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = BaiduClient::new()?;
-        let (files, has_more) =
-            client.list_file_backups(&tokens.access_token, &directory, offset)?;
+        let (files, has_more) = if for_upload.unwrap_or(false) {
+            client.list_for_upload(&tokens.access_token, &directory, offset)?
+        } else {
+            client.list_file_backups(&tokens.access_token, &directory, offset)?
+        };
         let names = files.iter().filter_map(|file| {
             let name = file.path.rsplit('/').next()?;
             (!name.starts_with("autobackup-config-")).then(|| display_name(&file.path))
@@ -209,7 +213,7 @@ pub mod android {
             let client = BaiduClient::new()?;
             for offset in (0..).step_by(100) {
                 listing.check()?;
-                let (files, more) = client.list_file_backups(&tokens.access_token, &list_directory, offset)?;
+                let (files, more) = client.list_for_upload(&tokens.access_token, &list_directory, offset)?;
                 for file in files {
                     if !file.path.rsplit('/').next().unwrap_or("").starts_with("autobackup-config-") {
                         known.insert(display_name(&file.path));

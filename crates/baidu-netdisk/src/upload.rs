@@ -58,7 +58,7 @@ struct UploadedPart {
 }
 
 impl BaiduClient {
-    /// Upload a seekable, stable source. The destination parent directory must already exist.
+    /// Upload a seekable, stable source. Missing backup directories are created on demand.
     /// The caller selects a part size supported by its Baidu application and account.
     pub fn upload(
         &self,
@@ -125,6 +125,7 @@ impl BaiduClient {
             return Err(Error::InvalidInput("part size"));
         }
 
+        let (directory, _) = path.rsplit_once('/').expect("validated file path");
         let size = source.seek(SeekFrom::End(0))?;
         if size == 0 {
             return Err(Error::InvalidInput("empty file"));
@@ -155,8 +156,9 @@ impl BaiduClient {
                 return Err(Error::InvalidInput("checkpoint does not match the file"));
             }
             if saved.finalizing
-                && let Some(file) =
-                    self.confirm_pending_create(access_token, path, size, &content_md5)?
+                && let Some(file) = self.with_backup_directory(access_token, directory, || {
+                    self.confirm_pending_create(access_token, path, size, &content_md5)
+                })?
             {
                 return Ok(file);
             }
@@ -185,10 +187,12 @@ impl BaiduClient {
             )
         };
         progress(0)?;
-        let prepared = match precreate(checkpoint.map(|saved| saved.upload_id.as_str())) {
-            Err(Error::UploadSessionExpired) if checkpoint.is_some() => precreate(None)?,
-            result => result?,
-        };
+        let prepared = self.with_backup_directory(access_token, directory, || {
+            match precreate(checkpoint.map(|saved| saved.upload_id.as_str())) {
+                Err(Error::UploadSessionExpired) if checkpoint.is_some() => precreate(None),
+                result => result,
+            }
+        })?;
         let response: Prepared = decode(prepared.clone(), "precreate")?;
         if response.return_type == 2 && response.uploadid.is_empty() {
             return confirm_file(decode(prepared, "precreate file metadata")?, path, size);
@@ -286,20 +290,22 @@ impl BaiduClient {
         progress(0)?;
         state.finalizing = true;
         save(&state).map_err(Error::CheckpointIo)?;
-        let created = netdisk_response(
-            self.http
-                .post(endpoint(&self.netdisk, FILE_API)?)
-                .query(&[("method", "create"), ("access_token", access_token)])
-                .form(&[
-                    ("path", path),
-                    ("size", &size_string),
-                    ("isdir", "0"),
-                    ("rtype", "0"),
-                    ("uploadid", &state.upload_id),
-                    ("block_list", &block_list),
-                ]),
-            "create",
-        )?;
+        let created = self.with_backup_directory(access_token, directory, || {
+            netdisk_response(
+                self.http
+                    .post(endpoint(&self.netdisk, FILE_API)?)
+                    .query(&[("method", "create"), ("access_token", access_token)])
+                    .form(&[
+                        ("path", path),
+                        ("size", &size_string),
+                        ("isdir", "0"),
+                        ("rtype", "0"),
+                        ("uploadid", &state.upload_id),
+                        ("block_list", &block_list),
+                    ]),
+                "create",
+            )
+        })?;
         confirm_file(decode(created, "create")?, path, size)
     }
 

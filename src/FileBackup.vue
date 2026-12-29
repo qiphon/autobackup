@@ -44,7 +44,7 @@ async function configure(mode?: string) {
       schedule.value = result;
       if (mode !== undefined) {
         scheduleError.value = "";
-        if (mode !== "allowMobile" && mode !== "wifiOnly" && mode !== "stopOnce") {
+        if (mode !== "allowMobile" && mode !== "wifiOnly" && mode !== "stopOnce" && mode !== "destination") {
           pendingMode.value = null;
           localStorage.removeItem("autobackup.pending-mode");
         }
@@ -131,7 +131,7 @@ watch(scopes, () => { saveScopes(scopes.value); excluded.value.clear(); selected
 watch(() => props.folder, () => {
   generation++;
   category.value = "";
-  if (mounted) void configure(schedule.value.mode);
+  if (mounted) void configure("destination");
   queued.value.clear();
   batch.value = undefined;
   selected.value = [];
@@ -267,7 +267,7 @@ function upload(queue: Source[], preserve = false) {
         try {
           for (let start = 0; ; start += 100) {
             progress.value = "正在核对网盘文件名 · 第 " + (start / 100 + 1) + " 页";
-            const page = await invoke<BackupPage>("list_file_backups", { folder, offset: start });
+            const page = await invoke<BackupPage>("list_file_backups", { folder, offset: start, forUpload: true });
             if (!valid()) return;
             for (const name of page.names ?? page.files.map(file => file.name)) known.add(name);
             if (!page.has_more) break;
@@ -450,7 +450,7 @@ function download(file: Backup) {
       :note="files.length ? files.length + ' 项' : ''" :collapsed="android || macFolders">
       <button class="secondary" type="button" :disabled="Boolean(active)"
         @click="task('正在读取网盘备份…', () => fetchPage(folder))">查看网盘备份</button>
-      <p v-if="listingLoaded && !files.length && !hasMore">该应用目录中暂无备份文件。</p>
+      <p v-if="listingLoaded && !files.length && !hasMore">该目录中暂无备份文件。</p>
       <section v-if="files.length" class="cloud">
         <div v-if="!category" class="folders">
           <button v-for="group in folders" :key="group.name" class="folder-card"

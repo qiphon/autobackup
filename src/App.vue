@@ -147,6 +147,7 @@ const busy = ref(false);
 const errorMessage = ref("");
 let statusTimer: ReturnType<typeof setInterval> | undefined;
 
+const folderHint = "第一级填写「我的应用数据」下的应用名。可直接填 autobackup/aaa，备份时会自动创建缺少的目录。";
 const folderStorageKey = "autobackup.baidu-app-folder";
 const backupFolder = ref(localStorage.getItem(folderStorageKey) ?? "AutoBackup");
 const savedBackupFolder = ref(backupFolder.value);
@@ -169,8 +170,7 @@ const lanSyncStatus = computed(() => {
 });
 
 async function manualBackup() {
-  saveBackupFolder();
-  await backupConfiguration();
+  if (saveBackupFolder()) await backupConfiguration();
 }
 async function backupConfiguration() {
   if (status.value !== "connected") return;
@@ -188,7 +188,7 @@ async function backupConfiguration() {
         const homepage = savedHomepage();
         const browser = savedPreferences();
         const path = await invoke<string>("backup_configuration", {
-          folder: backupFolder.value, bookmarks, ...(browser ? { browser } : {}), ...(homepage ? { homepage } : {}),
+          folder: savedBackupFolder.value, bookmarks, ...(browser ? { browser } : {}), ...(homepage ? { homepage } : {}),
         });
         if (status.value === "connected") backupPath.value = path;
       } catch (error) {
@@ -203,8 +203,16 @@ async function backupConfiguration() {
 }
 
 function saveBackupFolder() {
-  savedBackupFolder.value = backupFolder.value.trim();
-  localStorage.setItem(folderStorageKey, savedBackupFolder.value);
+  const folder = backupFolder.value.trim();
+  if (folder.split("/").some(part => !part || part === "." || part === ".." || part !== part.trim()
+    || /[\\:*?"<>|\u0000-\u001f\u007f-\u009f]/.test(part))) {
+    errorMessage.value = "请输入有效的网盘备份目录，例如 autobackup/aaa，无需填写 /apps/。";
+    return false;
+  }
+  errorMessage.value = "";
+  localStorage.setItem(folderStorageKey, folder);
+  savedBackupFolder.value = folder;
+  return true;
 }
 
 watch(status, (next) => {
@@ -233,7 +241,7 @@ async function run(action: () => Promise<void>) {
 
 async function start() {
   await run(async () => {
-    saveBackupFolder();
+    if (!saveBackupFolder()) return;
     if (savedAppKey.value !== appKey.value.trim()) localStorage.removeItem("autobackup.pending-mode");
     try {
       await invoke("baidu_start_device_auth", {
@@ -477,12 +485,12 @@ onUnmounted(() => {
                 :required="savedAppKey !== appKey.trim()" autocomplete="off" autocapitalize="off" spellcheck="false" />
             </div>
 
-            <label for="backup-folder">网盘应用目录名</label>
+            <label for="backup-folder">网盘备份目录</label>
             <div class="field">
-              <input id="backup-folder" v-model.trim="backupFolder" required
+              <input id="backup-folder" v-model.trim="backupFolder" required autocapitalize="off" spellcheck="false"
                 aria-describedby="backup-folder-hint" />
             </div>
-            <p id="backup-folder-hint" class="field-hint">填写百度网盘「我的应用数据」下的应用文件夹名称。连接后会自动备份配置。</p>
+            <p id="backup-folder-hint" class="field-hint">{{ folderHint }}连接后会自动备份配置。</p>
             <BackupScope />
 
             <button class="primary" :disabled="busy">
@@ -511,10 +519,12 @@ onUnmounted(() => {
           </div>
           <p v-if="backupError" class="error" role="alert">{{ backupError }}</p>
           <form class="auth-form" @submit.prevent="manualBackup">
-            <label for="connected-backup-folder">网盘应用目录名</label>
+            <label for="connected-backup-folder">网盘备份目录</label>
             <div class="field">
-              <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy" />
+              <input id="connected-backup-folder" v-model.trim="backupFolder" required :disabled="backupRunning || fileBusy"
+                autocapitalize="off" spellcheck="false" aria-describedby="connected-backup-folder-hint" />
             </div>
+            <p id="connected-backup-folder-hint" class="field-hint">{{ folderHint }}点「备份配置」保存，文件和相册备份也会使用此目录。</p>
             <BackupScope />
             <button class="secondary" :disabled="backupRunning || fileBusy" type="submit">备份配置</button>
           </form>
