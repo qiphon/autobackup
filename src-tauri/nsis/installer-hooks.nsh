@@ -49,8 +49,11 @@
     ${EndIf}
     ${NSD_GetState} $RunAsAdmin $0
     ${If} $0 == ${BST_CHECKED}
+      ; MUI checks Run after this hook and would launch a regular instance.
+      ${NSD_Uncheck} $mui.FinishPage.Run
+      ; Let the installed binary request UAC and verify its own process token.
       ClearErrors
-      ExecShell "runas" "$INSTDIR\${MAINBINARYNAME}.exe" "" SW_SHOWNORMAL
+      Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --run-as-admin'
       ${If} ${Errors}
         MessageBox MB_OK|MB_ICONINFORMATION "$(elevationFailed)"
         ClearErrors

@@ -19,17 +19,20 @@ kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.j
 
 ## Windows 安装完成页
 
-在装有 NSIS 3 的 Windows x64 上，从仓库根目录运行以下 PowerShell 命令。测试直接点击完成页控件，验证默认普通启动、切换管理员启动、取消启动和独立创建快捷方式。测试在启动应用前退出，不会触发权限提示。
+在装有 NSIS 3 的 Windows x64 上，从仓库根目录运行以下 PowerShell 命令。测试点击安装页的「完成」，检查普通启动与快捷方式回调，并用测试程序的副本接收管理员启动参数，不会触发真实授权。
 
 ```powershell
 $testExe = Join-Path $env:TEMP "AutoBackup-launch-options.exe"
 makensis "/DOUTPUT=$testExe" tests\windows-installer.nsi
 if ($LASTEXITCODE) { throw "无法编译安装页测试" }
-$result = Start-Process -FilePath $testExe -Wait -PassThru
-if ($result.ExitCode) { throw "安装页测试失败，退出码 $($result.ExitCode)" }
+foreach ($case in "normal", "switch", "none", "admin", "admin-only", "nothing") {
+  $result = Start-Process -FilePath $testExe -ArgumentList $case -Wait -PassThru
+  if ($result.ExitCode) { throw "安装页测试 $case 失败，退出码 $($result.ExitCode)" }
+}
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib windows_admin::tests
 ```
 
-真机使用 Windows EXE 安装包，分别同意和取消管理员授权。同意时仅启动一个管理员实例，取消时保留安装并提示启动未成功。再次从桌面快捷方式启动应使用普通权限。
+在启用 UAC 的 Windows 上，从普通权限的旧版应用发起升级。在安装完成页选择管理员启动，分别验证同意和取消授权。同意后应只打开一个窗口。检查应用设置中的「Windows 管理员权限」与任务管理器「详细信息」中 autobackup.exe 的「已提升」列，两处都应显示已提权。取消授权时保留安装并提示原因，不打开普通窗口。再次从桌面快捷方式启动应使用普通权限。
 
 ## Android 单元测试
 

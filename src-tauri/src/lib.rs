@@ -107,6 +107,11 @@ fn supports_mac_folder_backup() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if !windows_admin::start_app() {
+        return;
+    }
+
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder.manage(cast::Viewer::default()).manage(pointer::Receiver::default()).manage(pointer::CursorAnchor::default()).manage(clip_sync::Session::default());
