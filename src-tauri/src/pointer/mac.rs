@@ -2,6 +2,7 @@
  * @Description 使用当前会话的非激活面板统一采集前台和后台跨屏输入。
  * @FilePath src-tauri/src/pointer/mac.rs
  */
+use super::gesture::{Gesture, Swipe};
 use super::quartz;
 use super::stream::{Events, Feed, PERIOD, Stream};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -30,6 +31,7 @@ struct State {
     buttons: Cell<u8>,
     overflow: Cell<bool>,
     events: RefCell<Events>,
+    swipes: RefCell<super::mac_swipe::Swipes>,
 }
 
 define_class!(
@@ -84,9 +86,9 @@ define_class!(
                         events.changes.push(next);
                         return;
                     }
-                    Kind::Magnify | Kind::SmartMagnify | Kind::Swipe => {
+                    Kind::Gesture | Kind::Rotate | Kind::Magnify | Kind::SmartMagnify | Kind::Swipe => {
                         // Local fallback when Accessibility is not available.
-                        if let Some(gesture) = quartz::local(event) {
+                        if let Some(gesture) = quartz::local(event, &mut state.swipes.borrow_mut()) {
                             state.events.borrow_mut().gesture(gesture);
                         }
                         return;
@@ -293,7 +295,7 @@ struct Session {
     motion: super::Capture,
     warped_at: Instant,
     taps: Vec<quartz::Tap>,
-    dock: Option<u8>,
+    last_swipe: Option<(Swipe, Instant)>,
 }
 
 thread_local! {
@@ -380,6 +382,10 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         panel.setContentView(Some(field));
         panel.makeFirstResponder(Some(field));
     }
+    if let Some(view) = panel.contentView() {
+        view.setAllowedTouchTypes(objc2_app_kit::NSTouchTypeMask::Indirect);
+        view.setWantsRestingTouches(false);
+    }
     panel.makeKeyAndOrderFront(None);
     NSCursor::hide();
     let id = NEXT.with(|n| {
@@ -402,7 +408,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         motion,
         warped_at: Instant::now(),
         taps: quartz::Tap::install(),
-        dock: None,
+        last_swipe: None,
     };
     session.recenter()?;
     let has_tap = session.taps.iter().any(quartz::Tap::intercepts_system);
@@ -443,12 +449,10 @@ pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
         if events.stopped {
             return false;
         }
-        if let Some(gesture) = quartz::decode(event, &mut s.dock) {
-            events.gesture(gesture);
-        }
-        // Consume the entire gesture family, including begin/end wrappers, so
-        // the local Dock cannot take focus mid-swipe.
-        true
+        let Ok(mut swipes) = s.panel.ivars().swipes.try_borrow_mut() else {
+            return false;
+        };
+        quartz::capture_panel(event, &mut swipes, &mut events)
     })
 }
 
@@ -469,14 +473,18 @@ impl Session {
 
 // Only the owner in the webview may renew the session. The native input
 // loop must never keep its own authorization alive after a crash or reload.
-pub(super) fn renew(id: u32) -> Option<bool> {
+pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>)> {
     ACTIVE.with_borrow_mut(|slot| {
         let s = slot.as_mut().filter(|s| s.id == id)?;
         if s.renewed.elapsed() > super::LEASE {
             return None;
         }
         s.renewed = Instant::now();
-        Some(quartz::Tap::refresh(&mut s.taps))
+        let captured = s
+            .last_swipe
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+            .map(|(action, _)| action);
+        Some((quartz::Tap::refresh(&mut s.taps), captured))
     })
 }
 
@@ -503,6 +511,15 @@ impl Session {
         let (mut x, mut y) = (0., 0.);
         let state = self.panel.ivars();
         let events = state.events.take();
+        // Show recognition independently of the receiver's shortcut grant.
+        // Report only the direction for this crossing, never any raw touches.
+        if let Some(action) = events.gestures.iter().rev().find_map(|&g| match g {
+            Gesture::Swipe { action } => Some(action),
+            _ if g.desktop_swipe() => g.dock_action(),
+            _ => None,
+        }) {
+            self.last_swipe = Some((action, Instant::now()));
+        }
         if !events.stopped {
             if !self.panel.isKeyWindow() {
                 return Err("跨屏控制已失去焦点。".into());

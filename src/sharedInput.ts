@@ -4,13 +4,15 @@ import { invoke } from "./diagnostics";
 // Only links authenticated by a saved local pairing appear here. A null
 // value is a trusted device without a remembered input grant.
 export type InputPreference =
-  | {mode:"send" | "receive"; keyboard:boolean; clipboard:boolean}
+  | {mode:"send"; keyboard:boolean; clipboard:boolean}
+  | {mode:"receive"; keyboard:boolean; clipboard:boolean; swipes?:true}
   | {mode:"typing"; clipboard:boolean}
   | {mode:"clipboard"};
 export type InputPreferences = Record<string, InputPreference | null>;
 
 export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void, onStroke?: () => void) {
   const keyboard = ref(false);
+  const swipes = ref(false);
   const clips = ref(false);
   const clipError = ref("");
   let timer: ReturnType<typeof setTimeout>;
@@ -26,6 +28,7 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
   function reset(keepClipboard = false) {
     if (!keepClipboard) endClips();
     keyboard.value = false;
+    swipes.value = false;
     strokes.length = 0;
   }
   watch(selected, () => { reset(); clipError.value = ""; });
@@ -114,5 +117,5 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     commit(event.data);
     (event.target as HTMLTextAreaElement).value = "";
   }
-  return {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed};
+  return {keyboard, swipes, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed};
 }

@@ -2,6 +2,10 @@ mod gesture;
 mod input;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod mac_contacts;
+#[cfg(any(target_os = "macos", test))]
+mod mac_swipe;
 mod motion;
 #[cfg(target_os = "macos")]
 mod quartz;
@@ -71,6 +75,21 @@ pub struct Packet {
     pixels: Option<[i16; 2]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gesture_keys: bool,
+    // Like TwinDesk's final meaning, this accompanies the last animation
+    // sample. Older peers can still read the original Dock frame.
+    #[serde(
+        default,
+        rename = "dockAction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dock_action: Option<gesture::Swipe>,
+}
+
+impl Packet {
+    fn prepare_gesture(&mut self, keyboard: bool) {
+        self.gesture_keys = self.gesture.is_some() && keyboard;
+        self.dock_action = self.gesture.and_then(gesture::Gesture::dock_action);
+    }
 }
 
 fn pointer_cipher(secret: &[u8; 32]) -> ring::aead::LessSafeKey {
@@ -150,6 +169,7 @@ pub async fn mouse_allow(
     keyboard: Option<bool>,
     typing: Option<bool>,
     upgrade: Option<bool>,
+    swipes: Option<bool>,
 ) -> Result<(), String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
@@ -180,6 +200,7 @@ pub async fn mouse_allow(
             return;
         };
         let mut playback = receiver::Playback::new(cfg!(windows));
+        playback.allow_swipes = cfg!(windows) && !typing && swipes.unwrap_or(false);
         loop {
             // On Windows an interrupted drag releases only the pressed buttons,
             // leaving the grant in force until the owner stops renewing it.
@@ -285,7 +306,7 @@ pub async fn mouse_send(
         .post(format!("{link}/{endpoint}"))
         .timeout(timeout);
     if let Some(mut packet) = packet {
-        packet.gesture_keys = packet.gesture.is_some() && keyboard.unwrap_or(false) && !typing;
+        packet.prepare_gesture(keyboard.unwrap_or(false) && !typing);
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
         request = request.body(seal(&key, json)?);
     }
@@ -352,6 +373,9 @@ pub struct Sample {
     #[cfg(target_os = "macos")]
     #[serde(rename = "gestureTap", skip_serializing_if = "Option::is_none")]
     gesture_tap: Option<bool>,
+    #[cfg(target_os = "macos")]
+    #[serde(rename = "capturedSwipe", skip_serializing_if = "Option::is_none")]
+    captured_swipe: Option<gesture::Swipe>,
 }
 
 // On macOS Tao reports the global cursor at the primary scale, but a
@@ -624,9 +648,12 @@ pub async fn mouse_position(
                     // Pace the lease in Rust so a throttled JS timer cannot
                     // stall motion. A late ping cannot renew a newer panel.
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    if let Some(available) = on_main(&window, move |_| mac::renew(id)).await? {
+                    if let Some((available, swipe)) =
+                        on_main(&window, move |_| mac::renew(id)).await?
+                    {
                         sample.session = Some(id);
                         sample.gesture_tap = Some(available);
+                        sample.captured_swipe = swipe;
                     }
                 }
                 "release" => on_main(&window, move |_| mac::finish(id, None)).await??,
@@ -970,10 +997,14 @@ mod tests {
 
     #[test]
     fn edge_commits_only_the_current_completed_mac_swipe() {
-        use gesture::{DockSwipe, Phase::*, Swipe, dock_frame};
-        let mut swipe = DockSwipe::default();
-        let mut send = |phase, motion, p| swipe.update(dock_frame(phase, motion, p, 0., false));
-        assert_eq!(send(End, 1, 0.6), None);
+        use gesture::{Gesture, Phase::*, Swipe};
+        let mut swipe = mac_swipe::Swipes::default();
+        let mut send = |phase, motion, p| {
+            swipe
+                .dock(phase, motion, p, 0., false)
+                .and_then(Gesture::dock_action)
+        };
+        assert_eq!(send(End, 1, 0.6), Some(Swipe::SpaceRight));
         assert_eq!(send(Begin, 1, 0.), None);
         assert_eq!(send(Change, 1, 0.6), None);
         assert_eq!(send(End, 1, 0.), Some(Swipe::SpaceRight));
@@ -1197,6 +1228,7 @@ mod tests {
                     gesture: None,
                     pixels: None,
                     gesture_keys: false,
+                    dock_action: None,
                 },
                 false,
             )
@@ -1223,11 +1255,138 @@ mod tests {
             gesture: None,
             pixels: None,
             gesture_keys: false,
+            dock_action: None,
         };
         apply(&mut m, &mut held, &mut None, &packet, true).unwrap();
         assert_eq!(m.pos, (0, 0));
         assert!(m.presses.is_empty());
         assert_eq!((held, m.scroll, m.horizontal), (0, 0, 0));
+    }
+
+    // TwinDesk's Mac helper commits a meaning on the terminal packet. The
+    // Windows receiver should not need earlier animation samples to interpret it.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn mac_completion_survives_wire_roundtrip_without_a_windows_animation() {
+        use enigo::Key;
+        use gesture::{Phase::End, dock_frame};
+        let key = pointer_cipher(&[4; 32]);
+        let nonce = uuid::Uuid::new_v4().to_string();
+        for (axis, progress, modern, meaning, primary) in [
+            (1, -0.4, false, "spaceLeft", Key::LeftArrow),
+            (1, 0.4, true, "spaceRight", Key::RightArrow),
+            (2, -0.6, false, "overview", Key::Tab),
+            (2, 0.6, true, "overview", Key::Tab),
+            (2, -0.6, true, "appWindows", desktop_key()),
+        ] {
+            let route = serde_json::from_str(r#"{"display":[0,0,1920,1080,1],"vertical":false,"forward":true,"x":200,"y":500,"keyboard":true}"#).unwrap();
+            let mut stream = stream::Stream::new(route).unwrap();
+            let mut events = stream::Events::default();
+            events.gesture(dock_frame(End, axis, progress, 0., modern));
+            let mut packet = stream
+                .update(0., 0., events, Duration::ZERO)
+                .unwrap()
+                .unwrap();
+            packet.prepare_gesture(true);
+            let json = serde_json::to_string(&(&nonce, &packet)).unwrap();
+            let mut sealed = seal(&key, json).unwrap();
+            assert!(sealed.len() <= 512);
+            let (received, mut packet): (String, Packet) =
+                serde_json::from_str(&open(&key, &mut sealed).unwrap()).unwrap();
+            assert_eq!(received, nonce);
+            let mut mouse = MockMouse::default();
+            let mut playback = receiver::Playback::new(true);
+            playback.deliver(&mut mouse, &packet, false, false).unwrap();
+            assert!(mouse.keys.is_empty());
+            assert_eq!(
+                serde_json::to_value(&packet).unwrap()["dockAction"],
+                meaning
+            );
+            playback.deliver(&mut mouse, &packet, false, true).unwrap();
+            assert_eq!(
+                mouse
+                    .keys
+                    .iter()
+                    .filter(|(_, d)| *d == Direction::Click)
+                    .count(),
+                1
+            );
+            assert!(mouse.keys.contains(&(primary, Direction::Click)));
+            assert!(mouse.keys.contains(&(Key::Meta, Direction::Press)));
+            assert!(mouse.keys.contains(&(Key::Meta, Direction::Release)));
+            mouse.keys.clear();
+            packet.gesture_keys = false;
+            playback.deliver(&mut mouse, &packet, false, true).unwrap();
+            assert!(mouse.keys.is_empty());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn swipe_grant_is_local_and_cannot_authorize_other_shortcuts_or_text() {
+        use gesture::{Gesture, Phase::*, Swipe::*, dock_frame};
+        let mut mouse = MockMouse::default();
+        let mut playback = receiver::Playback::new(true);
+        let mut p: Packet =
+            serde_json::from_str(r#"{"x":20,"y":40,"wheel":0,"buttons":0}"#).unwrap();
+        p.gesture = Some(dock_frame(End, 1, 0.5, 0., false));
+        p.prepare_gesture(false);
+        playback.deliver(&mut mouse, &p, false, false).unwrap();
+        assert!(mouse.keys.is_empty());
+        playback.allow_swipes = true;
+        p.dock_action = Some(Launcher);
+        playback.deliver(&mut mouse, &p, false, false).unwrap();
+        assert!(mouse.keys.is_empty());
+        for frame in [
+            Gesture::Swipe { action: Launcher },
+            Gesture::Swipe { action: NextApp },
+            Gesture::SmartZoom,
+            Gesture::Zoom {
+                phase: Begin,
+                delta: 0.8,
+            },
+            dock_frame(End, 3, -0.6, 0., false),
+            dock_frame(Cancel, 1, 0.4, 0., false),
+            dock_frame(End, 2, 0.09, 0., false),
+        ] {
+            p.gesture = Some(frame);
+            p.prepare_gesture(true);
+            playback.deliver(&mut mouse, &p, false, false).unwrap();
+        }
+        assert!(mouse.keys.is_empty());
+        assert_eq!(mouse.scroll, 0);
+        for frame in [
+            dock_frame(Begin, 1, 0., 0., false),
+            dock_frame(Change, 1, 0.4, 0., false),
+            dock_frame(End, 1, 0.6, 0., false),
+            Gesture::Swipe { action: Overview },
+        ] {
+            p.gesture = Some(frame);
+            p.prepare_gesture(false);
+            playback.deliver(&mut mouse, &p, true, true).unwrap();
+            playback.deliver(&mut mouse, &p, false, false).unwrap();
+        }
+        let clicks: Vec<_> = mouse
+            .keys
+            .iter()
+            .filter_map(|&(k, d)| (d == Direction::Click).then_some(k))
+            .collect();
+        assert_eq!(clicks, [enigo::Key::RightArrow, enigo::Key::Tab]);
+        p.stroke = Some(
+            serde_json::from_str(
+                r#"{"key":"x","primary":false,"ctrl":false,"alt":false,"shift":false}"#,
+            )
+            .unwrap(),
+        );
+        assert!(playback.deliver(&mut mouse, &p, false, false).is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn desktop_key() -> enigo::Key {
+        #[cfg(windows)]
+        return enigo::Key::D;
+        #[cfg(not(windows))]
+        enigo::Key::Unicode('d')
     }
 
     #[test]
@@ -1248,6 +1407,7 @@ mod tests {
                 velocity: -98.12345678912345,
             }),
             gesture_keys: true,
+            dock_action: None,
             stroke: None,
         };
         let json = serde_json::to_string(&(&challenge, &packet)).unwrap();

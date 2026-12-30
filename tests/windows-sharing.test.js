@@ -23,6 +23,7 @@ async function click(label, container = view) {
 }
 const tab = label => click(label, view.get(".app-navigation"));
 const panel = () => view.getComponent(MouseShare);
+const swipeOption = () => panel().findAll("label").find(l => l.text().includes("允许三指和四指手势"))?.get("input");
 
 describe.each(["windows", "macos", "linux"])("%s persistent LAN sharing", platform => {
 beforeEach(() => {
@@ -54,6 +55,61 @@ afterEach(() => {
   view = undefined;
   localStorage.clear();
   vi.useRealTimers();
+});
+
+if (platform === "windows") it("grants mouse swipes separately, preserves them through a keyboard upgrade and resets on stop", async () => {
+  await launch();
+  await tab("局域网互传");
+  expect(swipeOption().element.checked).toBe(false);
+  await swipeOption().setValue(true);
+  await click("允许对方控制本机鼠标", panel());
+  expect(calls("mouse_allow")).toEqual([{link:peer.link,swipes:true}]);
+  const input = {mode:"receive",keyboard:false,clipboard:false,swipes:true};
+  expect(calls("remember_lan_input")).toEqual([{link:peer.link,input}]);
+  expect(panel().text()).toContain("允许三指和四指切换虚拟桌面、打开任务视图和显示桌面，不授予文字输入");
+  await click("允许对方同时控制键盘", panel());
+  expect(calls("mouse_allow").at(-1)).toEqual({link:peer.link,swipes:true,keyboard:true,upgrade:true});
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:peer.link,input:{...input,keyboard:true}});
+  await click("停止共享鼠标", panel());
+  expect(swipeOption().element.checked).toBe(false);
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:peer.link,input:null});
+});
+
+if (platform === "windows") it("does not transfer a pending swipe choice to another peer, typing or sending", async () => {
+  snapshot.connections.push({name:"另一台",link:"second"});
+  snapshot.input_preferences.second = null;
+  await launch();
+  await tab("局域网互传");
+  await swipeOption().setValue(true);
+  await panel().get(".layout + label select").setValue("second");
+  await flushPromises();
+  expect(swipeOption().element.checked).toBe(false);
+  await swipeOption().setValue(true);
+  await click("仅允许键盘输入", panel());
+  expect(calls("mouse_allow")).toEqual([{link:"second",typing:true,keyboard:true}]);
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:"second",input:{mode:"typing",clipboard:false}});
+  await click("停止接收键盘", panel());
+  await swipeOption().setValue(true);
+  await click("开启跨屏", panel());
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:"second",input:{mode:"send",keyboard:false,clipboard:false}});
+  expect(calls("mouse_allow")).toHaveLength(1);
+});
+
+it("restores explicit swipes only on Windows, and never infers them for a legacy mouse grant", async () => {
+  resume = "active";
+  const mouse = {mode:"receive",keyboard:false,clipboard:false};
+  snapshot.input_preferences[peer.link] = {...mouse,swipes:true};
+  await launch();
+  expect(calls("mouse_allow")).toEqual([platform === "windows" ? {link:peer.link,swipes:true} : {link:peer.link}]);
+  snapshot.connections = [{...peer,link:"legacy"}];
+  snapshot.input_preferences = {legacy:mouse};
+  await tick(4000);
+  expect(calls("mouse_allow").at(-1)).toEqual({link:"legacy"});
+  await tab("局域网互传");
+  if (platform === "windows") expect(panel().text()).toContain("停止共享后勾选「允许三指和四指手势」");
+  await click("停止共享鼠标", panel());
+  if (platform !== "windows") expect(swipeOption()).toBeUndefined();
+  if (platform === "macos") expect(panel().text()).toContain("开启跨屏（仅鼠标）也能使用三指和四指手势");
 });
 
 it("shows a pending keyboard request across tabs and only upgrades by explicit local approval", async () => {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import MacGestureAccess from "./MacGestureAccess.vue";
 import FeaturePanel from "./FeaturePanel.vue";
-import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
+import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard, Touchpad } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 import { beginTrace, reasonFor, record, type Step } from "./operationLog";
@@ -179,11 +179,15 @@ function scroll(event: WheelEvent) {
 let changes: number[] = [];
 let flushKeys: (() => void) | undefined;
 
-const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
+const {keyboard, swipes, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
   useSharedInput(selected, platform, stop, () => flushKeys?.());
 
-// Keep the user's choice for the next crossing, but never capture keys or
-// enable gesture shortcuts before this crossing's keyboard probe succeeds.
+const receiveSwipes = computed(() => platform.value === "windows" && mode.value === "receive" &&
+  !onlyKeys.value && swipes.value);
+const swipeHint = "允许三指和四指切换虚拟桌面、打开任务视图和显示桌面，不授予文字输入。";
+const macSwipeHint = "控制 Windows 时，请对方先勾选「允许三指和四指手势」再允许鼠标控制。这样开启跨屏（仅鼠标）也能使用三指和四指手势。";
+
+// Never capture keys before this crossing's keyboard probe succeeds.
 const keyboardActive = ref(false);
 const keyboardDeferred = ref(false);
 const grantPending = ref(false);
@@ -220,8 +224,9 @@ let preferenceRevision = 0;
 function preference(): InputPreference | null {
   const clipboard = clips.value;
   if (mode.value === "receive" && onlyKeys.value) return {mode:"typing", clipboard};
-  if (mode.value !== "idle" && mode.value !== "typing")
-    return {mode:mode.value === "receive" ? "receive" : "send", keyboard:keyboard.value, clipboard};
+  if (mode.value === "receive")
+    return {mode:"receive", keyboard:keyboard.value, clipboard, ...(receiveSwipes.value ? {swipes:true} : {})};
+  if (mode.value !== "idle" && mode.value !== "typing") return {mode:"send", keyboard:keyboard.value, clipboard};
   return clipboard ? {mode:"clipboard"} : null;
 }
 function remember(enabled: boolean, link = selected.value) {
@@ -278,6 +283,7 @@ watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]
   if (!saved || inUse.value || !peer.value) return;
   remembered.value = true;
   if (saved.mode === "receive" || saved.mode === "send") keyboard.value = saved.keyboard;
+  swipes.value = platform.value === "windows" && saved.mode === "receive" && saved.swipes === true;
   if (saved.mode === "receive" || saved.mode === "typing") void allow(saved.mode === "typing");
   else if (saved.mode === "send") arm();
   if (saved.mode === "clipboard" || saved.clipboard) void toggleClips();
@@ -286,6 +292,8 @@ watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]
 let crossingTrace: ReturnType<typeof beginTrace> | undefined;
 const background = ref(false);
 const gestureTapUnavailable = ref(false);
+const swipeLabels = {spaceLeft:"右滑", spaceRight:"左滑", overview:"上滑", appWindows:"下滑"};
+const capturedSwipe = ref<keyof typeof swipeLabels>();
 let nativeSession: number | undefined;
 let padSession: number | undefined;
 type Swipe = {kind:"swipe"; action:"nextApp" | "previousApp" | "spaceLeft" | "spaceRight" | "overview" | "desktop"};
@@ -293,6 +301,7 @@ type ControlSample = Sample & {
   background?: boolean;
   session?: number;
   gestureTap?: boolean;
+  capturedSwipe?: keyof typeof swipeLabels;
   swipe?: Swipe;
 };
 function releaseInput(session: number) {
@@ -425,6 +434,7 @@ async function allow(typing = false, upgrade = false, manual = false) {
     grantPending.value = true;
     await invoke("mouse_allow", {
       link: selected.value, ...(keyboard.value ? { keyboard: true } : {}),
+      ...(receiveSwipes.value ? { swipes:true } : {}),
       ...(typing ? { typing:true } : {}), ...(upgrade ? { upgrade:true } : {}),
     });
     if (generation !== id) {
@@ -556,6 +566,7 @@ function arm() {
       const current = await position("renew");
       if (current.session !== session || nativeSession !== session || generation !== id) return;
       if (current.gestureTap !== undefined) gestureTapUnavailable.value = !current.gestureTap;
+      capturedSwipe.value = current.capturedSwipe;
     }
   }
   async function tick(delay?: number) {
@@ -627,6 +638,7 @@ function arm() {
             if (id !== generation) return releaseInput(session);
             nativeSession = session;
             gestureTapUnavailable.value = gestureTap === false;
+            capturedSwipe.value = undefined;
           } else {
             if (platform.value === "windows" && keyboardActive.value) {
               // Only subscribe after an authenticated entry. Missing precision
@@ -847,7 +859,12 @@ onUnmounted(() => {
         </label>
         <div class="setting">
           <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" v-model="keyboard" /></label>
-          <small>键盘输入和需要快捷键的手势都需双方开启。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+          <small>双方开启后可输入文字、使用快捷键和触控板手势。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+          <small v-if="platform === 'macos'">{{ macSwipeHint }}</small>
+        </div>
+        <div v-if="platform === 'windows'" class="setting">
+          <label class="sharing-option"><Touchpad :size="17"/>允许三指和四指手势<input type="checkbox" v-model="swipes" :disabled="!peer" /></label>
+          <small>对方仅共享鼠标时也能使用。{{ swipeHint }}</small>
         </div>
         <small>允许后，对方可以移动鼠标、点击、滚动和使用触控板手势。仅授权可信设备。</small>
         <button :disabled="!peer" @click="startSharing('receive')">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
@@ -873,6 +890,7 @@ onUnmounted(() => {
       <template v-else-if="mode === 'control' && background">
         <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · 移回{{ opposite[side] }}边缘返回</p>
         <small v-if="keyboardDeferred" role="status">{{ keyboardHint }}</small>
+        <small v-if="capturedSwipe" role="status">Mac 已识别{{ swipeLabels[capturedSwipe] }}。<template v-if="!keyboardActive">若 Windows 未响应，请确认对方已勾选「允许三指和四指手势」。</template></small>
         <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请检查 Mac「隐私与安全性」中的「辅助功能」和「输入监控」，退出并重新打开 AutoBackup。</small>
         <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>
@@ -908,6 +926,9 @@ onUnmounted(() => {
         <small v-else-if="keyboard">已选择键盘跨屏，连接时将验证对方授权。</small>
         <template v-else>
           <small v-if="keyboardRequested" role="status">{{ peer?.name }} 请求同时使用键盘。允许后，对方下次跨屏时可输入文字和快捷键。</small>
+          <small v-else-if="receiveSwipes">{{ swipeHint }}</small>
+          <small v-else-if="mode === 'receive' && platform === 'windows'">当前仅共享鼠标。如需手势，请停止共享后勾选「允许三指和四指手势」，再允许鼠标控制。</small>
+          <small v-else-if="mode === 'armed' && platform === 'macos'">{{ macSwipeHint }}</small>
           <small v-else>当前仅共享鼠标。两端都需开启键盘共享。</small>
           <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
         </template>

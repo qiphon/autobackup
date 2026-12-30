@@ -23,7 +23,12 @@ pub(super) struct Trusted {
 #[serde(rename_all = "lowercase", tag = "mode", deny_unknown_fields)]
 pub enum InputPreference {
     Send { keyboard: bool, clipboard: bool },
-    Receive { keyboard: bool, clipboard: bool },
+    Receive {
+        keyboard: bool,
+        clipboard: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        swipes: bool,
+    },
     Typing { clipboard: bool },
     Clipboard,
 }

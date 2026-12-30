@@ -1,7 +1,8 @@
-// Each tap lives on the panel's main run loop and watches only gesture event
-// types. Neither the tap nor its callback observes keys or pointer motion.
-use super::gesture::{DockSwipe, Gesture, Phase, Swipe};
-use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
+// The gesture taps live on the main run loop. They pass through scrolling
+// and never observe keys or pointer motion.
+use super::gesture::{Gesture, Phase, Swipe};
+use super::mac_swipe::{Swipes, phase};
+use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType, NSTouchPhase};
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
@@ -42,6 +43,10 @@ pub(super) fn access(request: bool) -> Result<&'static str, String> {
             CGRequestListenEventAccess();
         }
         ("monitoring", "Privacy_ListenEvent")
+    } else if Tap::at(Location::HIDEventTap).is_none() {
+        // TCC may still list an older installation as permitted. Exercise
+        // the same active tap used during a crossing and immediately drop it.
+        ("tap", "Privacy_Accessibility")
     } else {
         return Ok("ready");
     };
@@ -75,9 +80,13 @@ impl Tap {
 
     fn at(location: Location) -> Option<Self> {
         let run_loop = CFRunLoop::main()?;
+        // Include a public pointer event in the mask alongside the private
+        // gesture types, as in TwinDesk. AppKit still owns ordinary scrolls.
         let mask = [18, 19, 20, 29, 30, 31, 32]
             .into_iter()
-            .fold(0, |m, event| m | (1u64 << event));
+            .fold(1u64 << CGEventType::ScrollWheel.0, |m, event| {
+                m | (1u64 << event)
+            });
         let port = {
             // SAFETY: The static callback uses no context pointer. Its only
             // run loop source is installed on the main thread below.
@@ -143,13 +152,12 @@ impl Drop for Tap {
     }
 }
 
-// The edge window is a separate WebKit surface. Only handle Dock controls
+// The edge window is a separate WebKit surface. Forward completed swipes
 // here, leaving scrolling and other webview events to the window.
 struct Edge {
     owner: usize,
     taps: Vec<Tap>,
-    dock: Option<u8>,
-    swipe: DockSwipe,
+    swipes: Swipes,
     send: Box<dyn Fn(Swipe)>,
 }
 
@@ -162,8 +170,7 @@ pub(super) fn start_edge(owner: usize, send: impl Fn(Swipe) + 'static) {
     EDGE.set(Some(Edge {
         owner,
         taps,
-        dock: None,
-        swipe: DockSwipe::default(),
+        swipes: Swipes::default(),
         send: Box::new(send),
     }));
 }
@@ -175,7 +182,12 @@ pub(crate) fn stop_edge(owner: usize) {
 }
 
 fn capture_edge(event: &CGEvent) -> bool {
-    if CGEvent::integer_value_field(Some(event), HID_KIND) != 23 {
+    let int = |field| CGEvent::integer_value_field(Some(event), field);
+    let control = dock_control(event);
+    let companion = (matches!(int(HID_KIND), 61 | 62) && int(Field(117)) == 23)
+        || (CGEvent::r#type(Some(event)).0 == 29 && int(Field(41)) == 33231);
+    let touch = plain_touch(event);
+    if !control && !companion && !touch {
         return false;
     }
     EDGE.with(|slot| {
@@ -196,9 +208,23 @@ fn capture_edge(event: &CGEvent) -> bool {
         {
             return false;
         }
-        if let Some(frame) = decode(event, &mut edge.dock)
-            && let Some(action) = edge.swipe.update(frame)
-        {
+        let action = if control {
+            decode(event, &mut edge.swipes).and_then(Gesture::dock_action)
+        } else if touch {
+            let Some(ns) = NSEvent::eventWithCGEvent(event) else {
+                return false;
+            };
+            if ns.r#type() != NSEventType::Gesture || ns.allTouches().is_empty() {
+                return false;
+            }
+            match local(&ns, &mut edge.swipes) {
+                Some(Gesture::Swipe { action }) => Some(action),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(action) = action {
             (edge.send)(action);
         }
         true
@@ -227,6 +253,9 @@ unsafe extern "C-unwind" fn filter(
         });
         return event.as_ptr();
     }
+    if kind == CGEventType::ScrollWheel {
+        return event.as_ptr();
+    }
     // SAFETY: Quartz lends the event only for this callback. Pass it back
     // unchanged, or consume it without retaining or releasing it.
     let borrowed = unsafe { event.as_ref() };
@@ -239,7 +268,34 @@ unsafe extern "C-unwind" fn filter(
     }
 }
 
-pub(super) fn local(event: &NSEvent) -> Option<Gesture> {
+pub(super) fn local(event: &NSEvent, swipes: &mut Swipes) -> Option<Gesture> {
+    if event.r#type() == NSEventType::Gesture {
+        let touches = event.touchesMatchingPhase_inView(NSTouchPhase::Any, None);
+        if touches.is_empty() {
+            // A Dock marker with no contacts is not a finger lift.
+            return None;
+        }
+        let mut active = Vec::with_capacity(4);
+        let mut cancelled = false;
+        for t in touches.iter() {
+            cancelled |= t.phase().contains(NSTouchPhase::Cancelled);
+            if t.phase().intersects(NSTouchPhase::Touching) && !t.isResting() {
+                let pos = t.normalizedPosition();
+                // SAFETY: NSTouch.identity conforms to NSObjectProtocol. Copies
+                // may have different addresses but have the same hash. Reject
+                // collisions within a frame, never send identities or positions.
+                let id: usize = unsafe { objc2::msg_send![&*t.identity(), hash] };
+                active.push((id, pos.x, pos.y));
+            }
+        }
+        return swipes.touches(&active, cancelled);
+    }
+    if matches!(
+        event.r#type(),
+        NSEventType::Magnify | NSEventType::SmartMagnify | NSEventType::Rotate | NSEventType::Swipe
+    ) {
+        swipes.cancel_contacts();
+    }
     match event.r#type() {
         NSEventType::Magnify => {
             let p = event.phase();
@@ -271,47 +327,73 @@ pub(super) fn local(event: &NSEvent) -> Option<Gesture> {
     }
 }
 
-pub(super) fn decode(event: &CGEvent, dock: &mut Option<u8>) -> Option<Gesture> {
-    let int = |field| CGEvent::integer_value_field(Some(event), field);
-    if int(HID_KIND) != 23 {
-        return local(&*NSEvent::eventWithCGEvent(event)?);
-    }
-    let primary = int(PHASE) & 15;
-    let flags = if primary != 0 {
-        primary
+fn dock_control(event: &CGEvent) -> bool {
+    CGEvent::integer_value_field(Some(event), HID_KIND) == 23
+        || CGEvent::r#type(Some(event)).0 == 30
+}
+
+fn plain_touch(event: &CGEvent) -> bool {
+    CGEvent::r#type(Some(event)).0 == 29
+        && matches!(CGEvent::integer_value_field(Some(event), HID_KIND), 0 | 11)
+        && CGEvent::integer_value_field(Some(event), Field(41)) != 33231
+}
+
+// Swallow all system gestures and their series markers during a crossing.
+// For a plain, unclassified touch, the CGEvent copy may not contain NSTouch
+// objects yet. Let AppKit attach them and deliver it to the key panel instead.
+pub(super) fn capture_panel(
+    event: &CGEvent,
+    swipes: &mut Swipes,
+    events: &mut super::stream::Events,
+) -> bool {
+    let gesture = if dock_control(event) {
+        decode(event, swipes)
     } else {
-        int(Field(134)) & 15
+        let pending = plain_touch(event);
+        let Some(ns) = NSEvent::eventWithCGEvent(event) else {
+            return !pending;
+        };
+        if pending && ns.r#type() == NSEventType::Gesture && ns.allTouches().is_empty() {
+            return false;
+        }
+        local(&ns, swipes)
     };
-    let phase = match flags {
-        flags if flags & 8 != 0 => Phase::Cancel,
-        flags if flags & 4 != 0 => Phase::End,
-        flags if flags & 1 != 0 => Phase::Begin,
-        2 => Phase::Change,
-        _ => return None,
-    };
-    // Some end packets carry no direction. Only reuse a value from this swipe.
-    if phase == Phase::Begin || dock.is_none() {
-        *dock = [MOTION, Field(165)].into_iter().find_map(|field| {
-            u8::try_from(int(field))
-                .ok()
-                .filter(|v| (1..=4).contains(v))
-        });
+    if let Some(gesture) = gesture {
+        events.gesture(gesture);
     }
-    let motion = (*dock)?;
-    if matches!(phase, Phase::End | Phase::Cancel) {
-        *dock = None;
-    }
-    let mut progress = CGEvent::double_value_field(Some(event), PROGRESS);
+    true
+}
+
+fn decode(event: &CGEvent, swipes: &mut Swipes) -> Option<Gesture> {
+    let int = |field| CGEvent::integer_value_field(Some(event), field);
+    let double = |field| CGEvent::double_value_field(Some(event), field);
+    // Some drivers expose motion as a double or float bits; some omit
+    // it on lift. Resolve these representations only for known Dock axes.
+    let motion = [MOTION, Field(165)]
+        .into_iter()
+        .find_map(|field| {
+            let value = int(field);
+            [
+                value as f64,
+                double(field),
+                f64::from(f32::from_bits(value as u32)),
+            ]
+            .into_iter()
+            .find(|n| (1.0..=4.0).contains(n) && n.fract() == 0.)
+            .map(|n| n as u8)
+        })
+        .unwrap_or(0);
+    let mut progress = double(PROGRESS);
     if progress == 0. {
         progress = f64::from(f32::from_bits(int(Field(135)) as u32));
     }
-    Some(super::gesture::dock_frame(
-        phase,
+    swipes.dock(
+        phase(int(PHASE), int(Field(134))),
         motion,
         progress,
-        CGEvent::double_value_field(Some(event), VELOCITY),
+        double(VELOCITY),
         modern_dock(),
-    ))
+    )
 }
 
 fn tagged(kind: u32) -> Option<CFRetained<CGEvent>> {
@@ -426,7 +508,7 @@ mod tests {
 
     #[test]
     fn dock_control_and_marker_are_tagged_and_round_trip_without_posting() {
-        let mut dock = None;
+        let mut dock = Swipes::default();
         for phase in [
             Phase::Begin,
             Phase::Change,
@@ -452,11 +534,28 @@ mod tests {
                 }
             });
             assert_eq!(types, [30, 29]);
-            assert_eq!(
-                dock.is_some(),
-                matches!(phase, Phase::Begin | Phase::Change)
-            );
         }
+    }
+
+    #[test]
+    fn standalone_control_without_hid_subtype_uses_alternate_fields_once() {
+        let mut swipes = Swipes::default();
+        let mut events = super::super::stream::Events::default();
+        let event = tagged(30).unwrap();
+        CGEvent::set_type(Some(&event), CGEventType(30));
+        for (field, value) in [
+            (Field(165), 1),
+            (Field(134), 4),
+            (Field(135), i64::from(0.5f32.to_bits())),
+        ] {
+            CGEvent::set_integer_value_field(Some(&event), field, value);
+        }
+        assert!(dock_control(&event));
+        for _ in 0..2 {
+            assert!(capture_panel(&event, &mut swipes, &mut events));
+        }
+        assert_eq!(events.gestures.len(), 1);
+        assert_eq!(events.gestures[0].dock_action(), Some(Swipe::SpaceRight));
     }
 
     #[test]

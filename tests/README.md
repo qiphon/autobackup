@@ -63,6 +63,8 @@ bash gradlew --offline :tauri-plugin-autobackup-permissions:clean :tauri-plugin-
 | 四边穿屏与返回、按住修饰键穿屏、Scroll Lock/F14、Esc | `tests/input-edge.test.js`、`src-tauri/src/input_edge.rs` |
 | `inputlane-kvm` 的移动与点击顺序、拒绝重放、切换授权 | `crates/lan-transfer/src/socket_tests.rs` 和 `sharing/input/tests.rs`，Linux 上用不同回环地址配对 |
 | `remote-input` 的按下与抬起映射、修饰键修复、中断复位、接收权限 | `src-tauri/src/input_desktop/tests.rs` 和 `src-tauri/src/input/tests.rs` |
+| [TwinDesk b1f905b](https://github.com/InukaAsith/TwinDesk/tree/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b) 的 Mac 滑动结束动作、系统版本方向、Windows 快捷键，以及多指触点、取消、去重与队列积压 | `src-tauri/src/pointer.rs` 和 `pointer/{mac_contacts,mac_swipe,quartz,stream}.rs`，Quartz 事件用例需在 macOS 上执行 |
+| 接收端手势授权、旧授权与按设备恢复、手势权限提示 | `tests/windows-sharing.test.js`、`tests/mouse-crossing.test.js` 和 `crates/lan-transfer/src/socket_tests.rs` |
 | Android 指针、拖拽及滚轮手势、编辑选区、授权超时 | `RemoteInputTest.kt` |
 
 ## 真机验收
@@ -90,8 +92,9 @@ bash gradlew --offline :tauri-plugin-autobackup-permissions:clean :tauri-plugin-
 | 触控板滚动 | 双方升级后在 Mac 授予辅助功能权限。分别在主窗口前台和最小化时跨屏，双指慢滚、横滚、快速滚动后立刻点击 | 只有被控端滚动，Mac 接收端能响应小于一行的位移。点击位置正确，连续操作无需重新授权 |
 | Mac 系统手势 | 在被控 Mac 打开支持捏合的应用并创建两个桌面。从另一台 Mac 捏合、左右切换桌面、上滑进入调度中心，再做一次中途撤销的滑动 | 缩放和桌面切换发生在被控端，控制端不切换桌面，取消时不切换。按 Esc、回屏或切换设备后本机手势恢复 |
 | Mac 控制 Windows | Windows 创建两个虚拟桌面并允许键盘和鼠标。在 Mac 分别使用「开启跨屏」和「桌面穿屏」，按系统配置用三指或四指左右、上下滑，测试取消、失焦、回屏和 Esc | 每次完整滑动仅在 Windows 切换一次虚拟桌面、打开任务视图或显示桌面，Mac 不切换空间。取消不执行，失焦或退出后手势只在 Mac 生效 |
+| 仅鼠标和手势 | Windows 只勾选「允许三指和四指手势」后允许鼠标。Mac 选仅鼠标，分别用三指、四指上下滑和左右滑，快速收回手指取消，尝试输入文字和双指滚动。断开后重新连接 | Mac 短暂显示识别的方向。Windows 每次只执行一个桌面动作，取消、双指滚动和捏合均不切桌面，不接收文字。已记住的同一配对恢复授权，其他设备不获得该权限 |
 | Mac 手势权限 | 在 Mac 撤销辅助功能或输入监控，打开控制面板，再按提示授权、重启并重新跨屏 | 进入面板不会主动申请权限，按按钮才打开相应设置。授权后提示消失，缺失权限不阻塞普通鼠标 |
-| 跨平台手势 | 两端勾选「键盘跟随鼠标跨屏」，从 Mac 对 Windows 执行捏合和切换桌面。仅允许鼠标后重测 | 开启键盘共享时缩放与虚拟桌面快捷键生效。仅鼠标时不发送快捷键，普通移动和滚动仍可用 |
+| 跨平台手势 | 两端勾选「键盘跟随鼠标跨屏」，从 Mac 对 Windows 执行捏合和切换桌面。仅允许鼠标且不勾选手势后重测 | 开启键盘共享时缩放与虚拟桌面快捷键生效。仅鼠标时不发送快捷键，普通移动和滚动仍可用 |
 | Mac 三指、四指 | 分别在系统设置选三指或四指切换空间，测试 macOS 27 与早期版本互控、Mac 控制 Windows，开启键盘跟随 | 左右切换对端桌面，上滑调度中心或任务视图，下滑应用窗口或显示桌面。中途撤销、滑回原位及回屏后无额外动作 |
 | Windows 精准触控板 | 控制 Windows 和 Mac，分别测试三指左右滑、四指左右滑、三指和四指上下滑、双指滚动、依次抬指、Esc 和失焦 | 三指横滑切应用，四指横滑切桌面，上滑总览，下滑显示桌面。一次滑动只执行一次，双指正常滚动，退出后不再转发。若系统先切换本地应用，禁用本机相应滑动后重测 |
 | 相册与文件夹共享 | 三台设备中仅向一台开启手机相册和多层目录，新拍照片和视频并进入子目录，覆盖安装后自动重连 | 授权端可浏览、播放、拖动进度和保存，重连恢复权限，另一台设备与网页不可见，关闭后旧编号失效 |

@@ -798,13 +798,52 @@ async fn approve_auto(
     result.unwrap()
 }
 
+#[test]
+fn swipe_consent_is_explicit_and_limited_to_mouse_receivers() {
+    use sharing::trust::InputPreference;
+    let legacy = serde_json::json!({"mode":"receive","keyboard":true,"clipboard":false});
+    let input: InputPreference = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        input,
+        InputPreference::Receive {
+            keyboard: true,
+            clipboard: false,
+            swipes: false
+        }
+    );
+    assert_eq!(serde_json::to_value(input).unwrap(), legacy);
+
+    let opted_in =
+        serde_json::json!({"mode":"receive","keyboard":false,"clipboard":false,"swipes":true});
+    let input: InputPreference = serde_json::from_value(opted_in.clone()).unwrap();
+    assert_eq!(
+        input,
+        InputPreference::Receive {
+            keyboard: false,
+            clipboard: false,
+            swipes: true
+        }
+    );
+    assert_eq!(serde_json::to_value(input).unwrap(), opted_in);
+    for invalid in [
+        serde_json::json!({"mode":"send","keyboard":false,"clipboard":false,"swipes":true}),
+        serde_json::json!({"mode":"typing","clipboard":false,"swipes":true}),
+    ] {
+        assert!(serde_json::from_value::<InputPreference>(invalid).is_err());
+    }
+}
+
 #[tokio::test]
 async fn input_preferences_follow_only_the_original_local_pairing() {
     use sharing::trust::{InputPreference, clear_input, forget};
     let fixture = Fixture::new();
     let alice = fixture.0.join("alice.json");
     let bob = fixture.0.join("bob.json");
-    let input = InputPreference::Receive { keyboard: true, clipboard: true };
+    let input = InputPreference::Receive {
+        keyboard: true,
+        clipboard: true,
+        swipes: true,
+    };
     let previous;
     {
         let (left, _) = fixture.device(2).await;

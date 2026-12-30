@@ -1,11 +1,16 @@
 // AppKit samples the background input panel independently of WKWebView and HTTP.
 // Only normalized, authorized packets enter the existing encrypted transport.
-use super::{Packet, gesture::Gesture, input::Stroke};
+use super::{
+    Packet,
+    gesture::{Gesture, Phase},
+    input::Stroke,
+};
 use serde::Deserialize;
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tokio::sync::Notify;
 
 pub(super) const PERIOD: Duration = Duration::from_millis(8);
+const MAX_PENDING: usize = 32;
 
 // One sender owns the challenge chain. Keep just the latest absolute position
 // during a slow reply, but preserve the position and order of discrete input.
@@ -27,6 +32,40 @@ struct Pending {
 struct Queued {
     packet: Packet,
     discrete: bool,
+}
+
+// Interleaved scroll and gesture samples can defeat adjacent merging. Preserve
+// the boundaries of each swipe and the newest change before its end: a Dock
+// end can carry zero progress, so preserving the end alone is insufficient.
+fn compact<T>(queue: &mut VecDeque<T>, inspect: impl Fn(&T) -> (bool, Option<Gesture>)) {
+    let (mut keep_dock, mut keep_zoom) = (true, true);
+    for item in std::mem::take(queue).into_iter().rev() {
+        let (discrete, gesture) = inspect(&item);
+        let keep = match gesture {
+            Some(Gesture::Dock {
+                phase: Phase::Change,
+                ..
+            }) => std::mem::take(&mut keep_dock),
+            Some(Gesture::Zoom {
+                phase: Phase::Change,
+                ..
+            }) => std::mem::take(&mut keep_zoom),
+            Some(
+                Gesture::Dock { .. }
+                | Gesture::Zoom { .. }
+                | Gesture::Swipe { .. }
+                | Gesture::Cancel,
+            ) => {
+                keep_dock = true;
+                keep_zoom = true;
+                true
+            }
+            _ => false,
+        };
+        if discrete || keep {
+            queue.push_front(item);
+        }
+    }
 }
 
 // Never merge across a click, key, gesture boundary or a change of gesture.
@@ -82,13 +121,16 @@ impl Feed {
                     .back_mut()
                     .is_some_and(|last| !last.discrete && merge_tail(&mut last.packet, &packet));
             if !merged {
-                if q.actions.len() >= 32 {
-                    // Interleaved scroll, swipe and pinch can defeat adjacent
-                    // merging. Discard stale gesture history, never a key or click.
+                if q.actions.len() >= MAX_PENDING {
+                    compact(&mut q.actions, |p| (p.discrete, p.packet.gesture));
+                }
+                if q.actions.len() >= MAX_PENDING {
+                    // No replaceable samples remain. Retain the existing
+                    // fail-safe for excessive boundaries, keys or clicks.
                     q.actions.retain(|p| p.discrete);
                     packet.gesture = Some(Gesture::Cancel);
                 }
-                if q.actions.len() < 32 {
+                if q.actions.len() < MAX_PENDING {
                     q.actions.push_back(Queued { packet, discrete });
                 } else if discrete {
                     q.actions.clear();
@@ -159,7 +201,10 @@ fn queue_gesture(queue: &mut VecDeque<Gesture>, gesture: Gesture) {
     if let Some(g) = gesture.bounded()
         && !queue.back_mut().is_some_and(|last| last.merge(g))
     {
-        if queue.len() >= 32 {
+        if queue.len() >= MAX_PENDING {
+            compact(queue, |g| (false, Some(*g)));
+        }
+        if queue.len() >= MAX_PENDING {
             // Abandon a pathological gesture sequence without losing the session.
             queue.clear();
             queue.push_back(Gesture::Cancel);
@@ -323,12 +368,14 @@ impl Stream {
             gesture,
             pixels,
             gesture_keys: false,
+            dock_action: None,
         }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::gesture::Swipe;
     use super::*;
 
     fn route() -> Route {
@@ -454,6 +501,99 @@ mod tests {
         let p = state.update(-500., 0., events, PERIOD).unwrap().unwrap();
         assert_eq!(p.gesture, Some(Gesture::Cancel));
         assert!(state.return_point().is_some());
+    }
+
+    fn dock(phase: Phase, progress: f64) -> Gesture {
+        Gesture::Dock {
+            phase,
+            motion: 1,
+            progress,
+            velocity: 0.,
+        }
+    }
+
+    #[test]
+    fn saturated_sampler_keeps_the_last_dock_change_end_and_discrete_swipe() {
+        let mut events = Events::default();
+        let swipe = Gesture::Swipe {
+            action: Swipe::Overview,
+        };
+        events.gesture(swipe);
+        events.gesture(dock(Phase::Begin, 0.));
+        for i in 1..=15 {
+            events.gesture(Gesture::SmartZoom);
+            events.gesture(dock(Phase::Change, i as f64 / 20.));
+        }
+        assert_eq!(events.gestures.len(), 32);
+        events.gesture(dock(Phase::End, 0.));
+        assert_eq!(
+            events.gestures,
+            [
+                swipe,
+                dock(Phase::Begin, 0.),
+                dock(Phase::Change, 0.75),
+                dock(Phase::End, 0.),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_ack_keeps_swipes_and_cancellation_through_scroll_pressure_until_return() {
+        let mut state = Stream::new(route()).unwrap();
+        let feed = Feed::default();
+        let swipe = Gesture::Swipe {
+            action: Swipe::SpaceRight,
+        };
+        let mut send = |gesture| {
+            let mut events = Events::default();
+            if let Some(g) = gesture {
+                events.gesture(g);
+            } else {
+                events.wheel = 1.;
+            }
+            let packet = state.update(0., 0., events, PERIOD).unwrap().unwrap();
+            assert!(feed.push(packet, None));
+        };
+        for _ in 0..16 {
+            send(None);
+            send(Some(Gesture::SmartZoom));
+        }
+        // The swipe arrives at the queue limit. Another full queue follows,
+        // this time with a missing offset on the final Dock control record.
+        send(Some(swipe));
+        send(Some(dock(Phase::Begin, 0.)));
+        for i in 1..=15 {
+            send(None);
+            send(Some(dock(Phase::Change, i as f64 / 20.)));
+        }
+        send(Some(dock(Phase::End, 0.)));
+        send(Some(dock(Phase::Begin, -0.6)));
+        send(Some(dock(Phase::Cancel, 0.)));
+        for expected in [
+            swipe,
+            dock(Phase::Begin, 0.),
+            dock(Phase::Change, 0.75),
+            dock(Phase::End, 0.),
+            dock(Phase::Begin, -0.6),
+            dock(Phase::Cancel, 0.),
+        ] {
+            let (p, _) = tokio::time::timeout(PERIOD, feed.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(p.gesture, Some(expected));
+            assert!(!p.gesture_keys);
+        }
+        send(Some(swipe));
+        let packet = state
+            .update(-500., 0., Events::default(), PERIOD)
+            .unwrap()
+            .unwrap();
+        assert!(!feed.push(packet, state.return_point()));
+        let (p, target) = feed.next().await.unwrap().unwrap();
+        assert!(target.is_some());
+        assert_eq!(p.gesture, Some(Gesture::Cancel));
     }
 
     #[tokio::test]

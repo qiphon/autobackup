@@ -37,7 +37,7 @@ pub(super) enum Gesture {
 }
 
 // Discrete swipes carry only a known desktop action. The receiver decides
-// how it is performed and still requires its own keyboard grant.
+// how it is performed and requires its own local grant.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Swipe {
@@ -81,6 +81,10 @@ impl Swipe {
             #[cfg(target_os = "macos")]
             Self::Launcher => chord(device, &[], Launchpad),
             Self::Overview => chord(device, &[Meta], Tab),
+            // Use the physical VK_D for the Windows shell, including with an IME active.
+            #[cfg(windows)]
+            Self::AppWindows | Self::Desktop => chord(device, &[Meta], D),
+            #[cfg(not(windows))]
             Self::AppWindows | Self::Desktop => chord(device, &[Meta], Unicode('d')),
             #[cfg(not(target_os = "macos"))]
             Self::Launcher => chord(device, &[], Meta),
@@ -104,37 +108,6 @@ impl Swipe {
     }
 }
 
-// The webview edge channel forwards one action per completed swipe, while
-// native pointer sessions stream all phases for interactive Mac playback.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Default)]
-pub(super) struct DockSwipe(Option<(u8, f64)>);
-
-#[cfg(any(target_os = "macos", test))]
-impl DockSwipe {
-    pub(super) fn update(&mut self, frame: Gesture) -> Option<Swipe> {
-        let previous = self.0.take();
-        let Gesture::Dock {
-            phase,
-            motion,
-            progress,
-            ..
-        } = frame.bounded()?
-        else {
-            return None;
-        };
-        match phase {
-            Phase::Begin | Phase::Change => self.0 = Some((motion, progress)),
-            Phase::End => {
-                let (_, last) = previous.filter(|(m, _)| *m == motion)?;
-                return Swipe::dock(motion, if progress == 0. { last } else { progress });
-            }
-            Phase::Cancel => {}
-        }
-        None
-    }
-}
-
 // Keep the existing wire convention (up is negative), regardless of the
 // sender's macOS version. Do not invert horizontal desktops or pinch.
 #[cfg(any(target_os = "macos", test))]
@@ -155,6 +128,34 @@ pub(super) fn dock_frame(
 }
 
 impl Gesture {
+    pub(super) fn dock_action(self) -> Option<Swipe> {
+        match self.bounded()? {
+            Self::Dock {
+                phase: Phase::End,
+                motion,
+                progress,
+                ..
+            } => Swipe::dock(motion, progress),
+            _ => None,
+        }
+    }
+
+    // This grant is deliberately narrower than keyboard access. In
+    // particular, pinch, app switching, and arbitrary key strokes are excluded.
+    pub(super) fn desktop_swipe(self) -> bool {
+        matches!(
+            self,
+            Self::Dock { motion: 1 | 2, .. }
+                | Self::Swipe {
+                    action: Swipe::SpaceLeft
+                        | Swipe::SpaceRight
+                        | Swipe::Overview
+                        | Swipe::AppWindows
+                        | Swipe::Desktop
+                }
+        )
+    }
+
     pub(super) fn bounded(self) -> Option<Self> {
         Some(match self {
             Self::Zoom { phase, delta } if delta.is_finite() => Self::Zoom {

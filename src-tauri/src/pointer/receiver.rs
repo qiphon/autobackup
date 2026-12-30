@@ -36,6 +36,7 @@ impl Device for Enigo {
 #[derive(Default)]
 pub(super) struct Playback {
     windows: bool,
+    pub(super) allow_swipes: bool,
     held: u8,
     position: Option<(u16, u16)>,
     gesture: gesture::Playback,
@@ -152,8 +153,20 @@ impl Playback {
     ) -> InputResult<()> {
         apply(mouse, &mut self.held, &mut self.position, packet, typing)?;
         if !typing && let Some(gesture) = packet.gesture {
-            self.gesture
-                .apply(mouse, gesture, keyboard && packet.gesture_keys);
+            let permitted = (keyboard && packet.gesture_keys)
+                || (self.windows && self.allow_swipes && gesture.desktop_swipe());
+            // The final action replaces (never supplements) the Windows
+            // animation. Validate it against the bounded sample at this end.
+            let frame = if self.windows
+                && let Some(action) = packet.dock_action
+                && gesture.dock_action() == Some(action)
+            {
+                self.gesture.cancel();
+                gesture::Gesture::Swipe { action }
+            } else {
+                gesture
+            };
+            self.gesture.apply(mouse, frame, permitted);
             if !mouse.release_modifiers() {
                 return Err(InputError::Simulate("interrupted gesture"));
             }

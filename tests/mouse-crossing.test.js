@@ -857,7 +857,7 @@ it("updates Mac gesture availability during a lease without restarting the mouse
   invoke.mockImplementation(async (cmd, args) => {
     const result = await normal(cmd, args);
     return cmd === "mouse_position" && args.mode === "renew"
-      ? { ...result, gestureTap: available } : result;
+      ? { ...result, gestureTap: available, capturedSwipe: available ? "overview" : undefined } : result;
   });
   await enter();
   await tick(450);
@@ -865,10 +865,12 @@ it("updates Mac gesture availability during a lease without restarting the mouse
   available = true;
   await tick(450);
   expect(view.text()).not.toContain("部分多指手势无法转发");
+  expect(view.text()).toContain("Mac 已识别上滑");
   expect(view.text()).toContain("正在控制 first");
   expect(calls("mouse_stream")).toHaveLength(1);
   stream.resolve(true);
   await flushPromises();
+  expect(view.text()).not.toContain("Mac 已识别上滑");
 });
 
 it.each([true, false])("uses native edge pacing and one panel while inactive (minimized: %s)", async hidden => {
@@ -1016,9 +1018,17 @@ it("warns before a Mac crossing when system gestures will stay local and opens s
   window.dispatchEvent(new Event("focus"));
   await flushPromises();
   expect(view.text()).toContain("打开输入监控");
+  missing = "tap";
+  window.dispatchEvent(new Event("focus"));
+  await flushPromises();
+  expect(view.text()).toContain("无法拦截系统手势");
+  expect(calls("mouse_gesture_access").at(-1)).toEqual({request:false});
+  await click("重新检查");
+  expect(calls("mouse_gesture_access").at(-1)).toEqual({request:false});
   missing = "ready";
   window.dispatchEvent(new Event("focus"));
   await flushPromises();
   expect(view.text()).not.toContain("打开输入监控");
+  expect(view.text()).not.toContain("无法拦截系统手势");
   expect(calls("mouse_send")).toHaveLength(0);
 });
