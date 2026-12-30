@@ -45,7 +45,9 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
       if (id !== generation) return;
       try {
         if (!await invoke("clip_lease", { stop:false })) return failed();
-        if (id === generation) timer = setTimeout(renew, 500);
+        if (id !== generation) return;
+        if (platform.value === "windows" && "__TAURI_INTERNALS__" in window) void renew();
+        else timer = setTimeout(renew, 500);
       } catch { failed(); }
     }
     try {

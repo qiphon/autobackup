@@ -89,6 +89,7 @@ pub async fn clip_start(
         let Ok(mut previous) = read(&mut board) else {
             return;
         };
+        let mut baseline_needed = false;
         let mut renewed = Instant::now();
         loop {
             match lease.recv_timeout(Duration::from_millis(200)) {
@@ -102,6 +103,12 @@ pub async fn clip_start(
             {
                 break;
             }
+            // Drain and authenticate incoming frames even while the Windows
+            // desktop is unavailable. Never buffer text for later injection.
+            let available = crate::input_desktop::available();
+            if !available {
+                baseline_needed = true;
+            }
             if let Ok(message) = inbox.try_recv() {
                 let Ok(frame) = open(&key, &mut message.body.to_vec()) else {
                     break;
@@ -109,17 +116,30 @@ pub async fn clip_start(
                 let Some(text) = frame.strip_prefix(&message.challenge).filter(|s| valid(s)) else {
                     break;
                 };
+                if !available {
+                    continue;
+                }
                 if board.set_text(text.to_owned()).is_err() {
+                    if cfg!(windows) {
+                        baseline_needed = true;
+                        continue;
+                    }
                     break;
                 }
-                // Use the native representation to suppress echoes after newline conversion.
-                let Ok(local) = read(&mut board) else { break };
-                previous = local;
+                // Read back native line endings before publishing local changes.
+                baseline_needed = true;
+            }
+            if !available {
                 continue;
             }
             let Ok(local) = read(&mut board) else {
                 continue;
             };
+            if baseline_needed {
+                baseline_needed = false;
+                previous = local;
+                continue;
+            }
             if local != previous {
                 previous = local;
                 if valid(&previous)
@@ -135,7 +155,16 @@ pub async fn clip_start(
 }
 
 #[tauri::command]
-pub fn clip_lease(window: WebviewWindow, state: State<'_, Session>, stop: bool) -> bool {
+pub async fn clip_lease(window: WebviewWindow, stop: bool) -> bool {
+    let renewed = renew(&window, &window.state::<Session>(), stop);
+    #[cfg(windows)]
+    if renewed {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    renewed
+}
+
+fn renew(window: &WebviewWindow, state: &Session, stop: bool) -> bool {
     if window.label() != "main" {
         return false;
     }

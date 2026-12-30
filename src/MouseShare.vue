@@ -382,8 +382,19 @@ function focused() {
   entryBlurred = false;
   restoreFocus();
 }
+// Windows can take the foreground for UAC. Drop capture and all queued input,
+// but keep clipboard and require a new inward move and authenticated crossing.
+function returnToWindowsEdge() {
+  const keys = keyboard.value;
+  stop("", true);
+  keyboard.value = keys;
+  arm();
+}
 function blur() {
   if (background.value) return; // AppKit checks the session's own focus.
+  if (platform.value === "windows" && (mode.value === "control" || mode.value === "checking" || enterRequested.value)) {
+    return returnToWindowsEdge();
+  }
   if ((mode.value === "armed" && enterRequested.value) || mode.value === "checking") entryBlurred = true;
   if (mode.value === "control" && activating()) {
     // WebKit can deliver the activation blur after the first packet. Suspend
@@ -427,8 +438,8 @@ async function allow(typing = false, upgrade = false, manual = false) {
       try {
         if (!await invoke("mouse_lease", { stop: false })) throw "无法接收鼠标，请检查辅助功能权限或重新授权。";
         if (generation !== id) return;
-        // macOS paces the reply in Rust, so the WebView can stay minimized.
-        if (platform.value === "macos" && "__TAURI_INTERNALS__" in window) void renew();
+        // Pace in Rust so background WebView timer throttling cannot expire consent.
+        if (["macos", "windows"].includes(platform.value) && "__TAURI_INTERNALS__" in window) void renew();
         else timer = setTimeout(renew, 400);
       } catch (e) { fail(id, e); }
     }
@@ -696,6 +707,12 @@ function arm() {
       }
     } catch (e) {
       if (generation !== id) return;
+      if (platform.value === "windows" && reasonFor(e) === "focus") {
+        if (mode.value !== "armed" || enterRequested.value) return returnToWindowsEdge();
+        ready = false;
+        timer = setTimeout(tick, 100);
+        return;
+      }
       if (crossingTrace) {
         crossingTrace("error", stage, reasonFor(e));
         crossingTrace = undefined;

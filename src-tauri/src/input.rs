@@ -124,9 +124,7 @@ impl Device {
             return false;
         }
         #[cfg(desktop)]
-        return events
-            .iter()
-            .all(|event| valid() && self.desktop.apply(event).is_ok());
+        return self.desktop.deliver(events, valid, cfg!(windows));
         #[cfg(target_os = "android")]
         return android(&self.app, "inputEvents", events).await.is_ok();
         #[cfg(target_os = "ios")]
@@ -176,7 +174,10 @@ async fn run(
         tokio::select! {
             biased;
             change = expires.changed() => { if change.is_err() { break; } },
-            _ = tick.tick() => {},
+            _ = tick.tick() => {
+                #[cfg(windows)]
+                device.desktop.retry_release();
+            },
             result = inbox.recv() => {
                 let Some(mut delivery) = result else { break };
                 delivery.events.retain(|event| scope.allows(event));

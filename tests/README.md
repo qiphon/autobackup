@@ -25,14 +25,22 @@ kotlinc "$src/BrowserQr.kt" tests/BrowserQrTest.kt -include-runtime -d /tmp/qr.j
 $testExe = Join-Path $env:TEMP "AutoBackup-launch-options.exe"
 makensis "/DOUTPUT=$testExe" tests\windows-installer.nsi
 if ($LASTEXITCODE) { throw "无法编译安装页测试" }
-foreach ($case in "normal", "switch", "none", "admin", "admin-only", "nothing") {
+foreach ($case in "normal", "switch", "none", "admin", "admin-only", "admin-from-off", "nothing") {
   $result = Start-Process -FilePath $testExe -ArgumentList $case -Wait -PassThru
   if ($result.ExitCode) { throw "安装页测试 $case 失败，退出码 $($result.ExitCode)" }
 }
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib windows_admin::tests
 ```
 
+Windows 构建也使用安装包相同的 x86 Unicode 模板执行上述 7 种组合。自动测试将 Shell 操作从 `runas` 换为 `open`，检查管理员启动只收到 `--require-admin`，且不会再调用普通启动。
+
 在启用 UAC 的 Windows 上，从普通权限的旧版应用发起升级。在安装完成页选择管理员启动，分别验证同意和取消授权。同意后应只打开一个窗口。检查应用设置中的「Windows 管理员权限」与任务管理器「详细信息」中 autobackup.exe 的「已提升」列，两处都应显示已提权。取消授权时保留安装并提示原因，不打开普通窗口。再次从桌面快捷方式启动应使用普通权限。
+
+## Windows 管理员程序与跨屏
+
+1. 允许另一台电脑控制 Windows 键鼠并开启双向剪贴板。让 Windows 弹出 UAC 提示，停留至少 5 秒。在本机确认或取消，切回普通窗口，检查键鼠和剪贴板能继续使用，受阻期间的点击和按键没有补发。拖动中切换时确认没有卡住的鼠标按键。
+2. 在 Windows 上以管理员身份运行 AutoBackup。再次授权后，确认能操作已提升的普通应用窗口，系统安全桌面仍需在本机操作。
+3. Windows 作为控制端时打开管理员程序，确认会回到跨屏待命。移回屏幕内后再次跨屏，检查没有残留输入。按 Esc 或撤销授权后不应自行恢复。
 
 ## Android 单元测试
 

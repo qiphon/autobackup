@@ -5,6 +5,7 @@ mod mac;
 mod motion;
 #[cfg(target_os = "macos")]
 mod quartz;
+mod receiver;
 #[cfg(any(target_os = "macos", test))]
 mod stream;
 #[cfg(any(windows, test))]
@@ -178,12 +179,11 @@ pub async fn mouse_allow(
         let Ok(mut mouse) = Enigo::new(&Settings::default()) else {
             return;
         };
-        let mut last = Instant::now();
-        let mut held = 0;
-        let mut last_position = None;
-        let mut playback = gesture::Playback::default();
+        let mut playback = receiver::Playback::new(cfg!(windows));
         loop {
-            let next = next_input(&mut lease, &mut inbox, (held != 0).then_some(last));
+            // On Windows an interrupted drag releases only the pressed buttons,
+            // leaving the grant in force until the owner stops renewing it.
+            let next = next_input(&mut lease, &mut inbox, playback.fatal_drag());
             // A sender may exit on Escape without a final packet. Finish the
             // gesture independently of the receiver's longer-lived grant.
             let item = if let Some(deadline) = playback.deadline() {
@@ -192,7 +192,7 @@ pub async fn mouse_allow(
                 {
                     Ok(item) => item,
                     Err(_) => {
-                        playback.cancel();
+                        playback.expire(&mut mouse, Instant::now());
                         continue;
                     }
                 }
@@ -209,25 +209,14 @@ pub async fn mouse_allow(
             if nonce != frame.challenge {
                 break;
             }
-            if apply(&mut mouse, &mut held, &mut last_position, &packet, typing).is_err() {
-                break;
-            }
-            if !typing && let Some(gesture) = packet.gesture {
-                playback.apply(&mut mouse, gesture, frame.keyboard && packet.gesture_keys);
-            }
-            if let Some(stroke) = &packet.stroke
-                && (!frame.keyboard || input::type_key(&mut mouse, stroke).is_err())
+            if playback
+                .deliver(&mut mouse, &packet, typing, frame.keyboard)
+                .is_err()
             {
                 break;
             }
-            last = Instant::now();
         }
-        playback.cancel();
-        for (bit, button) in BUTTONS {
-            if held & bit != 0 {
-                let _ = mouse.button(button, Direction::Release);
-            }
-        }
+        playback.interrupt(&mut mouse);
     });
     Ok(())
 }
@@ -253,7 +242,7 @@ pub async fn mouse_lease(window: WebviewWindow, stop: bool) -> bool {
     };
     // Only the owner can renew. Delay the reply, never the revocation or
     // the renewal itself, and never hold the receiver lock while sleeping.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if renewed {
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
@@ -570,6 +559,9 @@ pub async fn mouse_position(
     let _ = (session, keyboard, delay);
     #[cfg(windows)]
     {
+        if mode != "release" && !crate::input_desktop::available() {
+            return Err("Windows 输入桌面已失去焦点。".into());
+        }
         if mode == "touchpad" && keyboard == Some(true) && focused(&window)? {
             let owner = window.hwnd().map_err(fail)?.0 as usize;
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -776,10 +768,20 @@ mod tests {
         pos: (i32, i32),
         presses: Vec<Direction>,
         moves: usize,
+        deny_motion: bool,
+        deny_key: bool,
+        deny_release: bool,
+        secure_desktop: bool,
         keys: Vec<(enigo::Key, Direction)>,
         scroll: i32,
         horizontal: i32,
     }
+    impl receiver::Device for MockMouse {
+        fn accessible(&self) -> bool {
+            !self.secure_desktop
+        }
+    }
+
     impl Mouse for MockMouse {
         fn main_display(&self) -> enigo::InputResult<(i32, i32)> {
             Ok((1920, 1080))
@@ -788,11 +790,17 @@ mod tests {
             Ok(self.pos)
         }
         fn move_mouse(&mut self, x: i32, y: i32, _: Coordinate) -> enigo::InputResult<()> {
+            if self.deny_motion {
+                return Err(enigo::InputError::Simulate("UIPI"));
+            }
             self.moves += 1;
             self.pos = (x, y);
             Ok(())
         }
         fn button(&mut self, _: Button, d: Direction) -> enigo::InputResult<()> {
+            if d == Direction::Release && self.deny_release {
+                return Err(enigo::InputError::Simulate("UIPI"));
+            }
             self.presses.push(d);
             Ok(())
         }
@@ -813,9 +821,76 @@ mod tests {
             unreachable!()
         }
         fn key(&mut self, key: enigo::Key, direction: Direction) -> enigo::InputResult<()> {
+            if self.deny_key {
+                return Err(enigo::InputError::Simulate("UIPI"));
+            }
             self.keys.push((key, direction));
             Ok(())
         }
+    }
+
+    #[test]
+    fn windows_releases_an_interrupted_drag_without_replaying_a_press() {
+        let mut mouse = MockMouse::default();
+        let mut state = receiver::Playback::new(true);
+        let mut p: Packet =
+            serde_json::from_str(r#"{"x":100,"y":50,"wheel":0,"buttons":1}"#).unwrap();
+        let mut deliver = |mouse: &mut MockMouse, p: &Packet| state.deliver(mouse, p, false, true);
+        deliver(&mut mouse, &p).unwrap();
+        mouse.deny_motion = true;
+        mouse.deny_release = true;
+        p.wheel = 3;
+        deliver(&mut mouse, &p).unwrap();
+        mouse.deny_motion = false;
+        p.wheel = 0;
+        deliver(&mut mouse, &p).unwrap();
+        mouse.deny_release = false;
+        deliver(&mut mouse, &p).unwrap();
+        assert_eq!(mouse.presses, [Direction::Press, Direction::Release]);
+        assert_eq!(mouse.scroll, 0);
+        p.buttons = 0;
+        deliver(&mut mouse, &p).unwrap();
+        p.buttons = 1;
+        deliver(&mut mouse, &p).unwrap();
+        assert_eq!(mouse.presses, [Direction::Press, Direction::Release, Direction::Press]);
+    }
+
+    #[test]
+    fn secure_desktop_and_drag_timeout_release_without_a_new_packet() {
+        let mut mouse = MockMouse::default();
+        let mut state = receiver::Playback::new(true);
+        let mut p: Packet =
+            serde_json::from_str(r#"{"x":100,"y":50,"wheel":0,"buttons":1}"#).unwrap();
+        state.deliver(&mut mouse, &p, false, true).unwrap();
+        mouse.secure_desktop = true;
+        state.expire(&mut mouse, state.deadline().unwrap());
+        assert_eq!(mouse.presses, [Direction::Press]);
+        p.buttons = 0;
+        state.deliver(&mut mouse, &p, false, true).unwrap();
+        assert_eq!(mouse.moves, 1);
+        mouse.secure_desktop = false;
+        state.expire(&mut mouse, state.deadline().unwrap());
+        assert_eq!(mouse.presses, [Direction::Press, Direction::Release]);
+        state.deliver(&mut mouse, &p, false, true).unwrap();
+        assert_eq!(mouse.moves, 2);
+        assert!(state.deadline().is_none());
+    }
+
+    #[test]
+    fn windows_drops_blocked_strokes_but_never_ignores_invalid_input_or_revocation() {
+        let mut mouse = MockMouse { deny_key: true, ..Default::default() };
+        let mut state = receiver::Playback::new(true);
+        let mut p: Packet = serde_json::from_str(r#"{"x":0,"y":0,"buttons":0,"wheel":0,
+            "stroke":{"key":"F5","shift":false,"alt":false,"primary":false,"ctrl":false}}"#).unwrap();
+        assert!(receiver::Playback::new(false).deliver(&mut mouse, &p, true, true).is_err());
+        state.deliver(&mut mouse, &p, true, true).unwrap();
+        assert!(state.deliver(&mut mouse, &p, true, false).is_err());
+        mouse.deny_key = false;
+        p.stroke.as_mut().unwrap().key = "F6".into();
+        state.deliver(&mut mouse, &p, true, true).unwrap();
+        assert_eq!(mouse.keys, [(enigo::Key::F6, Direction::Click)]);
+        p.stroke.as_mut().unwrap().key = "bogus".into();
+        assert!(state.deliver(&mut mouse, &p, true, true).is_err());
     }
 
     #[test]

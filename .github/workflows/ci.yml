@@ -226,6 +226,26 @@ jobs:
             sleep "$((attempt * 10))"
           done
         shell: bash
+      - name: Check Windows installer launch choices
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          # Match Tauri's compiler lookup, including its versioned download cache.
+          $compiler = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if ($env:NSIS_PATH) { $compiler = Join-Path $env:NSIS_PATH 'makensis.exe' }
+          if (!$compiler) {
+            $compiler = Get-ChildItem "$env:LOCALAPPDATA\tauri\NSIS*\makensis.exe" -File |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (!$compiler) { throw "Missing NSIS compiler after Tauri build" }
+          $testExe = Join-Path $env:RUNNER_TEMP 'AutoBackup-launch-options.exe'
+          & $compiler /V2 "/DOUTPUT=$testExe" tests\windows-installer.nsi
+          if ($LASTEXITCODE) { throw "NSIS test build failed" }
+          foreach ($case in 'normal', 'switch', 'none', 'admin', 'admin-only', 'admin-from-off', 'nothing') {
+            $result = Start-Process -FilePath $testExe -ArgumentList $case -Wait -PassThru
+            if ($result.ExitCode) { throw "Launch test $case failed ($($result.ExitCode))" }
+          }
       - name: Package and check macOS in-app update
         if: runner.os == 'macOS'
         shell: bash

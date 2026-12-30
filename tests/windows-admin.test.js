@@ -25,6 +25,7 @@ it("hides the control outside Windows", async () => {
 it("does not prompt or offer another restart when elevated", async () => {
   await render(true);
   expect(view.text()).toContain("当前以管理员身份运行");
+  expect(view.text()).toContain("系统授权提示需在本机确认");
   expect(view.find("button").exists()).toBe(false);
   expect(invoke).toHaveBeenCalledTimes(1);
 });
@@ -32,6 +33,7 @@ it("does not prompt or offer another restart when elevated", async () => {
 it("requires a click, blocks duplicate requests and allows retry after UAC cancellation", async () => {
   await render(false);
   expect(view.text()).toContain("中断传输和共享");
+  expect(view.text()).toContain("切回普通窗口后可继续操作");
   expect(invoke).toHaveBeenCalledTimes(1);
   let cancel;
   invoke.mockImplementationOnce(() => new Promise((_, reject) => { cancel = reject; }));

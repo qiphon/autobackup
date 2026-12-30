@@ -1,11 +1,14 @@
 ; Use real MUI controls and a copy of this test as the installed EXE.
-Target amd64-unicode
+!define /ifndef TEST_TARGET x86-unicode
+Target ${TEST_TARGET}
 Unicode true
 Name "AutoBackup"
 RequestExecutionLevel user
 OutFile "${OUTPUT}"
 !include MUI2.nsh
 !include FileFunc.nsh
+; Use the same shell dispatch without asking the test machine for UAC.
+!define AUTOBACKUP_ADMIN_VERB "open"
 !include "..\src-tauri\nsis\installer-hooks.nsh"
 !define PRODUCTNAME "AutoBackup"
 !define MAINBINARYNAME "autobackup"
@@ -58,14 +61,18 @@ Function VerifyLaunchOptions
   Call ${ShowOptions}
   !insertmacro CheckOptions 1 0 1
   ${If} $scenario != "normal"
-    SendMessage $RunAsAdmin ${BM_CLICK} 0 0
-    !insertmacro CheckOptions 0 1 1
-    ${If} $scenario == "switch"
+    ${If} $scenario == "admin-from-off"
       SendMessage $mui.FinishPage.Run ${BM_CLICK} 0 0
+      !insertmacro CheckOptions 0 0 1
+    ${EndIf}
+    SendMessage $RunAsAdmin ${BM_CLICK} 0 0
+    !insertmacro CheckOptions 1 1 1
+    ${If} $scenario == "switch"
+      SendMessage $RunAsAdmin ${BM_CLICK} 0 0
       !insertmacro CheckOptions 1 0 1
     ${ElseIf} $scenario == "none"
     ${OrIf} $scenario == "nothing"
-      SendMessage $RunAsAdmin ${BM_CLICK} 0 0
+      SendMessage $mui.FinishPage.Run ${BM_CLICK} 0 0
       !insertmacro CheckOptions 0 0 1
       ${If} $scenario == "nothing"
         SendMessage $mui.FinishPage.ShowReadme ${BM_CLICK} 0 0
@@ -73,7 +80,7 @@ Function VerifyLaunchOptions
       ${EndIf}
     ${ElseIf} $scenario == "admin-only"
       SendMessage $mui.FinishPage.ShowReadme ${BM_CLICK} 0 0
-      !insertmacro CheckOptions 0 1 0
+      !insertmacro CheckOptions 1 1 0
     ${EndIf}
   ${EndIf}
   GetDlgItem $0 $HWNDPARENT 1
@@ -91,6 +98,7 @@ Function .onInstSuccess
   ${ElseIf} $scenario == "admin-only"
     StrCmp $actions "" verifyAdmin failed
   ${ElseIf} $scenario == "admin"
+  ${OrIf} $scenario == "admin-from-off"
     StrCmp $actions "|shortcut" verifyAdmin failed
   ${EndIf}
   Goto failed
@@ -105,7 +113,7 @@ Function .onInstSuccess
         FileOpen $0 "$INSTDIR\args.txt" r
         FileRead $0 $2
         FileClose $0
-        StrCmp $2 "args=--run-as-admin" passed
+        StrCmp $2 "args=--require-admin" passed
       ${EndIf}
       IntOp $1 $1 - 1
     ${LoopUntil} $1 == 0

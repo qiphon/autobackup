@@ -15,10 +15,13 @@ enum Output {
 }
 
 #[derive(Default, Clone)]
-struct Recorder(Rc<RefCell<Vec<Output>>>);
+struct Recorder(Rc<RefCell<Vec<Output>>>, Rc<std::cell::Cell<bool>>);
 
 impl Recorder {
     fn push(&self, output: Output) -> InputResult<()> {
+        if self.1.get() {
+            return Err(enigo::InputError::Simulate("UIPI"));
+        }
         self.0.borrow_mut().push(output);
         Ok(())
     }
@@ -276,4 +279,35 @@ fn edge_swipe_switches_desktops_and_releases_modifiers() {
             .is_err()
     );
     assert!(output.take().is_empty());
+}
+
+#[test]
+fn windows_discards_the_blocked_batch_and_releases_only_its_own_keys() {
+    let out = Recorder::default();
+    let mut desktop = Desktop::with_driver(out.clone());
+    let ctrl = key("ControlLeft", true, None, false);
+    let blocked = [
+        key("KeyV", true, None, false),
+        InputEvent::Text { text: "old".into() },
+    ];
+    let fresh = [InputEvent::Text { text: "new".into() }];
+    assert!(desktop.deliver(&[ctrl], || true, true));
+    out.1.set(true);
+    assert!(desktop.deliver(&blocked, || true, true));
+    assert!(desktop.deliver(&blocked, || true, true));
+    assert!(!desktop.deliver(&blocked, || false, true));
+    out.1.set(false);
+    desktop.retry_release();
+    assert!(desktop.deliver(&fresh, || true, true));
+    assert_eq!(
+        out.take(),
+        [
+            Output::Key(Key::LControl, Press),
+            Output::Key(Key::LControl, Release),
+            Output::Text("new".into()),
+        ]
+    );
+    assert!(!desktop.deliver(&[key("InvalidKey", true, None, false)], || true, true));
+    out.1.set(true);
+    assert!(!desktop.deliver(&blocked, || true, false));
 }

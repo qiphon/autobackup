@@ -1,4 +1,4 @@
-use enigo::{Direction, Key, Keyboard};
+use enigo::{Direction, InputError, InputResult, Key, Keyboard};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -43,14 +43,17 @@ fn named(s: &str) -> Option<Key> {
 }
 
 // One complete chord per packet, so a lost key-up cannot leave a modifier held.
-pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> Result<(), ()> {
+pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> InputResult<()> {
     let key = if let Some(key) = named(&s.key) {
         key
     } else {
         let mut chars = s.key.chars();
-        let ch = chars.next().filter(|c| !c.is_control()).ok_or(())?;
+        let ch = chars
+            .next()
+            .filter(|c| !c.is_control())
+            .ok_or(InputError::InvalidInput("key"))?;
         if chars.next().is_some() {
-            return Err(());
+            return Err(InputError::InvalidInput("key"));
         }
         // Text injection (VK_PACKET on Windows) is ignored by many shortcut
         // handlers. Keep IME commits as text, but send real key clicks for typing.
@@ -60,7 +63,7 @@ pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> Result<(), ()> {
                 || ch.is_ascii_digit() && !s.shift
                 || ch == ' ');
         if !physical && !s.primary && !s.alt && !s.ctrl {
-            return kb.text(&s.key).map_err(|_| ());
+            return kb.text(&s.key);
         }
         if ch == ' ' {
             Key::Space
@@ -78,15 +81,15 @@ pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> Result<(), ()> {
             (s.shift, Key::Shift),
         ] {
             if enabled {
-                kb.key(modifier, Direction::Press).map_err(|_| ())?;
+                kb.key(modifier, Direction::Press)?;
                 held.push(modifier);
             }
         }
-        kb.key(key, Direction::Click).map_err(|_| ())
+        kb.key(key, Direction::Click)
     })();
     for modifier in held.into_iter().rev() {
-        if kb.key(modifier, Direction::Release).is_err() {
-            result = Err(());
+        if let Err(error) = kb.key(modifier, Direction::Release) {
+            result = Err(error);
         }
     }
     result

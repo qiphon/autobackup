@@ -92,10 +92,23 @@ fn physical_key(code: &str, swap: bool) -> Option<PhysicalKey> {
     }))
 }
 
+// GetCursorPos requires the calling thread to be on the current input
+// desktop. Do not switch desktops or attempt to drive a UAC prompt.
+pub(crate) fn available() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        GetCursorPos(&mut POINT::default()) != 0
+    }
+    #[cfg(not(windows))]
+    true
+}
+
 pub(crate) struct Desktop<D: Keyboard + Mouse = Enigo> {
     driver: D,
     keys: Vec<(String, PhysicalKey)>,
     buttons: Vec<Button>,
+    pending_release: bool,
 }
 
 impl Desktop {
@@ -115,15 +128,52 @@ impl<D: Keyboard + Mouse> Desktop<D> {
             driver,
             keys: vec![],
             buttons: vec![],
+            pending_release: false,
         }
     }
 
-    pub(crate) fn apply(&mut self, event: &InputEvent) -> Result<(), String> {
-        self.dispatch(event)
-            .map_err(|_| "本机无法执行此键鼠操作。".into())
+    pub(crate) fn retry_release(&mut self) {
+        if self.pending_release && available() {
+            self.pending_release = self.release().is_err();
+        }
     }
 
-    fn dispatch(&mut self, event: &InputEvent) -> InputResult<()> {
+    pub(crate) fn deliver(
+        &mut self,
+        events: &[InputEvent],
+        valid: impl Fn() -> bool,
+        windows: bool,
+    ) -> bool {
+        if !valid() {
+            return false;
+        }
+        if windows && !available() {
+            self.pending_release = true;
+            return true;
+        }
+        self.retry_release();
+        if self.pending_release {
+            return true;
+        }
+        for event in events {
+            if !valid() {
+                return false;
+            }
+            match self.apply(event) {
+                Ok(()) => {}
+                // A partially executed chord is never replayed. Drop the rest
+                // of this batch and retry only releases owned by this driver.
+                Err(enigo::InputError::Simulate(_)) if windows => {
+                    self.pending_release = self.release().is_err();
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn apply(&mut self, event: &InputEvent) -> InputResult<()> {
         match *event {
             InputEvent::Move { dx, dy } => self.driver.move_mouse(dx, dy, Coordinate::Rel)?,
             InputEvent::Point { x, y } => {

@@ -321,6 +321,92 @@ it.each(["blur","disconnect","Escape"])("stops sending on %s",async reason => {
   expect(calls("mouse_send")).toHaveLength(2);
   expect(view.find(".capture").exists()).toBe(false);
 });
+it("returns to the Windows edge on focus loss, dropping queued keys and keeping clipboard", async () => {
+  view.unmount();
+  invoke.mockResolvedValueOnce("windows");
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  await view.findAll("input")[1].setValue(true);
+  await view.findAll("input")[0].setValue(true);
+  await enter();
+  await view.get(".capture").trigger("mousedown",{buttons:1});
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"s"}));
+  window.dispatchEvent(new Event("blur"));
+  await tick(600);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(calls("mouse_send")).toHaveLength(2);
+  expect(calls("clip_lease").every(a => !a.stop)).toBe(true);
+  point.x = 1500;
+  await tick(35);
+  point.x = 1919;
+  await tick(35);
+  expect(view.find(".capture").exists()).toBe(true);
+  expect(calls("mouse_send").at(-1)).toMatchObject({keyboard:true,packet:{buttons:0}});
+  expect(calls("mouse_send").at(-1).packet.stroke).toBeUndefined();
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  expect(calls("clip_lease").at(-1)).toEqual({stop:true});
+});
+
+it("keeps waiting during Windows desktop switches without activating a stale edge", async () => {
+  view.unmount();
+  invoke.mockResolvedValueOnce("windows");
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  await click("开启跨屏");
+  const normal = invoke.getMockImplementation();
+  let secure = true;
+  invoke.mockImplementation((cmd, args) => secure && cmd === "mouse_position"
+    ? Promise.reject("Windows 输入桌面已失去焦点。") : normal(cmd, args));
+  point.x = 1919;
+  await tick(2500);
+  secure = false;
+  await tick(300);
+  expect(calls("mouse_send")).toEqual([]);
+  point.x = 1500;
+  await tick(35);
+  point.x = 1919;
+  await tick(35);
+  expect(view.find(".capture").exists()).toBe(true);
+  secure = true;
+  await tick(200);
+  expect(view.find(".capture").exists()).toBe(false);
+  expect(view.text()).toContain("跨屏待命");
+  expect(calls("mouse_send")).toHaveLength(2);
+});
+
+it("keeps Windows receiver and clipboard heartbeats independent of background JS timers", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  view.unmount();
+  invoke.mockResolvedValueOnce("windows");
+  view = mount(MouseShare,{props:{peers}});
+  await flushPromises();
+  const normal = invoke.getMockImplementation();
+  const pending = {mouse_lease:[],clip_lease:[]};
+  invoke.mockImplementation((cmd,args) => {
+    if (!pending[cmd] || args.stop) return normal(cmd,args);
+    const reply = Promise.withResolvers();
+    pending[cmd].push(reply);
+    return reply.promise;
+  });
+  await view.findAll("input")[0].setValue(true);
+  await flushPromises();
+  await click("允许对方");
+  window.dispatchEvent(new Event("blur"));
+  for (const replies of Object.values(pending)) {
+    expect(replies).toHaveLength(1);
+    replies[0].resolve(true);
+    await flushPromises();
+    expect(replies).toHaveLength(2);
+  }
+  await view.setProps({peers:[]});
+  for (const [cmd,replies] of Object.entries(pending)) {
+    expect(calls(cmd).at(-1)).toEqual({stop:true});
+    replies[1].resolve(true);
+  }
+  await tick(4000);
+  for (const replies of Object.values(pending)) expect(replies).toHaveLength(2);
+});
+
 it("renews consent only while the receiver remains available",async () => {
   await click("允许对方");
   expect(calls("mouse_allow")).toEqual([{link:peers[0].link}]);
