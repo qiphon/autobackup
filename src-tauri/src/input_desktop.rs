@@ -221,7 +221,7 @@ impl<D: Keyboard + Mouse> Desktop<D> {
             InputEvent::Text { ref text } => self.driver.text(text)?,
             InputEvent::Reset => self.release()?,
             InputEvent::Action { ref name } => {
-                if !crate::pointer::desktop_swipe(&mut self.driver, name) {
+                if !crate::pointer::desktop_swipe(&mut self.driver, name)? {
                     return Err(enigo::InputError::InvalidInput("unsupported action"));
                 }
             }
@@ -273,6 +273,10 @@ impl<D: Keyboard + Mouse> Desktop<D> {
         self.keys.reverse();
         self.keys
             .retain(|(_, key)| retain_failed(key.send(&mut self.driver, Release)));
+        #[cfg(windows)]
+        if !crate::pointer::release_windows_swipe() {
+            error.get_or_insert(enigo::InputError::Simulate("desktop swipe release blocked"));
+        }
         error.map_or(Ok(()), Err)
     }
 }

@@ -57,6 +57,69 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+if (platform === "windows") it("can change a restored mouse grant live and see whether Windows received a swipe", async () => {
+  resume = "active";
+  const mouse = {mode:"receive",keyboard:false,clipboard:false};
+  snapshot.input_preferences[peer.link] = mouse;
+  const normal = invoke.getMockImplementation();
+  let feedback = "denied";
+  invoke.mockImplementation(async (cmd, args) => cmd === "mouse_lease" && !args.stop
+    ? {swipe:feedback} : normal(cmd,args));
+  await launch();
+  await tab("局域网互传");
+  expect(swipeOption().element.checked).toBe(false);
+  expect(panel().text()).toContain("已收到手势");
+  const section = panel().get('[data-lan-section="键鼠共享"]').element;
+  section.scrollIntoView = vi.fn();
+  await click("管理跨屏手势");
+  expect(document.activeElement).toBe(section);
+  expect(section.scrollIntoView).toHaveBeenCalledOnce();
+  await swipeOption().setValue(true);
+  await flushPromises();
+  expect(calls("mouse_allow").at(-1)).toEqual({link:peer.link,upgrade:true,swipes:true});
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:peer.link,input:{...mouse,swipes:true}});
+  expect(swipeOption().element.checked).toBe(true);
+  feedback = "sent";
+  await tick(450);
+  expect(panel().text()).toContain("已向 Windows 发送桌面快捷键");
+  feedback = "blocked";
+  await tick(450);
+  expect(panel().text()).toContain("Windows 未接受");
+  await swipeOption().setValue(false);
+  await flushPromises();
+  expect(calls("mouse_allow").at(-1)).toEqual({link:peer.link,upgrade:true,swipes:false});
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:peer.link,input:mouse});
+  expect(calls("mouse_lease").every(a=>!a.stop)).toBe(true);
+  expect(calls("mouse_allow")).toHaveLength(3);
+});
+
+if (platform === "windows") it("shows gestures included with keyboard permission even for a mouse-only Mac sender", async () => {
+  snapshot.input_preferences[peer.link] = receive;
+  await launch();
+  await tab("局域网互传");
+  expect(swipeOption().element.checked).toBe(true);
+  expect(swipeOption().element.disabled).toBe(true);
+  expect(panel().text()).toContain("键鼠授权已包含");
+  expect(calls("mouse_allow")).toEqual([{link:peer.link,keyboard:true}]);
+});
+
+if (platform === "windows") it("does not persist a failed gesture grant or restart control", async () => {
+  snapshot.input_preferences[peer.link] = {mode:"receive",keyboard:false,clipboard:false};
+  await launch();
+  await tab("局域网互传");
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "mouse_allow" && args.upgrade) throw new Error("revoked");
+    return normal(cmd,args);
+  });
+  await swipeOption().setValue(true);
+  await flushPromises();
+  expect(panel().text()).toContain("手势授权更新失败");
+  expect(swipeOption().element.checked).toBe(false);
+  expect(calls("mouse_lease").some(a=>a.stop)).toBe(false);
+  expect(calls("remember_lan_input")).toEqual([]);
+});
+
 if (platform === "windows") it("grants mouse swipes separately, preserves them through a keyboard upgrade and resets on stop", async () => {
   await launch();
   await tab("局域网互传");
@@ -106,7 +169,7 @@ it("restores explicit swipes only on Windows, and never infers them for a legacy
   await tick(4000);
   expect(calls("mouse_allow").at(-1)).toEqual({link:"legacy"});
   await tab("局域网互传");
-  if (platform === "windows") expect(panel().text()).toContain("停止共享后勾选「允许三指和四指手势」");
+  if (platform === "windows") expect(swipeOption().element.checked).toBe(false);
   await click("停止共享鼠标", panel());
   if (platform !== "windows") expect(swipeOption()).toBeUndefined();
   if (platform === "macos") expect(panel().text()).toContain("开启跨屏（仅鼠标）也能使用三指和四指手势");

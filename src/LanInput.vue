@@ -5,10 +5,11 @@ import { invoke } from "./diagnostics";
 import InputEdge from "./InputEdge.vue";
 import InputControl from "./InputControl.vue";
 
-const props = defineProps<{ peer: { name: string; link: string } }>();
+const props = defineProps<{ peer: { name: string; link: string }; receivingMouse?: boolean }>();
+const emit = defineEmits<{ manageSwipes: [] }>();
 const link = props.peer.link;
 const platform = ref("");
-const scopes = { all: "键盘和鼠标", mouse: "仅鼠标", keyboard: "仅键盘" };
+const scopes = { all: "键盘和鼠标", mouse: "仅鼠标", keyboard: "仅键盘", mouseSwipes: "鼠标和三指、四指手势" };
 const scope = ref<keyof typeof scopes>("all");
 const receiving = ref(false);
 const controlling = ref(false);
@@ -94,6 +95,10 @@ onUnmounted(() => {
 <template>
   <section class="input-panel" aria-label="键盘和鼠标">
     <h3><Keyboard :size="18" aria-hidden="true" />键盘和鼠标 · {{ peer.name }}</h3>
+    <div v-if="receivingMouse" class="controls">
+      <small>「键鼠共享」正在接收此设备的鼠标。请在该共享中设置触控板手势。</small>
+      <button type="button" @click="emit('manageSwipes')">管理跨屏手势</button>
+    </div>
     <div v-if="receiving" class="error" role="status">
       <ShieldAlert :size="18" aria-hidden="true" />
       <strong>已允许 {{ peer.name }} 控制本机 · {{ scopes[scope] }} · 按 Esc 停止</strong>
@@ -110,12 +115,15 @@ onUnmounted(() => {
       <div v-if="platform && platform !== 'ios'" class="controls">
         <label>本机授权
           <select v-model="scope" aria-label="允许控制的输入设备" :disabled="pending">
-            <option v-for="(text, value) in scopes" :key="value" :value="value">{{ text }}</option>
+            <template v-for="(text, value) in scopes" :key="value">
+              <option v-if="value !== 'mouseSwipes' || platform === 'windows'" :value="value">{{ text }}</option>
+            </template>
           </select>
         </label>
         <button type="button" :disabled="pending" @click="allow">允许对方控制本机</button>
         <button v-if="platform === 'android'" type="button" @click="invoke('input_settings').catch(showError)">无障碍设置</button>
       </div>
+      <small v-if="platform === 'windows'">使用「桌面穿屏」时，选择「鼠标和三指、四指手势」可切换虚拟桌面、打开任务视图和显示桌面，不允许键盘输入。「键盘和鼠标」也支持三指和四指手势。</small>
       <small v-if="platform === 'android'">接收控制需开启「AutoBackup 局域网键鼠」无障碍服务，用于模拟触摸和编辑当前输入框。授权期间可点屏幕顶部的「停止键鼠控制」。</small>
       <small v-if="platform === 'ios'">iOS 仅支持控制其他设备。</small>
     </template>

@@ -75,3 +75,49 @@ fn restricted_grants_filter_mixed_batches_without_losing_reset() {
     assert_eq!(mouse, vec![click, Reset]);
     assert_eq!(keyboard, vec![key, text, Reset]);
 }
+
+#[test]
+fn mouse_swipes_adds_only_the_windows_desktop_actions_to_mouse_control() {
+    use InputEvent::*;
+    let scope: Scope = serde_json::from_str(r#""mouseSwipes""#).unwrap();
+    for event in [
+        Move { dx: 1, dy: 0 },
+        Point { x: 1, y: 2 },
+        Button {
+            button: 0,
+            down: true,
+        },
+        Scroll { dx: 0, dy: 1 },
+        Reset,
+    ] {
+        assert!(scope.allows(&event));
+    }
+    for name in [
+        "spaceLeft",
+        "spaceRight",
+        "overview",
+        "appWindows",
+        "desktop",
+    ] {
+        let event = Action { name: name.into() };
+        assert!(scope.allows(&event) && Scope::All.allows(&event));
+        assert!(!Scope::Mouse.allows(&event) && !Scope::Keyboard.allows(&event));
+    }
+    for name in [
+        "launcher",
+        "prevApp",
+        "nextApp",
+        "home",
+        "notifications",
+        "arbitrary",
+    ] {
+        assert!(!scope.allows(&Action { name: name.into() }));
+    }
+    assert!(!scope.allows(&Text { text: "a".into() }));
+    assert!(!scope.allows(&Key {
+        code: "KeyD".into(),
+        down: true,
+        mods: Some(8),
+        swap: false,
+    }));
+}

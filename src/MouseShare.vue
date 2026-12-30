@@ -185,7 +185,18 @@ const {keyboard, swipes, starting, clips, clipError, strokes, toggleClips, reset
 const receiveSwipes = computed(() => platform.value === "windows" && mode.value === "receive" &&
   !onlyKeys.value && swipes.value);
 const swipeHint = "允许三指和四指切换虚拟桌面、打开任务视图和显示桌面，不授予文字输入。";
-const macSwipeHint = "控制 Windows 时，请对方先勾选「允许三指和四指手势」再允许鼠标控制。这样开启跨屏（仅鼠标）也能使用三指和四指手势。";
+const macSwipeHint = "Windows 端可在「键鼠共享」中打开「允许三指和四指手势」。开启跨屏（仅鼠标）也能使用三指和四指手势。";
+const swipePending = ref(false);
+const swipeError = ref("");
+const swipeStatus = {
+  denied: "已收到手势。请打开「允许三指和四指手势」后再滑动一次。",
+  sent: "已向 Windows 发送桌面快捷键。左右切换需要至少两个虚拟桌面。",
+  blocked: "Windows 未接受桌面快捷键。请先关闭系统授权弹窗，或切回普通窗口再试。",
+};
+type SwipeStatus = keyof typeof swipeStatus;
+const lastSwipe = ref<SwipeStatus>();
+const swipeReceiver = computed(() => platform.value === "windows" && mode.value === "receive" && !onlyKeys.value
+  ? selected.value : undefined);
 
 // Never capture keys before this crossing's keyboard probe succeeds.
 const keyboardActive = ref(false);
@@ -196,7 +207,7 @@ const keyboardRequested = computed(() => mode.value === "receive" && !keyboard.v
   !grantPending.value && props.keyboardRequest === selected.value);
 
 const inUse = computed(() => mode.value !== "idle" || clips.value);
-defineExpose({ panel, inUse });
+defineExpose({ panel, inUse, swipeReceiver });
 const summary = computed(() => {
   if (!inUse.value) return "";
   const parts = [];
@@ -253,6 +264,28 @@ function setRestore(enabled:boolean) {
 function stopByUser() {
   if (remembered.value) remember(false);
   stop();
+}
+async function changeSwipes(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  input.checked = swipes.value;
+  const link = swipeReceiver.value;
+  if (!link || keyboard.value || swipePending.value || grantPending.value) return;
+  const id = generation;
+  swipePending.value = true;
+  swipeError.value = "";
+  try {
+    // Update the existing mouse grant without restarting its challenge or lease.
+    await invoke("mouse_allow", {link, upgrade:true, swipes:enabled});
+    if (id !== generation || swipeReceiver.value !== link) return;
+    swipes.value = enabled;
+    lastSwipe.value = undefined;
+    if (remembered.value) remember(true);
+  } catch {
+    if (id === generation) swipeError.value = "手势授权更新失败，请确认设备仍然连接后重试。";
+  } finally {
+    if (id === generation) swipePending.value = false;
+  }
 }
 async function changeClipboard() {
   const link = selected.value;
@@ -338,6 +371,9 @@ function stop(message = "", keepClipboard = false) {
   endCapture();
   flushKeys = undefined;
   keyboardActive.value = keyboardDeferred.value = grantPending.value = false;
+  swipePending.value = false;
+  swipeError.value = "";
+  lastSwipe.value = undefined;
   reset(keepClipboard);
   clearTimeout(timer);
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
@@ -446,8 +482,13 @@ async function allow(typing = false, upgrade = false, manual = false) {
     async function renew() {
       if (generation !== id) return;
       try {
-        if (!await invoke("mouse_lease", { stop: false })) throw "无法接收鼠标，请检查辅助功能权限或重新授权。";
+        const reply = await invoke<boolean | {swipe:SwipeStatus}>("mouse_lease", { stop:false });
+        if (!reply) throw "无法接收鼠标，请检查辅助功能权限或重新授权。";
         if (generation !== id) return;
+        if (typeof reply === "object" && swipeReceiver.value) {
+          // A heartbeat started before a grant change may carry the previous result.
+          if ((reply.swipe === "denied") !== (keyboard.value || swipes.value)) lastSwipe.value = reply.swipe;
+        }
         // Pace in Rust so background WebView timer throttling cannot expire consent.
         if (["macos", "windows"].includes(platform.value) && "__TAURI_INTERNALS__" in window) void renew();
         else timer = setTimeout(renew, 400);
@@ -458,14 +499,18 @@ async function allow(typing = false, upgrade = false, manual = false) {
 }
 
 function enableKeyboard() {
-  if (!peer.value || keyboard.value || grantPending.value || enterRequested.value || (mode.value !== "receive" && mode.value !== "armed")) return;
+  if (!peer.value || keyboard.value || grantPending.value || swipePending.value || enterRequested.value || (mode.value !== "receive" && mode.value !== "armed")) return;
   const receive = mode.value === "receive";
   // Switch the local lease timer, keeping an active receiver and drag intact.
   generation++;
   clearTimeout(timer);
   mode.value = "idle";
   keyboard.value = true;
-  if (receive) void allow(false, true);
+  if (receive) {
+    swipeError.value = "";
+    lastSwipe.value = undefined;
+    void allow(false, true);
+  }
   else {
     arm();
     if (remembered.value) remember(true);
@@ -863,8 +908,10 @@ onUnmounted(() => {
           <small v-if="platform === 'macos'">{{ macSwipeHint }}</small>
         </div>
         <div v-if="platform === 'windows'" class="setting">
-          <label class="sharing-option"><Touchpad :size="17"/>允许三指和四指手势<input type="checkbox" v-model="swipes" :disabled="!peer" /></label>
-          <small>对方仅共享鼠标时也能使用。{{ swipeHint }}</small>
+          <label class="sharing-option"><Touchpad :size="17"/>允许三指和四指手势<input type="checkbox" :checked="keyboard || swipes"
+            @change="swipes = ($event.target as HTMLInputElement).checked" :disabled="!peer || keyboard" /></label>
+          <small v-if="keyboard">键鼠授权已包含三指和四指手势，对方仅共享鼠标时也能使用。</small>
+          <small v-else>对方仅共享鼠标时也能使用。{{ swipeHint }}</small>
         </div>
         <small>允许后，对方可以移动鼠标、点击、滚动和使用触控板手势。仅授权可信设备。</small>
         <button :disabled="!peer" @click="startSharing('receive')">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
@@ -890,7 +937,7 @@ onUnmounted(() => {
       <template v-else-if="mode === 'control' && background">
         <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · 移回{{ opposite[side] }}边缘返回</p>
         <small v-if="keyboardDeferred" role="status">{{ keyboardHint }}</small>
-        <small v-if="capturedSwipe" role="status">Mac 已识别{{ swipeLabels[capturedSwipe] }}。<template v-if="!keyboardActive">若 Windows 未响应，请确认对方已勾选「允许三指和四指手势」。</template></small>
+        <small v-if="capturedSwipe" role="status">Mac 已识别{{ swipeLabels[capturedSwipe] }}。<template v-if="!keyboardActive">若 Windows 未响应，请在 Windows「局域网互传 → 键鼠共享」中打开「允许三指和四指手势」。</template></small>
         <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请检查 Mac「隐私与安全性」中的「辅助功能」和「输入监控」，退出并重新打开 AutoBackup。</small>
         <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>
@@ -920,17 +967,25 @@ onUnmounted(() => {
         <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
           <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
         </button>
+        <div v-if="swipeReceiver" class="setting">
+          <label class="sharing-option"><Touchpad :size="17"/>允许三指和四指手势
+            <input type="checkbox" :checked="swipes || keyboard" :disabled="keyboard || grantPending" :aria-busy="swipePending" @change="changeSwipes" />
+          </label>
+          <small v-if="keyboard">键鼠授权已包含三指和四指手势，对方仅共享鼠标时也能使用。</small>
+          <small v-else-if="swipes">{{ swipeHint }}</small>
+          <small v-else>打开后立即生效，无需停止共享。{{ swipeHint }}</small>
+          <small v-if="lastSwipe" role="status">{{ swipeStatus[lastSwipe] }}</small>
+          <small v-if="swipeError" role="alert">{{ swipeError }}</small>
+        </div>
         <small v-if="grantPending">正在确认授权…</small>
         <small v-else-if="keyboard && mode === 'receive'">已允许键盘输入。对方下次跨屏时生效。</small>
         <small v-else-if="keyboardDeferred" role="status">上次仅连接了鼠标。{{ keyboardHint }}</small>
         <small v-else-if="keyboard">已选择键盘跨屏，连接时将验证对方授权。</small>
         <template v-else>
           <small v-if="keyboardRequested" role="status">{{ peer?.name }} 请求同时使用键盘。允许后，对方下次跨屏时可输入文字和快捷键。</small>
-          <small v-else-if="receiveSwipes">{{ swipeHint }}</small>
-          <small v-else-if="mode === 'receive' && platform === 'windows'">当前仅共享鼠标。如需手势，请停止共享后勾选「允许三指和四指手势」，再允许鼠标控制。</small>
           <small v-else-if="mode === 'armed' && platform === 'macos'">{{ macSwipeHint }}</small>
-          <small v-else>当前仅共享鼠标。两端都需开启键盘共享。</small>
-          <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
+          <small v-else-if="!swipeReceiver">当前仅共享鼠标。两端都需开启键盘共享。</small>
+          <button :disabled="enterRequested || swipePending" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
         </template>
         <button @click="stopByUser">停止共享鼠标（Esc）</button>
       </template>

@@ -962,15 +962,18 @@ async fn automatic_pairing_requires_mutual_consent_and_renews_both_sessions_afte
     assert_eq!(motion.challenge, challenge);
     assert_eq!(&motion.body[..], b"motion");
     assert!(!motion.keyboard);
+    assert!(!motion.swipes);
     let latest = pointer().body("release").send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
     let release = inbox.try_recv().unwrap();
     assert_eq!(release.challenge, next);
     assert!(!release.keyboard);
+    assert!(release.swipes);
     assert_eq!(keyboard().send().await.unwrap().text().await.unwrap(), latest);
     keyboard().body("key").send().await.unwrap().error_for_status().unwrap();
     let key = inbox.try_recv().unwrap();
     assert_eq!(key.challenge, latest);
     assert!(key.keyboard);
+    assert!(key.swipes);
     drop(inbox);
     assert_eq!(pointer().send().await.unwrap().status(), 403);
     a_side.reconnect_saved(&[]).await;

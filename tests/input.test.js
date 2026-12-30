@@ -401,3 +401,33 @@ it.each([["mouse","仅鼠标"],["keyboard","仅键盘"]])("接收授权可限制
   expect(calls("input_allow")).toEqual([{link,scope}]);
   expect(view.get('[aria-label="键盘和鼠标"] [role="status"]').text()).toContain(label);
 });
+
+it("Windows 桌面穿屏单独授权三指和四指手势，不扩大仅鼠标授权", async () => {
+  replies.screen_platform = "windows";
+  const view = await select();
+  const panel = view.get('[aria-label="键盘和鼠标"]');
+  const scope = () => panel.get('[aria-label="允许控制的输入设备"]');
+  expect(scope().element.value).toBe("all");
+  expect(panel.text()).toContain("键盘和鼠标」也支持三指和四指手势");
+  await scope().setValue("mouse");
+  await click(panel, "允许对方控制本机");
+  expect(calls("input_allow")).toEqual([{link,scope:"mouse"}]);
+  await click(panel, "停止授权");
+  expect(scope().get('option[value="mouseSwipes"]').text()).toBe("鼠标和三指、四指手势");
+  await scope().setValue("mouseSwipes");
+  expect(panel.text()).toContain("不允许键盘输入");
+  expect(calls("input_allow")).toHaveLength(1);
+  await click(panel, "允许对方控制本机");
+  expect(calls("input_allow").at(-1)).toEqual({link,scope:"mouseSwipes"});
+  expect(panel.get('[role="status"]').text()).toContain("鼠标和三指、四指手势");
+  await view.findAll("button.contact")[1].trigger("click");
+  await flushPromises();
+  expect(calls("input_revoke").at(-1)).toEqual({link});
+  expect(calls("input_allow")).toHaveLength(2);
+});
+
+it.each(["macos","linux","android"])("%s 不提供 Windows 的手势接收权限", async platform => {
+  replies.screen_platform = platform;
+  const view = await select();
+  expect(view.find('[aria-label="允许控制的输入设备"] option[value="mouseSwipes"]').exists()).toBe(false);
+});

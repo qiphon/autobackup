@@ -10,12 +10,14 @@ const LEASE: Duration = Duration::from_secs(5);
 const HOLD: Duration = Duration::from_millis(1800);
 
 #[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum Scope {
     #[default]
     All,
     Keyboard,
     Mouse,
+    #[cfg(any(windows, test))]
+    MouseSwipes,
 }
 
 impl Scope {
@@ -25,7 +27,14 @@ impl Scope {
             Move { .. } | Point { .. } | Button { .. } | Scroll { .. } => {
                 !matches!(self, Self::Keyboard)
             }
-            Key { .. } | Text { .. } => !matches!(self, Self::Mouse),
+            Key { .. } | Text { .. } => matches!(self, Self::Keyboard | Self::All),
+            // Only these desktop commands are part of the local swipe grant.
+            // Other action names include app switching and Android navigation.
+            #[cfg(any(windows, test))]
+            Action { name } if matches!(self, Self::MouseSwipes) => matches!(
+                name.as_str(),
+                "spaceLeft" | "spaceRight" | "overview" | "appWindows" | "desktop"
+            ),
             Action { .. } => matches!(self, Self::All),
             Reset => true,
         }

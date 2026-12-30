@@ -69,6 +69,7 @@ onUnmounted(() => stop());
   <div class="edge-options">
     <template v-if="!running">
       <MacGestureAccess v-if="mac" />
+      <small v-if="mac">控制 Windows 时，请对方在「本机授权」选择「鼠标和三指、四指手势」或「键盘和鼠标」，再点「允许对方控制本机」。</small>
       <label>对方屏幕位置
         <select v-model="settings.side">
           <option v-for="(label, side) in directions" :key="side" :value="side">{{ label }}</option>

@@ -99,6 +99,8 @@ it("主窗口只在穿屏时发送，子窗口关闭后释放，配置不含设�
 it("Mac 系统手势只在穿屏期间发往当前连接，回屏后不再转发", async () => {
   const view = mount(InputEdge, { props: { peer, mac: true } });
   await flushPromises();
+  expect(view.text()).toContain("鼠标和三指、四指手势");
+  expect(view.text()).toContain("键盘和鼠标");
   expect(invoke).toHaveBeenCalledWith("mouse_gesture_access", { request: false });
   await view.get(".primary").trigger("click");
   await flushPromises();

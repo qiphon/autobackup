@@ -16,6 +16,8 @@ mod stream;
 mod touchpad;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_swipe;
 use crate::{
     cast::{cipher, open, seal},
     lan_sharing::shared,
@@ -24,14 +26,26 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
 use motion::{Capture, window_offset};
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tauri::{Manager, PhysicalPosition, State, WebviewWindow};
 use tokio::sync::watch;
+#[cfg(windows)]
+pub(crate) use windows_swipe::release_pending as release_windows_swipe;
 
 #[derive(Default)]
-pub struct Receiver(Mutex<Option<watch::Sender<Instant>>>);
+pub struct Receiver(Mutex<Option<Grant>>);
+
+struct Grant {
+    link: String,
+    clock: watch::Sender<Instant>,
+    swipes: Arc<AtomicBool>,
+    feedback: watch::Receiver<Option<receiver::SwipeStatus>>,
+}
 
 const LEASE: Duration = Duration::from_secs(2);
 const DRAG_TIMEOUT: Duration = Duration::from_millis(600);
@@ -86,6 +100,14 @@ pub struct Packet {
 }
 
 impl Packet {
+    fn desktop_action(&self) -> Option<gesture::Swipe> {
+        let frame = self.gesture.filter(|g| g.desktop_swipe())?;
+        match frame {
+            gesture::Gesture::Swipe { action } => Some(action),
+            _ => self.dock_action.filter(|a| Some(*a) == frame.dock_action()),
+        }
+    }
+
     fn prepare_gesture(&mut self, keyboard: bool) {
         self.gesture_keys = self.gesture.is_some() && keyboard;
         self.dock_action = self.gesture.and_then(gesture::Gesture::dock_action);
@@ -177,30 +199,62 @@ pub async fn mouse_allow(
     let typing = typing.unwrap_or(false);
     let keyboard = keyboard.unwrap_or(false);
     if upgrade == Some(true) {
-        return if keyboard && !typing && sharing.upgrade_pointer(&link).await {
-            Ok(())
-        } else {
-            Err("鼠标授权已结束，请重新允许对方控制本机鼠标和键盘。".into())
+        let expired = "鼠标授权已结束，请重新允许对方控制本机鼠标和键盘。";
+        let live = {
+            let slot = state.0.lock().map_err(|_| "鼠标服务不可用")?;
+            let grant = slot
+                .as_ref()
+                .filter(|g| {
+                    !typing
+                        && g.link == link
+                        && !g.clock.is_closed()
+                        && g.clock.borrow().elapsed() < LEASE
+                })
+                .ok_or(expired)?;
+            grant.swipes.clone()
         };
+        let changed = if keyboard {
+            sharing.upgrade_pointer(&link).await
+        } else if cfg!(windows)
+            && let Some(enabled) = swipes
+        {
+            sharing.set_pointer_swipes(&link, enabled).await
+        } else {
+            false
+        };
+        if !changed {
+            return Err(expired.into());
+        }
+        live.store(keyboard || swipes == Some(true), Ordering::Release);
+        return Ok(());
     }
+    let enabled = cfg!(windows) && !typing && (keyboard || swipes == Some(true));
     let mut inbox = if typing {
         if !keyboard {
             return Err("请先允许键盘共享。".into());
         }
-        sharing.allow_typing(link).await
+        sharing.allow_typing(link.clone()).await
     } else {
-        sharing.allow_input(link, keyboard).await
+        sharing
+            .allow_input_with_swipes(link.clone(), keyboard, enabled)
+            .await
     };
-    let (tx, mut lease) = watch::channel(Instant::now());
+    let (clock, mut lease) = watch::channel(Instant::now());
+    let (notify, feedback) = watch::channel(None);
+    let live = Arc::new(AtomicBool::new(enabled));
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| "鼠标服务不可用")?;
-    *state.0.lock().map_err(|_| "鼠标服务不可用")? = Some(tx);
+    *state.0.lock().map_err(|_| "鼠标服务不可用")? = Some(Grant {
+        link,
+        clock,
+        swipes: live.clone(),
+        feedback,
+    });
     // Keep the native input handle on one thread. The UI must renew its lease.
     std::thread::spawn(move || {
         let Ok(mut mouse) = Enigo::new(&Settings::default()) else {
             return;
         };
         let mut playback = receiver::Playback::new(cfg!(windows));
-        playback.allow_swipes = cfg!(windows) && !typing && swipes.unwrap_or(false);
         loop {
             // On Windows an interrupted drag releases only the pressed buttons,
             // leaving the grant in force until the owner stops renewing it.
@@ -230,11 +284,17 @@ pub async fn mouse_allow(
             if nonce != frame.challenge {
                 break;
             }
+            // Check both the grant at admission and the live switch. Queued
+            // swipes must neither inherit new access nor outlive revocation.
+            playback.allow_swipes = frame.swipes && live.load(Ordering::Acquire);
             if playback
                 .deliver(&mut mouse, &packet, typing, frame.keyboard)
                 .is_err()
             {
                 break;
+            }
+            if let Some(status) = playback.notice {
+                let _ = notify.send(Some(status));
             }
         }
         playback.interrupt(&mut mouse);
@@ -243,31 +303,41 @@ pub async fn mouse_allow(
 }
 
 #[tauri::command]
-pub async fn mouse_lease(window: WebviewWindow, stop: bool) -> bool {
+pub async fn mouse_lease(window: WebviewWindow, stop: bool) -> serde_json::Value {
+    let inactive = serde_json::Value::Bool(false);
     if window.label() != "main" {
-        return false;
+        return inactive;
     }
-    let renewed = {
+    let notice = {
         let state = window.state::<Receiver>();
         let Ok(mut slot) = state.0.lock() else {
-            return false;
+            return inactive;
         };
         if stop {
             slot.take();
-            return false;
+            return inactive;
         }
-        slot.as_ref().is_some_and(|tx| {
-            let expired = tx.borrow().elapsed() >= LEASE;
-            !expired && tx.send(Instant::now()).is_ok()
-        })
+        let Some(grant) = slot.as_mut() else {
+            return inactive;
+        };
+        let expired = grant.clock.borrow().elapsed() >= LEASE;
+        if expired || grant.clock.send(Instant::now()).is_err() {
+            return inactive;
+        }
+        if grant.feedback.has_changed().unwrap_or(false) {
+            *grant.feedback.borrow_and_update()
+        } else {
+            None
+        }
     };
-    // Only the owner can renew. Delay the reply, never the revocation or
-    // the renewal itself, and never hold the receiver lock while sleeping.
+    // Delay the reply, never revocation. Only surface new feedback, without
+    // sending any information about the receiving desktop back to the peer.
     #[cfg(any(windows, target_os = "macos"))]
-    if renewed {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    match notice {
+        Some(status) => serde_json::json!({ "swipe": status }),
+        None => serde_json::Value::Bool(true),
     }
-    renewed
 }
 
 #[tauri::command]
@@ -425,7 +495,10 @@ pub async fn mouse_show_error(window: WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn desktop_swipe(device: &mut impl enigo::Keyboard, name: &str) -> bool {
+pub(crate) fn desktop_swipe(
+    device: &mut impl enigo::Keyboard,
+    name: &str,
+) -> enigo::InputResult<bool> {
     use gesture::Swipe;
     let action = match name {
         "spaceLeft" => Swipe::SpaceLeft,
@@ -434,10 +507,15 @@ pub(crate) fn desktop_swipe(device: &mut impl enigo::Keyboard, name: &str) -> bo
         "appWindows" => Swipe::AppWindows,
         "desktop" => Swipe::Desktop,
         "launcher" => Swipe::Launcher,
-        _ => return false,
+        _ => return Ok(false),
     };
+    #[cfg(all(windows, not(test)))]
+    if action != Swipe::Launcher {
+        windows_swipe::send(action)?;
+        return Ok(true);
+    }
     action.perform(device, cfg!(target_os = "macos"));
-    true
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -1261,6 +1339,52 @@ mod tests {
         assert_eq!(m.pos, (0, 0));
         assert!(m.presses.is_empty());
         assert_eq!((held, m.scroll, m.horizontal), (0, 0, 0));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn active_windows_mouse_grant_reports_and_changes_swipe_access_without_keyboard() {
+        use gesture::{Gesture, Phase, Swipe};
+        use receiver::SwipeStatus::*;
+        let mut device = MockMouse::default();
+        let mut state = receiver::Playback::new(true);
+        let mut p: Packet = serde_json::from_str(r#"{"x":4,"y":3,"buttons":0,"wheel":0}"#).unwrap();
+        let mut input = |state: &mut receiver::Playback, device: &mut MockMouse, g| {
+            p.gesture = Some(g);
+            p.prepare_gesture(false);
+            state.deliver(device, &p, false, false).unwrap();
+            state.notice.take()
+        };
+        let up = Gesture::Swipe {
+            action: Swipe::Overview,
+        };
+        assert_eq!(input(&mut state, &mut device, up), Some(Denied));
+        assert!(device.keys.is_empty());
+        state.allow_swipes = true;
+        for phase in [Phase::Begin, Phase::Change, Phase::End] {
+            let g = gesture::dock_frame(phase, 2, -0.7, 0., false);
+            assert_eq!(
+                input(&mut state, &mut device, g),
+                (phase == Phase::End).then_some(Sent)
+            );
+        }
+        assert_eq!(
+            device.keys,
+            [
+                (enigo::Key::Meta, Direction::Press),
+                (enigo::Key::Tab, Direction::Click),
+                (enigo::Key::Meta, Direction::Release),
+            ]
+        );
+        device.keys.clear();
+        device.secure_desktop = true;
+        assert_eq!(input(&mut state, &mut device, up), Some(Blocked));
+        device.secure_desktop = false;
+        state.allow_swipes = false;
+        assert_eq!(input(&mut state, &mut device, up), Some(Denied));
+        assert!(device.keys.is_empty());
+        assert_eq!(input(&mut state, &mut device, Gesture::Cancel), None);
+        assert_eq!(input(&mut state, &mut device, Gesture::SmartZoom), None);
     }
 
     // TwinDesk's Mac helper commits a meaning on the terminal packet. The

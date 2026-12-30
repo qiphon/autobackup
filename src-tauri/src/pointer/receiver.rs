@@ -4,7 +4,23 @@ use super::{BUTTONS, DRAG_TIMEOUT, Packet, apply, gesture, input};
 use enigo::{Direction, Enigo, InputError, InputResult, Keyboard, Mouse};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SwipeStatus {
+    Denied,
+    Blocked,
+    Sent,
+}
+
 pub(super) trait Device: Mouse + Keyboard {
+    fn desktop_action(&mut self, action: gesture::Swipe) -> InputResult<()>
+    where
+        Self: Sized,
+    {
+        action.perform(self, false);
+        Ok(())
+    }
+
     fn accessible(&self) -> bool {
         true
     }
@@ -16,6 +32,11 @@ pub(super) trait Device: Mouse + Keyboard {
 
 impl Device for Enigo {
     #[cfg(windows)]
+    fn desktop_action(&mut self, action: gesture::Swipe) -> InputResult<()> {
+        super::windows_swipe::send(action)
+    }
+
+    #[cfg(windows)]
     fn accessible(&self) -> bool {
         crate::input_desktop::available()
     }
@@ -25,7 +46,7 @@ impl Device for Enigo {
         // Each keyboard packet is a complete chord. Enigo records only keys
         // pressed by this instance whose releases did not reach Windows.
         let (keys, _) = self.held();
-        let mut released = true;
+        let mut released = super::windows_swipe::release_pending();
         for key in keys.into_iter().rev() {
             released &= self.key(key, Direction::Release).is_ok();
         }
@@ -37,6 +58,7 @@ impl Device for Enigo {
 pub(super) struct Playback {
     windows: bool,
     pub(super) allow_swipes: bool,
+    pub(super) notice: Option<SwipeStatus>,
     held: u8,
     position: Option<(u16, u16)>,
     gesture: gesture::Playback,
@@ -108,8 +130,14 @@ impl Playback {
         typing: bool,
         keyboard: bool,
     ) -> InputResult<()> {
+        self.notice = None;
         if packet.stroke.is_some() && !keyboard {
             return Err(InputError::InvalidInput("keyboard not authorized"));
+        }
+        // Report the result of a completed action, never intermediate samples.
+        // Early exits for the secure desktop or a pending release are blocked.
+        if self.windows && !typing && packet.desktop_action().is_some() {
+            self.notice = Some(SwipeStatus::Blocked);
         }
         if self.windows && self.drag.is_some_and(|at| at.elapsed() >= DRAG_TIMEOUT) {
             self.interrupt(mouse);
@@ -155,18 +183,30 @@ impl Playback {
         if !typing && let Some(gesture) = packet.gesture {
             let permitted = (keyboard && packet.gesture_keys)
                 || (self.windows && self.allow_swipes && gesture.desktop_swipe());
-            // The final action replaces (never supplements) the Windows
-            // animation. Validate it against the bounded sample at this end.
-            let frame = if self.windows
-                && let Some(action) = packet.dock_action
-                && gesture.dock_action() == Some(action)
+            if self.windows
+                && let Some(action) = packet.desktop_action()
             {
+                // Commit exactly once, using Windows scan codes even when the
+                // Mac sends no keyboard events. A refusal is never retried.
                 self.gesture.cancel();
-                gesture::Gesture::Swipe { action }
+                if permitted {
+                    mouse.desktop_action(action)?;
+                    self.notice = Some(SwipeStatus::Sent);
+                } else {
+                    self.notice = Some(SwipeStatus::Denied);
+                }
             } else {
-                gesture
-            };
-            self.gesture.apply(mouse, frame, permitted);
+                let frame = if self.windows
+                    && let Some(action) = packet.dock_action
+                    && gesture.dock_action() == Some(action)
+                {
+                    self.gesture.cancel();
+                    gesture::Gesture::Swipe { action }
+                } else {
+                    gesture
+                };
+                self.gesture.apply(mouse, frame, permitted);
+            }
             if !mouse.release_modifiers() {
                 return Err(InputError::Simulate("interrupted gesture"));
             }

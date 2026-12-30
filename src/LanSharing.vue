@@ -599,7 +599,8 @@ onUnmounted(() => clearInterval(timer));
       <!-- Re-pairing can replace the session link between polls, clearing the
            chat selection even though there are still connected devices. -->
       <LanInput v-if="peer && visible && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)"
-        :key="peer.link" :peer="peer" class="card" />
+        :key="peer.link" :peer="peer" class="card" :receiving-mouse="inputSharing?.swipeReceiver === peer.link"
+        @manage-swipes="openInputSharing(peer.link)" />
       <MouseShare v-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
         :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
         :keyboard-request="snapshot.keyboard_request"

@@ -825,11 +825,14 @@ pub struct InputFrame {
     pub challenge: String,
     pub body: Bytes,
     pub keyboard: bool,
+    /// Local consent for fixed desktop gestures, independent of the sender's endpoint.
+    pub swipes: bool,
 }
 
 struct Pointer {
     requested_keyboard: Option<Instant>,
     channel: Channel,
+    swipes: bool,
     link: String,
     challenge: String,
     tx: tokio::sync::mpsc::Sender<InputFrame>,
@@ -843,8 +846,26 @@ impl Sharing {
         self.allow_input(link, false).await
     }
 
-    pub async fn allow_input(&self, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<InputFrame> {
-        Self::subscribe(&self.pointer, link, if keyboard { Channel::Keyboard } else { Channel::Mouse }).await
+    pub async fn allow_input(
+        &self,
+        link: String,
+        keyboard: bool,
+    ) -> tokio::sync::mpsc::Receiver<InputFrame> {
+        self.allow_input_with_swipes(link, keyboard, false).await
+    }
+
+    pub async fn allow_input_with_swipes(
+        &self,
+        link: String,
+        keyboard: bool,
+        swipes: bool,
+    ) -> tokio::sync::mpsc::Receiver<InputFrame> {
+        let channel = if keyboard {
+            Channel::Keyboard
+        } else {
+            Channel::Mouse
+        };
+        Self::subscribe(&self.pointer, link, channel, keyboard || swipes).await
     }
 
     pub async fn keyboard_request(&self) -> Option<String> {
@@ -857,29 +878,55 @@ impl Sharing {
     /// Called only after local approval. Keep the queue and challenge intact
     /// so a pointer-only crossing can finish (including any held buttons).
     pub async fn upgrade_pointer(&self, link: &str) -> bool {
+        self.update_mouse(link, |session| {
+            session.channel = Channel::Keyboard;
+            session.swipes = true;
+            session.requested_keyboard = None;
+        })
+        .await
+    }
+
+    /// A switch on the receiver changes only future desktop gesture permission.
+    pub async fn set_pointer_swipes(&self, link: &str, enabled: bool) -> bool {
+        self.update_mouse(link, |session| session.swipes = enabled)
+            .await
+    }
+
+    async fn update_mouse(&self, link: &str, update: impl FnOnce(&mut Pointer)) -> bool {
         let mut slot = self.pointer.lock().await;
-        let Some(session) = slot.as_mut() else { return false };
-        if session.link != link || session.channel != Channel::Mouse || session.tx.is_closed() {
+        let Some(session) = slot.as_mut() else {
+            return false;
+        };
+        if session.link != link
+            || session.channel != Channel::Mouse
+            || !self.peers.lock().await.contains_key(link)
+            || session.tx.is_closed()
+        {
             return false;
         }
-        session.channel = Channel::Keyboard;
-        session.requested_keyboard = None;
+        update(session);
         true
     }
 
     pub async fn allow_typing(&self, link: String) -> tokio::sync::mpsc::Receiver<InputFrame> {
-        Self::subscribe(&self.pointer, link, Channel::Typing).await
+        Self::subscribe(&self.pointer, link, Channel::Typing, false).await
     }
 
     pub async fn allow_clips(&self, link: String) -> tokio::sync::mpsc::Receiver<InputFrame> {
-        Self::subscribe(&self.clips, link, Channel::Clipboard).await
+        Self::subscribe(&self.clips, link, Channel::Clipboard, false).await
     }
 
-    async fn subscribe(slot: &Mutex<Option<Pointer>>, link: String, channel: Channel) -> tokio::sync::mpsc::Receiver<InputFrame> {
+    async fn subscribe(
+        slot: &Mutex<Option<Pointer>>,
+        link: String,
+        channel: Channel,
+        swipes: bool,
+    ) -> tokio::sync::mpsc::Receiver<InputFrame> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         *slot.lock().await = Some(Pointer {
             requested_keyboard: None,
             channel,
+            swipes,
             link,
             challenge: uuid::Uuid::new_v4().to_string(),
             tx,
@@ -959,6 +1006,7 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
     }
     let tx = session.tx.clone();
     let challenge = session.challenge.clone();
+    let swipes = session.swipes;
     let permit = match tx.try_reserve() {
         Ok(permit) => permit,
         Err(TrySendError::Full(_)) if matches!(channel, Channel::Mouse | Channel::Keyboard) => {
@@ -986,6 +1034,9 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
         challenge,
         body,
         keyboard: matches!(channel, Channel::Keyboard | Channel::Typing),
+        // A blocked request must still have permission when space becomes
+        // available and cannot inherit a grant made while it was waiting.
+        swipes: swipes && session.swipes,
     });
     session.challenge = uuid::Uuid::new_v4().to_string();
     Ok(session.challenge.clone())
@@ -1225,6 +1276,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_mouse_swipe_grant_preserves_challenge_and_never_enables_keys() {
+        let (receiver, source, grant, link) = input_pair().await;
+        let sharing = receiver.sharing.as_ref().unwrap();
+        let send = |body| {
+            deliver(
+                receiver.clone(),
+                source,
+                grant.clone(),
+                body,
+                Channel::Mouse,
+            )
+        };
+        assert!(!sharing.set_pointer_swipes(&link, true).await);
+        let mut inbox = sharing.allow_pointer(link.clone()).await;
+        assert!(!sharing.set_pointer_swipes("another peer", true).await);
+        let first = send(Bytes::new()).await.unwrap();
+        let second = send(Bytes::from_static(b"down")).await.unwrap();
+        assert!(sharing.set_pointer_swipes(&link, true).await);
+        assert_eq!(send(Bytes::new()).await.unwrap(), second);
+        let key = deliver(
+            receiver.clone(),
+            source,
+            grant.clone(),
+            Bytes::new(),
+            Channel::Keyboard,
+        );
+        assert_eq!(key.await.unwrap_err().0, StatusCode::FORBIDDEN);
+        let third = send(Bytes::from_static(b"drag")).await.unwrap();
+        assert!(sharing.set_pointer_swipes(&link, false).await);
+        assert_eq!(send(Bytes::new()).await.unwrap(), third);
+        send(Bytes::from_static(b"up")).await.unwrap();
+        for (challenge, swipes) in [(first, false), (second, true), (third, false)] {
+            let frame = inbox.try_recv().unwrap();
+            assert_eq!(frame.challenge, challenge);
+            assert_eq!(frame.swipes, swipes);
+            assert!(!frame.keyboard);
+        }
+        drop(inbox);
+        assert!(!sharing.set_pointer_swipes(&link, true).await);
+        let _inbox = sharing.allow_pointer(link.clone()).await;
+        sharing.remove_peer(&link).await.unwrap();
+        assert!(!sharing.set_pointer_swipes(&link, true).await);
+    }
+
+    #[tokio::test]
+    async fn swipe_permission_follows_local_mouse_grant_not_sender_endpoint() {
+        let (receiver, source, grant, link) = input_pair().await;
+        let sharing = receiver.sharing.as_ref().unwrap();
+        let send = |channel| {
+            deliver(
+                receiver.clone(),
+                source,
+                grant.clone(),
+                Bytes::from_static(b"frame"),
+                channel,
+            )
+        };
+        let mut mouse = sharing
+            .allow_input_with_swipes(link.clone(), false, true)
+            .await;
+        send(Channel::Mouse).await.unwrap();
+        let frame = mouse.try_recv().unwrap();
+        assert!(frame.swipes && !frame.keyboard);
+        for upgrade in [false, true] {
+            let mut inbox = sharing.allow_input(link.clone(), !upgrade).await;
+            if upgrade {
+                send(Channel::Mouse).await.unwrap();
+                assert!(sharing.upgrade_pointer(&link).await);
+                assert!(!inbox.try_recv().unwrap().swipes);
+            }
+            assert!(!sharing.set_pointer_swipes(&link, false).await);
+            for channel in [Channel::Mouse, Channel::Keyboard] {
+                send(channel).await.unwrap();
+                let frame = inbox.try_recv().unwrap();
+                assert!(frame.swipes);
+                assert_eq!(frame.keyboard, channel == Channel::Keyboard);
+            }
+        }
+        let mut typed = sharing.allow_typing(link.clone()).await;
+        let mut clips = sharing.allow_clips(link.clone()).await;
+        assert!(!sharing.set_pointer_swipes(&link, true).await);
+        assert_eq!(
+            send(Channel::Mouse).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        send(Channel::Typing).await.unwrap();
+        send(Channel::Clipboard).await.unwrap();
+        assert!(!typed.try_recv().unwrap().swipes);
+        assert!(!clips.try_recv().unwrap().swipes);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_queue_capacity_cannot_extend_a_swipe_grant() {
+        let (receiver, source, grant, link) = input_pair().await;
+        let sharing = receiver.sharing.as_ref().unwrap();
+        let send = || {
+            deliver(
+                receiver.clone(),
+                source,
+                grant.clone(),
+                Bytes::from_static(b"drag"),
+                Channel::Mouse,
+            )
+        };
+        for initial in [false, true] {
+            let mut inbox = sharing
+                .allow_input_with_swipes(link.clone(), false, initial)
+                .await;
+            while inbox.capacity() > 0 {
+                send().await.unwrap();
+            }
+            let (reply, ()) = tokio::join!(biased; send(), async {
+                assert!(sharing.set_pointer_swipes(&link, !initial).await);
+                assert_eq!(inbox.try_recv().unwrap().swipes, initial);
+            });
+            reply.unwrap();
+            while inbox.len() > 1 {
+                assert_eq!(inbox.try_recv().unwrap().swipes, initial);
+            }
+            assert!(!inbox.try_recv().unwrap().swipes);
+        }
+    }
+
+    #[tokio::test]
     async fn trackpad_burst_waits_for_injection_and_preserves_challenge_order() {
         let (receiver, source, grant, link) = input_pair().await;
         let sharing = receiver.sharing.as_ref().unwrap();
@@ -1235,7 +1410,7 @@ mod tests {
             let mut challenge = send(Bytes::new()).await.unwrap();
             while inbox.capacity() > 0 {
                 let body = Bytes::from(vec![inbox.capacity() as u8]);
-                expected.push_back(InputFrame { challenge, body: body.clone(), keyboard: channel == Channel::Keyboard });
+                expected.push_back(InputFrame { challenge, body: body.clone(), keyboard: channel == Channel::Keyboard, swipes: channel == Channel::Keyboard });
                 challenge = send(body).await.unwrap();
             }
             // Poll the next request while the queue is full, then make room.
@@ -1247,7 +1422,7 @@ mod tests {
             let next = reply.unwrap();
             assert_ne!(next, challenge);
             assert_eq!(send(Bytes::new()).await.unwrap(), next);
-            expected.push_back(InputFrame { challenge, body, keyboard: channel == Channel::Keyboard });
+            expected.push_back(InputFrame { challenge, body, keyboard: channel == Channel::Keyboard, swipes: channel == Channel::Keyboard });
             for packet in expected {
                 assert_eq!(inbox.try_recv().unwrap(), packet);
             }
