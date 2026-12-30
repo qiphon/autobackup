@@ -374,10 +374,10 @@ it("keeps waiting during Windows desktop switches without activating a stale edg
   expect(calls("mouse_send")).toHaveLength(2);
 });
 
-it("keeps Windows receiver and clipboard heartbeats independent of background JS timers", async () => {
+it.each(["windows","macos"])("keeps %s receiver and clipboard heartbeats independent of background JS timers", async platform => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   view.unmount();
-  invoke.mockResolvedValueOnce("windows");
+  invoke.mockResolvedValueOnce(platform);
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
   const normal = invoke.getMockImplementation();

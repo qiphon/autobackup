@@ -884,6 +884,87 @@ async fn input_preferences_follow_only_the_original_local_pairing() {
 }
 
 #[tokio::test]
+async fn clipboard_only_preferences_survive_both_restarts_and_respect_local_revocation() {
+    use sharing::trust::InputPreference::Clipboard;
+
+    let fixture = Fixture::new();
+    let start = async || {
+        let (left, _) = fixture.device(2).await;
+        let (right, endpoint) = fixture.device(3).await;
+        left.sharing
+            .as_ref()
+            .unwrap()
+            .set_trust_file(fixture.0.join("alice.json"));
+        right
+            .sharing
+            .as_ref()
+            .unwrap()
+            .set_trust_file(fixture.0.join("bob.json"));
+        (left, right, endpoint)
+    };
+    let mut previous = {
+        let (left, right, endpoint) = start().await;
+        let alice = left.sharing.as_ref().unwrap();
+        let bob = right.sharing.as_ref().unwrap();
+        assert!(approve_auto(alice, bob, endpoint, true).await);
+        let to_bob = alice.connections().await[0].link.clone();
+        let to_alice = bob.connections().await[0].link.clone();
+        alice
+            .remember_input(&to_bob, Some(Clipboard))
+            .await
+            .unwrap();
+        assert_eq!(bob.input_preferences().await.unwrap()[&to_alice], None);
+        bob.remember_input(&to_alice, Some(Clipboard))
+            .await
+            .unwrap();
+        (to_bob, to_alice)
+    };
+
+    // Recreate both listeners and their in-memory state. Only the two local
+    // trust files survive. Alice opts out between the two upgrades.
+    for revoked in [false, true] {
+        let (left, right, endpoint) = start().await;
+        let alice = left.sharing.as_ref().unwrap();
+        let bob = right.sharing.as_ref().unwrap();
+        alice.reconnect_saved(&[endpoint]).await;
+        let to_bob = alice.connections().await[0].link.clone();
+        let to_alice = bob.connections().await[0].link.clone();
+        assert_ne!(to_bob, previous.0);
+        assert_ne!(to_alice, previous.1);
+        assert!(
+            alice
+                .remember_input(&previous.0, Some(Clipboard))
+                .await
+                .is_err()
+        );
+        assert!(bob.remember_input(&previous.1, None).await.is_err());
+        assert_eq!(
+            alice.input_preferences().await.unwrap(),
+            [(to_bob.clone(), (!revoked).then_some(Clipboard))].into()
+        );
+        assert_eq!(
+            bob.input_preferences().await.unwrap(),
+            [(to_alice.clone(), Some(Clipboard))].into()
+        );
+        if !revoked {
+            alice.remember_input(&to_bob, None).await.unwrap();
+        }
+        previous = (to_bob, to_alice);
+    }
+
+    // A new pairing at Alice's old name and IP must not inherit Bob's grant.
+    let (replacement, _) = fixture.device(2).await;
+    let (right, endpoint) = fixture.device(3).await;
+    let other = replacement.sharing.as_ref().unwrap();
+    let bob = right.sharing.as_ref().unwrap();
+    other.set_trust_file(fixture.0.join("replacement.json"));
+    bob.set_trust_file(fixture.0.join("bob.json"));
+    assert!(approve_auto(other, bob, endpoint, true).await);
+    let to_other = bob.connections().await[0].link.clone();
+    assert_eq!(bob.input_preferences().await.unwrap()[&to_other], None);
+}
+
+#[tokio::test]
 async fn automatic_pairing_requires_mutual_consent_and_renews_both_sessions_after_restart() {
     let fixture = Fixture::new();
     let alice = fixture.0.join("alice.json");

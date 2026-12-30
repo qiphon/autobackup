@@ -179,8 +179,18 @@ function scroll(event: WheelEvent) {
 let changes: number[] = [];
 let flushKeys: (() => void) | undefined;
 
-const {keyboard, swipes, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
-  useSharedInput(selected, platform, stop, () => flushKeys?.());
+const canResume = computed(() => ["windows","macos","linux"].includes(platform.value));
+function isTrusted(link: string) {
+  return canResume.value && Object.prototype.hasOwnProperty.call(props.preferences ?? {}, link);
+}
+const trusted = computed(() => isTrusted(selected.value));
+const remembered = ref(false);
+function canRestoreClips() {
+  return trusted.value && remembered.value;
+}
+
+const {keyboard, swipes, clips, clipStatus, clipError, strokes, setClips, reset, forwardKey, insertText, inputFallback, composed} =
+  useSharedInput(selected, platform, stop, canRestoreClips, () => flushKeys?.());
 
 const receiveSwipes = computed(() => platform.value === "windows" && mode.value === "receive" &&
   !onlyKeys.value && swipes.value);
@@ -215,18 +225,12 @@ const summary = computed(() => {
   else if (keyboardRequested.value) parts.push("请求键盘授权");
   else if (mode.value === "receive") parts.push(onlyKeys.value ? "接收键盘" : keyboard.value ? "接收键鼠" : "接收鼠标");
   else if (mode.value !== "idle") parts.push(mode.value === "typing" ? "共享键盘" : "跨屏已开启");
-  if (clips.value) parts.push("剪贴板同步中");
+  if (clips.value) parts.push(clipStatus.value);
   return [peer.value?.name, ...parts].join(" · ");
 });
 watch(summary, text => emit("inputState", text));
 onBeforeUnmount(() => emit("inputState", ""));
 
-const canResume = computed(() => ["windows","macos","linux"].includes(platform.value));
-function isTrusted(link: string) {
-  return canResume.value && Object.prototype.hasOwnProperty.call(props.preferences ?? {}, link);
-}
-const trusted = computed(() => isTrusted(selected.value));
-const remembered = ref(false);
 const preferenceError = ref("");
 const attempted = new Set<string>();
 const sessionOnly = new Set<string>();
@@ -241,6 +245,9 @@ function preference(): InputPreference | null {
   return clipboard ? {mode:"clipboard"} : null;
 }
 function remember(enabled: boolean, link = selected.value) {
+  // Even when authentication is still pending, a later poll must not
+  // override a manual choice made on this connection.
+  attempted.add(link);
   if (!isTrusted(link) || (enabled && link !== selected.value)) return;
   const input = enabled ? preference() : null;
   const revision = ++preferenceRevision;
@@ -262,8 +269,9 @@ function setRestore(enabled:boolean) {
   remember(enabled);
 }
 function stopByUser() {
-  if (remembered.value) remember(false);
-  stop();
+  // Stopping pointer or keyboard control leaves a saved clipboard grant alone.
+  stop("", mode.value !== "idle" && canRestoreClips());
+  if (remembered.value) remember(clips.value);
 }
 async function changeSwipes(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -287,10 +295,9 @@ async function changeSwipes(event: Event) {
     if (id === generation) swipePending.value = false;
   }
 }
-async function changeClipboard() {
-  const link = selected.value;
-  await toggleClips();
-  if (link === selected.value && !sessionOnly.has(link) && (clips.value || remembered.value)) remember(true);
+function changeClipboard() {
+  setClips(!clips.value);
+  if (!sessionOnly.has(selected.value) && (clips.value || remembered.value)) remember(true);
 }
 function startSharing(direction: "receive" | "typing" | "send") {
   if (direction === "send") {
@@ -306,20 +313,23 @@ watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]
     remembered.value = !!props.preferences?.[link];
   }
   if (!allowed) {
-    if (remembered.value) stop();
-    remembered.value = false;
+    if (remembered.value) {
+      stop("", false);
+      attempted.delete(link);
+      remembered.value = false;
+    }
     return;
   }
-  if (attempted.has(link)) return;
-  attempted.add(link);
   const saved = props.preferences?.[link];
-  if (!saved || inUse.value || !peer.value) return;
+  if (!saved || !peer.value || attempted.has(link) || sessionOnly.has(link)) return;
+  attempted.add(link);
+  if (inUse.value) return;
   remembered.value = true;
   if (saved.mode === "receive" || saved.mode === "send") keyboard.value = saved.keyboard;
   swipes.value = platform.value === "windows" && saved.mode === "receive" && saved.swipes === true;
   if (saved.mode === "receive" || saved.mode === "typing") void allow(saved.mode === "typing");
   else if (saved.mode === "send") arm();
-  if (saved.mode === "clipboard" || saved.clipboard) void toggleClips();
+  if (saved.mode === "clipboard" || saved.clipboard) setClips(true);
 }, {flush:"post"});
 
 let crossingTrace: ReturnType<typeof beginTrace> | undefined;
@@ -356,7 +366,7 @@ async function revealError() {
   await nextTick();
   if (id === generation && error.value) errorNotice.value?.scrollIntoView?.({block:"nearest"});
 }
-function stop(message = "", keepClipboard = false) {
+function stop(message = "", keepClipboard = canRestoreClips()) {
   const showError = message && ["armed","checking","control","receive"].includes(mode.value) && !onlyKeys.value &&
     (background.value || reasonFor(message) !== "focus");
   if (mode.value !== "idle") {
@@ -807,7 +817,7 @@ watch(() => props.visible, visible => {
 });
 watch(() => props.activeLink, link => {
   if (!link || link === selected.value || !props.peers.some(p => p.link === link)) return;
-  stop();
+  stop("", false);
   selected.value = link;
 });
 watch(selected, (link, previous) => {
@@ -834,7 +844,7 @@ onMounted(async () => {
   await detectPlatform();
 });
 onUnmounted(() => {
-  stop();
+  stop("", false);
   window.removeEventListener("keydown", escape, true);
   window.removeEventListener("keydown", captureKey, true);
   window.removeEventListener("focus", focused);
@@ -855,7 +865,7 @@ onUnmounted(() => {
       <WindowsAdmin v-if="platform === 'windows'" />
       <div class="setting">
         <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
-          <input type="checkbox" :checked="clips" :disabled="!peer || starting" @change="changeClipboard" />
+          <input type="checkbox" :checked="clips" :disabled="!peer" @change="changeClipboard" />
         </label>
         <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
       </div>
@@ -865,7 +875,7 @@ onUnmounted(() => {
         <label class="sharing-option">重启或升级后恢复当前共享
           <input type="checkbox" :checked="remembered" @change="setRestore(!remembered)" />
         </label>
-        <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。手动停止共享会取消恢复。</small>
+        <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。停止键鼠共享会保留已记住的剪贴板同步。</small>
       </div>
       <small v-if="canResume && !trusted && inUse && mode !== 'typing'">
         如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
@@ -948,7 +958,7 @@ onUnmounted(() => {
           <textarea v-if="keyboardActive" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
             autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
           <div>
-            正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+            正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · " + clipStatus : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
             <p v-if="keyboardDeferred">{{ keyboardHint }}</p>
           </div>
         </div>

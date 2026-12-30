@@ -23,6 +23,7 @@ async function click(label, container = view) {
 }
 const tab = label => click(label, view.get(".app-navigation"));
 const panel = () => view.getComponent(MouseShare);
+const clipboard = () => panel().get('input[type="checkbox"]');
 const swipeOption = () => panel().findAll("label").find(l => l.text().includes("允许三指和四指手势"))?.get("input");
 
 describe.each(["windows", "macos", "linux"])("%s persistent LAN sharing", platform => {
@@ -272,9 +273,131 @@ it("saves an explicit grant and reopens it with fresh credentials after an upgra
   expect(calls("mouse_allow")).toHaveLength(1);
   await tab("局域网互传");
   await click("停止共享鼠标", panel());
-  expect(calls("remember_lan_input")).toEqual([{link:"fresh",input:null}]);
+  expect(calls("remember_lan_input")).toEqual([{link:"fresh",input:{mode:"clipboard"}}]);
   await tick(4000);
   expect(calls("mouse_allow")).toHaveLength(1);
+  expect(clipboard().element.checked).toBe(true);
+  expect(calls("clip_lease").every(a => !a.stop)).toBe(true);
+  view.unmount();
+  invoke.mockClear();
+  await launch();
+  expect(calls("mouse_allow")).toEqual([]);
+  expect(calls("clip_start")).toEqual([{link:"fresh"}]);
+});
+
+it("saves clipboard consent before the first heartbeat and allows immediate cancellation", async () => {
+  await launch();
+  await tab("局域网互传");
+  const first = Promise.withResolvers();
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation((cmd,args) => cmd === "clip_lease" && !args.stop ? first.promise : normal(cmd,args));
+  await clipboard().setValue(true);
+  await flushPromises();
+  expect(snapshot.input_preferences[peer.link]).toEqual({mode:"clipboard"});
+  expect(clipboard().element.disabled).toBe(false);
+  await clipboard().setValue(false);
+  first.resolve(false);
+  await tick(5000);
+  expect(snapshot.input_preferences[peer.link]).toBeNull();
+  expect(calls("clip_start")).toHaveLength(1);
+});
+
+it("keeps the restored clipboard checked through a late peer and a failed lease, even when saving keyboard changes", async () => {
+  resume = "active";
+  snapshot.input_preferences[peer.link] = {mode:"receive",keyboard:false,clipboard:true};
+  const normal = invoke.getMockImplementation();
+  let starts = 0;
+  invoke.mockImplementation(async (cmd,args) => {
+    if (cmd === "clip_start" && ++starts === 1) throw new Error("still restarting");
+    if (cmd === "clip_lease" && !args.stop && starts === 2) return false;
+    return normal(cmd,args);
+  });
+  await launch();
+  expect(view.get(".sharing-status").text()).toContain("剪贴板等待重连");
+  await tab("局域网互传");
+  expect(clipboard().element.checked).toBe(true);
+  expect(panel().text()).toContain("自动重试");
+  await click("允许对方同时控制键盘",panel());
+  expect(snapshot.input_preferences[peer.link]).toEqual(receive);
+  await tick(8000);
+  expect(calls("clip_start")).toHaveLength(3);
+  expect(calls("mouse_allow")).toHaveLength(2);
+  expect(panel().text()).not.toContain("自动重试");
+  await tab("网盘");
+  expect(view.get(".sharing-status").text()).toContain("剪贴板同步中");
+});
+
+it("keeps clipboard when the restored mouse grant fails and cancels a pending retry on opt-out", async () => {
+  resume = "active";
+  snapshot.input_preferences[peer.link] = receive;
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation(async (cmd,args) => {
+    if (cmd === "mouse_allow") throw new Error("permissions not ready");
+    if (cmd === "clip_lease" && !args.stop) return false;
+    return normal(cmd,args);
+  });
+  await launch();
+  await tab("局域网互传");
+  expect(clipboard().element.checked).toBe(true);
+  await clipboard().setValue(false);
+  await tick(8000);
+  expect(snapshot.input_preferences[peer.link]).toBeNull();
+  expect(calls("clip_start")).toHaveLength(1);
+  expect(clipboard().element.checked).toBe(false);
+});
+
+it("reopens the clipboard on a replacement link while the previous start is pending", async () => {
+  resume = "active";
+  snapshot.input_preferences[peer.link] = {mode:"clipboard"};
+  const first = Promise.withResolvers();
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation((cmd,args) => cmd === "clip_start" && args.link === peer.link
+    ? first.promise : normal(cmd,args));
+  await launch();
+  snapshot.connections = [{...peer,link:"fresh"}];
+  snapshot.input_preferences = {fresh:{mode:"clipboard"}};
+  await tick(2000);
+  first.resolve();
+  await tick(4000);
+  expect(calls("clip_start")).toEqual([{link:peer.link},{link:"fresh"}]);
+  expect(calls("clip_lease").at(-1)).toEqual({stop:false});
+  expect(clipboard().element.checked).toBe(true);
+});
+
+it("waits for a saved clipboard grant and stops retrying on loss of authentication", async () => {
+  resume = "active";
+  const normal = invoke.getMockImplementation();
+  invoke.mockImplementation(async (cmd,args) => {
+    if (cmd === "clip_start") throw new Error("unavailable");
+    return normal(cmd,args);
+  });
+  await launch();
+  expect(calls("clip_start")).toHaveLength(0);
+  snapshot.input_preferences = {[peer.link]:{mode:"clipboard"}};
+  await tick(1900);
+  expect(calls("clip_start")).toHaveLength(1);
+  snapshot.input_preferences = {};
+  await tick(2000);
+  const attempts = calls("clip_start").length;
+  await tick(10000);
+  expect(calls("clip_start")).toHaveLength(attempts);
+  expect(clipboard().element.checked).toBe(false);
+});
+
+it("does not undo a manual clipboard stop when the authenticated preferences arrive late", async () => {
+  resume = "active";
+  snapshot.input_preferences = {};
+  await launch();
+  await tab("局域网互传");
+  await clipboard().setValue(true);
+  await flushPromises();
+  await clipboard().setValue(false);
+  await tick(2000);
+  snapshot.input_preferences = {[peer.link]:{mode:"clipboard"}};
+  await tick(4000);
+  expect(clipboard().element.checked).toBe(false);
+  expect(calls("clip_start")).toHaveLength(1);
+  expect(calls("remember_lan_input")).toHaveLength(0);
 });
 
 it("persists crossing with clipboard on a trusted device by default, with an explicit opt out", async () => {

@@ -10,20 +10,37 @@ export type InputPreference =
   | {mode:"clipboard"};
 export type InputPreferences = Record<string, InputPreference | null>;
 
-export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void, onStroke?: () => void) {
+// The main window has one native clipboard slot. Order starts and stops even
+// across a component remount, without waiting for an outstanding heartbeat.
+let clipChange: Promise<void> | undefined;
+function changeClipWorker(change: () => Promise<void>) {
+  const pending = clipChange ? clipChange.then(change) : change();
+  clipChange = pending;
+  void pending.then(() => { if (clipChange === pending) clipChange = undefined; });
+}
+
+export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void,
+  canRestoreClips: () => boolean, onStroke?: () => void) {
   const keyboard = ref(false);
   const swipes = ref(false);
+  // Persist the user's choice independently of the worker's current health.
   const clips = ref(false);
+  const clipStatus = ref("");
   const clipError = ref("");
   let timer: ReturnType<typeof setTimeout>;
   let generation = 0;
-  const starting = ref(false);
   const strokes: { key: string; primary: boolean; shift: boolean; alt: boolean; ctrl: boolean; physical: boolean }[] = [];
+  function releaseClips() {
+    changeClipWorker(async () => {
+      await invoke("clip_lease", {stop:true}).catch(() => {});
+    });
+  }
   function endClips() {
     generation++;
     clearTimeout(timer);
-    if (clips.value) void invoke("clip_lease", { stop: true }).catch(() => {});
+    if (clips.value) releaseClips();
     clips.value = false;
+    clipStatus.value = clipError.value = "";
   }
   function reset(keepClipboard = false) {
     if (!keepClipboard) endClips();
@@ -31,33 +48,56 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     swipes.value = false;
     strokes.length = 0;
   }
-  watch(selected, () => { reset(); clipError.value = ""; });
-  async function toggleClips() {
-    clipError.value = "";
-    if (clips.value) return endClips();
-    if (!selected.value || starting.value) return;
-    starting.value = true;
+  watch(selected, () => reset());
+  function setClips(enabled: boolean) {
+    if (!enabled) return endClips();
+    const link = selected.value;
+    if (!link || clips.value) return;
     const id = ++generation;
+    const current = () => id === generation && selected.value === link;
     clips.value = true;
+    clipStatus.value = "正在连接剪贴板";
+    clipError.value = "";
+    let delay = 1000;
     function failed() {
-      if (generation !== id) return;
-      endClips();
-      clipError.value = "剪贴板同步已停止。请检查两端是否已开启同步及系统剪贴板权限。";
+      if (!current()) return;
+      if (!canRestoreClips()) {
+        endClips();
+        clipError.value = "剪贴板同步已停止。请检查两端是否已开启同步及系统剪贴板权限。";
+        return;
+      }
+      releaseClips();
+      clipStatus.value = "剪贴板等待重连";
+      clipError.value = "剪贴板同步暂时中断，将自动重试。请确认双方已开启同步并允许访问剪贴板。";
+      timer = setTimeout(() => {
+        if (!current()) return;
+        if (!canRestoreClips()) return endClips();
+        start();
+      }, delay);
+      delay = Math.min(delay * 2, 15000);
     }
     async function renew() {
-      if (id !== generation) return;
+      if (!current()) return;
       try {
-        if (!await invoke("clip_lease", { stop:false })) return failed();
-        if (id !== generation) return;
-        if (platform.value === "windows" && "__TAURI_INTERNALS__" in window) void renew();
+        if (!await invoke("clip_lease", {stop:false})) return failed();
+        if (!current()) return;
+        clipStatus.value = "剪贴板同步中";
+        clipError.value = "";
+        delay = 1000;
+        if (["macos","windows"].includes(platform.value) && "__TAURI_INTERNALS__" in window) void renew();
         else timer = setTimeout(renew, 500);
       } catch { failed(); }
     }
-    try {
-      await invoke("clip_start", {link:selected.value});
-      if (id === generation) await renew();
-      else if (!clips.value) void invoke("clip_lease", {stop:true}).catch(() => {});
-    } catch { failed(); } finally { starting.value = false; }
+    function start() {
+      changeClipWorker(async () => {
+        if (!current()) return;
+        try {
+          await invoke("clip_start", {link});
+          void renew();
+        } catch { failed(); }
+      });
+    }
+    start();
   }
   function enqueue(key: string, e?: KeyboardEvent) {
     if (!keyboard.value) return;
@@ -117,5 +157,5 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     commit(event.data);
     (event.target as HTMLTextAreaElement).value = "";
   }
-  return {keyboard, swipes, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed};
+  return {keyboard, swipes, clips, clipStatus, clipError, strokes, setClips, reset, forwardKey, insertText, inputFallback, composed};
 }
