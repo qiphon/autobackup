@@ -19,7 +19,7 @@
     "lan_start": "开启临时接收", "lan_stop": "结束临时接收", "lan_send_message": "发送局域网消息",
     "lan_sharing_clipboard": "发送剪贴板", "copy_lan_text": "复制消息", "browser_room": "浏览器互传",
     "browser_file_start": "网页文件发送准备", "browser_file_finish": "网页文件发送收尾",
-    "lan_library": "设置设备相册与文件同步", "lan_library_save": "保存设备共享文件",
+    "lan_library": "设置设备相册与文件夹共享", "lan_library_page": "浏览共享目录", "lan_library_video": "播放共享视频", "lan_library_save": "保存设备共享文件",
     "library_file_start": "准备共享内容", "library_file_finish": "完成共享内容",
     "peer_file_start": "设备文件发送准备", "peer_file_finish": "设备文件发送收尾",
     "remember_lan_input": "保存自动配对设备共享选项",

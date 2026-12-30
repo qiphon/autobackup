@@ -206,7 +206,7 @@ const summary = computed(() => {
 watch(summary, text => emit("inputState", text));
 onBeforeUnmount(() => emit("inputState", ""));
 
-const canResume = computed(() => platform.value === "windows" || platform.value === "macos");
+const canResume = computed(() => ["windows","macos","linux"].includes(platform.value));
 function isTrusted(link: string) {
   return canResume.value && Object.prototype.hasOwnProperty.call(props.preferences ?? {}, link);
 }
@@ -214,6 +214,7 @@ const trusted = computed(() => isTrusted(selected.value));
 const remembered = ref(false);
 const preferenceError = ref("");
 const attempted = new Set<string>();
+const sessionOnly = new Set<string>();
 let saving = Promise.resolve();
 let preferenceRevision = 0;
 function preference(): InputPreference | null {
@@ -239,6 +240,11 @@ function remember(enabled: boolean, link = selected.value) {
     }
   });
 }
+function setRestore(enabled:boolean) {
+  if (enabled) sessionOnly.delete(selected.value);
+  else sessionOnly.add(selected.value);
+  remember(enabled);
+}
 function stopByUser() {
   if (remembered.value) remember(false);
   stop();
@@ -246,19 +252,20 @@ function stopByUser() {
 async function changeClipboard() {
   const link = selected.value;
   await toggleClips();
-  if (link === selected.value && remembered.value) remember(true);
+  if (link === selected.value && !sessionOnly.has(link) && (clips.value || remembered.value)) remember(true);
 }
 function startSharing(direction: "receive" | "typing" | "send") {
-  if (direction === "send") arm();
-  else void allow(direction === "typing");
-  if (remembered.value) remember(true);
+  if (direction === "send") {
+    arm();
+    if (!sessionOnly.has(selected.value)) remember(true);
+  } else void allow(direction === "typing", false, true);
 }
 // Restore once per newly authenticated link. Polls must not re-enable an
 // explicit stop. Never synthesize key presses or resume a focused text field.
 watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]) => {
   if (link !== previous) {
     preferenceError.value = "";
-    remembered.value = false;
+    remembered.value = !!props.preferences?.[link];
   }
   if (!allowed) {
     if (remembered.value) stop();
@@ -396,7 +403,7 @@ function button(event: MouseEvent) {
 function fail(id: number, reason: unknown) {
   if (generation === id) stop(typeof reason === "string" ? reason : "鼠标共享已中断。");
 }
-async function allow(typing = false, upgrade = false) {
+async function allow(typing = false, upgrade = false, manual = false) {
   if (!peer.value || mode.value !== "idle") return;
   const id = ++generation;
   onlyKeys.value = typing;
@@ -414,7 +421,7 @@ async function allow(typing = false, upgrade = false) {
       return;
     }
     grantPending.value = false;
-    if (upgrade && remembered.value) remember(true);
+    if ((manual && !sessionOnly.has(selected.value)) || (upgrade && remembered.value)) remember(true);
     async function renew() {
       if (generation !== id) return;
       try {
@@ -726,19 +733,20 @@ watch(() => props.visible, visible => {
 });
 watch(() => props.activeLink, link => {
   if (!link || link === selected.value || !props.peers.some(p => p.link === link)) return;
-  if (props.peers.some(p => p.link === selected.value)) stopByUser();
-  else stop();
+  stop();
   selected.value = link;
 });
 watch(selected, (link, previous) => {
   if (link && link !== props.activeLink && props.peers.some(p => p.link === previous)) {
-    if (remembered.value) remember(false, previous);
     emit("pick", link);
   }
 });
 watch(() => props.peers, peers => {
   arrange();
-  for (const link of attempted) if (!peers.some(p => p.link === link)) attempted.delete(link);
+  for (const link of attempted) if (!peers.some(p => p.link === link)) {
+    attempted.delete(link);
+    sessionOnly.delete(link);
+  }
   if (!peers.some(p => p.link === selected.value)) {
     if (mode.value !== "idle") stop(peers.length ? "原连接已结束，请重新开启键鼠共享。" : "设备已断开。");
     selected.value = peers[0]?.link ?? "";
@@ -778,9 +786,10 @@ onUnmounted(() => {
         <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
       </div>
       <p v-if="clipError" role="alert">{{ clipError }}</p>
+      <small v-if="trusted && !inUse && !sessionOnly.has(selected)">开启后将在此设备自动配对时恢复。可随时关闭自动恢复。</small>
       <div v-if="trusted && (remembered || (inUse && mode !== 'typing'))" class="setting">
         <label class="sharing-option">重启或升级后恢复当前共享
-          <input type="checkbox" :checked="remembered" @change="remember(!remembered)" />
+          <input type="checkbox" :checked="remembered" @change="setRestore(!remembered)" />
         </label>
         <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。手动停止共享会取消恢复。</small>
       </div>

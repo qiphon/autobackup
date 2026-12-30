@@ -131,6 +131,7 @@ pub fn run() {
         .manage(cast::Cast::default())
         .manage(camera::Preview::default())
         .manage(lan_sharing::Nearby::default())
+        .manage(lan_library::Playback::default())
         .invoke_handler(tauri::generate_handler![
             windows_admin_status,
             #[cfg(windows)]
@@ -232,6 +233,8 @@ pub fn run() {
             lan_sharing::library_file_chunk,
             lan_library::library_file_finish,
             lan_library::lan_library_remote,
+            lan_library::lan_library_page,
+            lan_library::lan_library_video,
             lan_library::lan_library_preview,
             lan_library::lan_library_save,
             lan_sharing::browser_room,
@@ -248,7 +251,7 @@ pub fn run() {
             lan_sharing::lan_answer_pair,
             lan_sharing::lan_sharing_connect,
             lan_sharing::lan_sharing_disconnect,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(desktop)]
             lan_sharing::remember_lan_input,
             lan_sharing::lan_scan_pair,
             lan_sharing::lan_messages,

@@ -326,6 +326,7 @@ dependencies = [
  "chrono",
  "enigo",
  "futures-util",
+ "gtk",
  "http-auth",
  "jni",
  "keycode",

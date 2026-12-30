@@ -875,6 +875,53 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     // A WebView File cannot be read reliably once Android suspends the page.
     // Only opaque IDs leave the picker; never accept a caller-supplied URI/path.
+    private val library by lazy { SharedLibrary(host.contentResolver) }
+
+    @Command
+    fun pickLibraryFolder(invoke: Invoke) {
+        host.runOnUiThread {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            }
+            startActivityForResult(invoke, intent, "libraryFolderResult")
+        }
+    }
+
+    @ActivityCallback
+    fun libraryFolderResult(invoke: Invoke, result: ActivityResult) = backupWork(invoke) {
+        val tree = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || tree == null) {
+            invoke.resolve(JSObject())
+        } else {
+            host.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            invoke.resolve(library.folder(tree))
+        }
+    }
+
+    @Command
+    fun listLibrary(invoke: Invoke) = backupWork(invoke) {
+        val args = invoke.parseArgs(LibraryArgs::class.java)
+        if (args.root == "album") check(mediaStatus() in listOf("granted", "limited"))
+        invoke.resolve(library.list(args))
+    }
+
+    @Command
+    fun libraryThumbnail(invoke: Invoke) = backupWork(invoke) {
+        val args = invoke.parseArgs(LibraryArgs::class.java)
+        if (args.root == "album") check(mediaStatus() in listOf("granted", "limited"))
+        invoke.resolve(library.thumbnail(args))
+    }
+
+    @Command
+    fun openLibrary(invoke: Invoke) = backupWork(invoke) {
+        val args = invoke.parseArgs(LibraryArgs::class.java)
+        if (args.root == "album") check(mediaStatus() in listOf("granted", "limited"))
+        val uri = library.source(args.root, args.key)
+        checkNotNull(host.contentResolver.openFileDescriptor(uri, "r")).use { file ->
+            invoke.resolve(JSObject().apply { put("fd", file.detachFd()) })
+        }
+    }
+
     private val lanSources = LinkedHashMap<String, Uri>()
 
     @Command

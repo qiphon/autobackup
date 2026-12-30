@@ -24,7 +24,7 @@ async function click(label, container = view) {
 const tab = label => click(label, view.get(".app-navigation"));
 const panel = () => view.getComponent(MouseShare);
 
-describe.each(["windows", "macos"])("%s persistent LAN sharing", platform => {
+describe.each(["windows", "macos", "linux"])("%s persistent LAN sharing", platform => {
 beforeEach(() => {
   vi.useFakeTimers({toFake:["setTimeout","clearTimeout","setInterval","clearInterval"]});
   localStorage.clear();
@@ -69,7 +69,7 @@ it("shows a pending keyboard request across tabs and only upgrades by explicit l
   expect(panel().text()).toContain("电脑 请求同时使用键盘");
   await click("允许对方同时控制键盘", panel());
   expect(calls("mouse_allow").at(-1)).toEqual({link:peer.link, keyboard:true, upgrade:true});
-  expect(calls("remember_lan_input")).toEqual([]);
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:peer.link,input:{mode:"receive",keyboard:true,clipboard:false}});
   await tab("网盘");
   expect(view.get(".sharing-status").text()).toContain("接收键鼠");
   expect(view.get(".sharing-status").text()).not.toContain("请求键盘授权");
@@ -134,10 +134,10 @@ it("saves an explicit grant and reopens it with fresh credentials after an upgra
   await clips.setValue(true);
   await flushPromises();
   await click("允许对方控制本机鼠标", panel());
-  expect(calls("remember_lan_input")).toEqual([]);
-  await panel().findAll("label").find(l => l.text().includes("重启或升级")).get("input").setValue(true);
-  await flushPromises();
-  expect(calls("remember_lan_input")).toEqual([{link:peer.link,input:receive}]);
+  expect(panel().findAll("label").find(l => l.text().includes("重启或升级")).get("input").element.checked).toBe(true);
+  expect(calls("remember_lan_input")).toEqual([
+    {link:peer.link,input:{mode:"clipboard"}}, {link:peer.link,input:receive},
+  ]);
   view.unmount();
   invoke.mockClear();
   resume = "active";
@@ -156,6 +156,26 @@ it("saves an explicit grant and reopens it with fresh credentials after an upgra
   expect(calls("remember_lan_input")).toEqual([{link:"fresh",input:null}]);
   await tick(4000);
   expect(calls("mouse_allow")).toHaveLength(1);
+});
+
+it("persists crossing with clipboard on a trusted device by default, with an explicit opt out", async () => {
+  await launch();
+  await tab("局域网互传");
+  const [clips, keyboard] = panel().findAll('input[type="checkbox"]');
+  await keyboard.setValue(true);
+  await click("开启跨屏",panel());
+  await clips.setValue(true);
+  await flushPromises();
+  expect(calls("remember_lan_input")).toEqual([
+    {link:peer.link,input:{mode:"send",keyboard:true,clipboard:false}},
+    {link:peer.link,input:{mode:"send",keyboard:true,clipboard:true}},
+  ]);
+  const restore = panel().findAll("label").find(l => l.text().includes("重启或升级")).get("input");
+  await restore.setValue(false);
+  await clips.setValue(false);
+  await clips.setValue(true);
+  await flushPromises();
+  expect(calls("remember_lan_input").at(-1)).toEqual({link:peer.link,input:null});
 });
 
 it("waits for the network and the authenticated link, then re-arms without sending input", async () => {
@@ -268,7 +288,8 @@ it("does not transfer a clipboard grant when picking another device from the lay
   await panel().get(".layout + label select").setValue("second");
   await flushPromises();
   await tick(2000);
-  expect(calls("remember_lan_input")).toEqual([{link:peer.link,input:null}]);
+  expect(calls("remember_lan_input")).toEqual([]);
+  expect(snapshot.input_preferences[peer.link]).toEqual({mode:"clipboard"});
   expect(calls("clip_lease").at(-1)).toEqual({stop:true});
   expect(calls("clip_start")).toEqual([{link:peer.link}]);
 });

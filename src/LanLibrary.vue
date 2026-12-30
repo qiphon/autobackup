@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { FolderOpen, Images, Plus, X } from "@lucide/vue";
 import { onBeforeUnmount, onMounted, ref } from "vue";
-import { androidPicker, androidSender, pickDocuments } from "./androidLan";
 import { invoke } from "./diagnostics";
 import { lanFileSize } from "./lanFileSize";
 import { publishFile, type Kind, type Catalog } from "./lanLibrary";
@@ -9,30 +8,27 @@ import SharedLibrary from "./SharedLibrary.vue";
 
 const props = defineProps<{ link:string; name:string; visible:boolean }>();
 const sections = [
-  { kind:"photos", title:"同步相册", add:"添加照片", icon:Images },
-  { kind:"files", title:"同步文件", add:"添加文件", icon:FolderOpen },
+  { kind:"photos", title:"同步相册", add:"添加照片或视频", icon:Images },
+  { kind:"files", title:"文件夹共享", add:"添加文件", icon:FolderOpen },
 ] as const;
 const local = ref<Catalog>();
 const changing = ref(false);
 const adding = ref<Kind>();
 const progress = ref("");
 const error = ref("");
-const native = androidSender();
 const pickers: Partial<Record<Kind,HTMLInputElement>> = {};
 function choose(kind: Kind) {
-  if (androidPicker) void add(kind);
-  else pickers[kind]?.click();
+  pickers[kind]?.click();
 }
 let disposed = false;
 let generation = 0;
 
 function cancel() {
   generation++;
-  native.cancel();
 }
 onBeforeUnmount(() => { disposed = true; cancel(); });
 
-async function update(action: "status" | "set" | "remove", args = {}) {
+async function update(action: "status" | "set" | "remove" | "choose", args = {}) {
   changing.value = true;
   if (action !== "status" || !local.value) error.value = "";
   try {
@@ -47,30 +43,22 @@ async function toggle(kind:Kind, event: Event) {
   const input = event.target as HTMLInputElement;
   const enabled = input.checked;
   if (!enabled && adding.value === kind) cancel();
-  await update("set", {kind, enabled});
+  if (enabled && (local.value?.mobile || kind === "files")) await update("choose", {kind});
+  else await update("set", {kind, enabled});
   input.checked = !!local.value?.[kind];
 }
 
-async function add(kind:Kind, files?: File[]) {
+async function add(kind:Kind, files: File[]) {
   if (adding.value || !local.value?.[kind]) return;
   const seq = ++generation;
   const current = () => !disposed && seq === generation;
   adding.value = kind;
   error.value = "";
   try {
-    if (files) {
-      for (const [i,file] of files.entries()) {
-        if (!current()) break;
-        progress.value = "正在添加 " + (i+1) + "/" + files.length;
-        await publishFile(props.link, kind, file, current);
-      }
-    } else {
-      const items = await pickDocuments(kind === "photos");
-      if (!current() || !items.length) return;
-      progress.value = "正在添加 1/" + items.length;
-      await native.send(kind, props.link, items, ({index}) => {
-        progress.value = "正在添加 " + (index+1) + "/" + items.length;
-      });
+    for (const [i,file] of files.entries()) {
+      if (!current()) break;
+      progress.value = "正在添加 " + (i+1) + "/" + files.length;
+      await publishFile(props.link, kind, file, current);
     }
   } catch (e) {
     if (current()) error.value = String(e);
@@ -91,7 +79,9 @@ function chosen(kind:Kind, event:Event) {
 <template>
   <section class="library" data-lan-section="相册与文件" aria-label="相册与文件">
     <h3>分享给 {{ name }}</h3>
-    <small>仅分享你添加的内容。关闭开关或断开连接后停止共享，已保存的副本会保留。</small>
+    <small v-if="local?.mobile">开启相册后，对方可查看系统授权的全部照片、视频及新增内容。文件夹共享包括所选目录和所有子目录。</small>
+    <small v-else>共享文件夹包含所有子目录和新增内容。对方可以查看和保存，无法修改原件。</small>
+    <small v-if="local">{{ local.persistent ? "此设备重连后自动恢复。关闭开关可撤销共享。" : "本次连接有效。双方同意自动配对后，才能在重连时恢复。" }}</small>
     <div class="switches">
       <div v-for="section in sections" :key="section.kind" class="source">
         <label>
@@ -102,18 +92,23 @@ function chosen(kind:Kind, event:Event) {
             @change="toggle(section.kind, $event)" />
         </label>
         <template v-if="local?.[section.kind]">
-          <input v-if="!androidPicker" type="file" hidden multiple :ref="el => pickers[section.kind] = el as HTMLInputElement"
-            :accept="section.kind === 'photos' ? 'image/*' : undefined"
-            @change="chosen(section.kind, $event)" />
-          <button type="button" :disabled="changing || !!adding"
-            @click="choose(section.kind)">
-            <Plus :size="15" />{{ section.add }}
+          <small v-if="local.mobile && section.kind === 'photos'">{{ local.photos?.[0]?.name }}</small>
+          <button v-else type="button" :disabled="changing || !!adding"
+            @click="update('choose', {kind:section.kind})">
+            <Plus :size="15" />{{ section.kind === 'photos' ? '添加相册文件夹' : '添加文件夹' }}
           </button>
-          <details v-if="local[section.kind]?.length">
+          <template v-if="!local.mobile">
+            <input type="file" hidden multiple :ref="el => pickers[section.kind] = el as HTMLInputElement"
+              :accept="section.kind === 'photos' ? 'image/*,video/*' : undefined" @change="chosen(section.kind, $event)" />
+            <button type="button" :disabled="changing || !!adding" @click="choose(section.kind)">
+              {{ section.add }}（仅本次）
+            </button>
+          </template>
+          <details v-if="local[section.kind]?.length && !(local.mobile && section.kind === 'photos')">
             <summary>已共享 {{ local[section.kind]?.length }} 项</summary>
             <ul>
               <li v-for="file in local[section.kind]" :key="file.id">
-                <span class="file-name" :title="file.name">{{ file.name }}<small>{{ lanFileSize(file.bytes) }}</small></span>
+                <span class="file-name" :title="file.name">{{ file.name }}<small>{{ file.folder ? '文件夹' : lanFileSize(file.bytes) }}</small></span>
                 <button type="button" :aria-label="'移除 ' + file.name" :disabled="changing || !!adding"
                   @click="update('remove', {id:file.id})"><X :size="16" /></button>
               </li>
@@ -123,6 +118,7 @@ function chosen(kind:Kind, event:Event) {
       </div>
     </div>
     <small v-if="progress" role="status">{{ progress }}</small>
+    <small v-if="changing && local" role="status">正在读取共享设置…</small>
     <p v-if="error" role="alert" class="error">{{ error }}</p>
     <button v-if="error && !local" type="button" :disabled="changing" @click="update('status')">重新读取设置</button>
     <SharedLibrary v-if="visible" :link="link" :name="name" />

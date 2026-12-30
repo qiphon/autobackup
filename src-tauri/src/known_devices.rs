@@ -7,7 +7,7 @@ use std::{net::Ipv4Addr, path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Manager};
 
 const LIMIT: usize = 32;
-pub(crate) const RESUME_SHARING: bool = cfg!(any(windows, target_os = "macos"));
+pub(crate) const RESUME_SHARING: bool = cfg!(desktop);
 static LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +138,7 @@ impl Config {
         persistent: bool,
     ) -> Resume {
         // A browser-only host can have no paired devices. The persisted switch
-        // is authoritative on Windows and macOS, including after an in-place update.
+        // is authoritative on desktop, including after an in-place update.
         if !self.resume || (!persistent && self.devices.is_empty()) {
             return Resume::Off;
         }

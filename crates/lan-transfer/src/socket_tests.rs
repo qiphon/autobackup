@@ -1236,3 +1236,145 @@ async fn library_checks_pairing_and_never_publishes_an_incomplete_file() {
     );
     assert!(!fixture.0.join("saved").exists());
 }
+#[tokio::test]
+async fn live_library_restores_only_with_trust_and_streams_revocable_ranges() {
+    use futures_util::future::BoxFuture;
+    use sharing::library::{Child, Kind, Listing, Provider, Root};
+
+    struct Local(PathBuf);
+    impl Provider for Local {
+        fn list(
+            &self,
+            root: Root,
+            key: String,
+            offset: u32,
+        ) -> BoxFuture<'_, Result<Listing, String>> {
+            Box::pin(async move {
+                assert_eq!(root.key, "private-handle");
+                let folder = root.kind == Kind::Files && key.is_empty();
+                let (key, name) = if folder {
+                    ("nested", "子目录")
+                } else {
+                    ("opaque-local-file", "video.mp4")
+                };
+                Ok(Listing {
+                    items: vec![Child {
+                        key: key.into(),
+                        name: name.into(),
+                        bytes: if folder { 0 } else { 8 },
+                        folder,
+                        video: !folder,
+                        thumbnail: false,
+                    }],
+                    next: (offset == 0).then_some(60),
+                })
+            })
+        }
+        fn open(&self, _: Root, key: String) -> BoxFuture<'_, Result<tokio::fs::File, String>> {
+            Box::pin(async move {
+                assert_eq!(key, "opaque-local-file");
+                Ok(tokio::fs::File::open(&self.0).await.unwrap())
+            })
+        }
+    }
+    let fixture = Fixture::new();
+    let alice = fixture.0.join("a.json");
+    let bob = fixture.0.join("b.json");
+    let old_id;
+    {
+        let (left, _) = fixture.device(2).await;
+        let (right, b) = fixture.device(3).await;
+        let a = left.sharing.as_ref().unwrap();
+        let remote = right.sharing.as_ref().unwrap();
+        a.set_trust_file(alice.clone());
+        remote.set_trust_file(bob.clone());
+        assert!(approve_auto(a, remote, b, true).await);
+        let link = a.connections().await[0].link.clone();
+        for kind in [Kind::Files, Kind::Photos] {
+            a.library_add_root(
+                &link,
+                Root {
+                    kind,
+                    key: "private-handle".into(),
+                    name: "共享".into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let catalog = a.local_library(&link).await.unwrap();
+        assert!(
+            !serde_json::to_string(&catalog)
+                .unwrap()
+                .contains("private-handle")
+        );
+        old_id = catalog.files.unwrap()[0].id.clone();
+    }
+    let (left, _) = fixture.device(2).await;
+    let (right, b) = fixture.device(3).await;
+    let a = left.sharing.as_ref().unwrap();
+    let remote = right.sharing.as_ref().unwrap();
+    a.set_trust_file(alice);
+    remote.set_trust_file(bob);
+    let file = fixture.0.join("original");
+    std::fs::write(&file, b"abcdefgh").unwrap();
+    a.set_library_provider(Arc::new(Local(file)));
+    a.reconnect_saved(&[b]).await;
+    let link = a.connections().await[0].link.clone();
+    let peer = remote.connections().await[0].link.clone();
+    let catalog = remote.remote_library(&peer, None).await.unwrap().unwrap();
+    assert!(catalog.photos.unwrap()[0].folder);
+    let folder = &catalog.files.unwrap()[0];
+    assert_ne!(folder.id, old_id);
+    assert!(remote.library_page(&peer, &old_id, 0).await.is_err());
+    let page = remote.library_page(&peer, &folder.id, 0).await.unwrap();
+    assert!(page.items[0].folder);
+    assert_eq!(page.next, Some(60));
+    assert_eq!(
+        remote
+            .library_page(&peer, &folder.id, 60)
+            .await
+            .unwrap()
+            .next,
+        None
+    );
+    let child = remote
+        .library_page(&peer, &page.items[0].id, 0)
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&child)
+            .unwrap()
+            .contains("opaque-local-file")
+    );
+    let item = &child.items[0];
+    let video = remote.library_video(&peer, &item.id).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client
+        .get(&video.url)
+        .header("range", "bytes=2-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.headers()["content-range"], "bytes 2-5/8");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"cdef");
+    a.library_remove(&link, &folder.id).await.unwrap();
+    assert!(remote.library_preview(&peer, &item.id).await.is_err());
+    assert!(
+        remote
+            .library_page(&peer, &page.items[0].id, 0)
+            .await
+            .is_err()
+    );
+    a.library_set(&link, Kind::Photos, false).await.unwrap();
+    assert!(
+        remote
+            .remote_library(&peer, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .photos
+            .is_none()
+    );
+}

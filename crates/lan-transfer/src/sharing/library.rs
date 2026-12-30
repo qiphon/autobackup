@@ -1,6 +1,11 @@
 //! Selected items belong to one live pairing. Nothing is published to the
 //! browser room, and no filesystem path crosses the wire or the IPC boundary.
 use super::*;
+mod live;
+pub(crate) use live::Saved;
+pub use live::{Child, Listing, PAGE, Page, Provider, Root};
+use live::{Content, Pages};
+mod video;
 use crate::{MAX_BYTES, Record, safe_name, valid_id};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{io::SeekFrom, path::Path as FsPath, time::SystemTime};
@@ -8,6 +13,7 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
+pub use video::Video;
 
 const BLOCK: usize = 1024 * 1024;
 const LIMIT: usize = 512;
@@ -28,6 +34,12 @@ pub struct Item {
     pub id: String,
     pub name: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub folder: bool,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub thumbnail: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,7 +51,7 @@ pub struct Catalog {
 
 struct Entry {
     meta: Item,
-    file: Arc<Mutex<File>>,
+    content: Content,
 }
 
 struct Pending {
@@ -53,6 +65,11 @@ pub(super) struct Library {
     photos: Option<Vec<Entry>>,
     files: Option<Vec<Entry>>,
     pending: Option<Pending>,
+    pages: Pages,
+}
+
+pub fn is_video(name: &str) -> bool {
+    video::mime(name).is_some()
 }
 
 fn photo(name: &str) -> bool {
@@ -98,6 +115,7 @@ impl Library {
             .chain(self.files.iter())
             .flatten()
             .find(|row| row.meta.id == id)
+            .or_else(|| self.child(id))
     }
 }
 
@@ -120,18 +138,26 @@ impl Sharing {
         enabled: bool,
     ) -> Result<Catalog, String> {
         let mut peers = self.peers.lock().await;
-        let library = &mut peers.get_mut(link).ok_or(CLOSED)?.library;
+        let peer = peers.get_mut(link).ok_or(CLOSED)?;
+        let library = &mut peer.library;
         if library.section(kind).is_some() != enabled {
             *library.section(kind) = enabled.then(Vec::new);
             library.pending.take_if(|p| p.kind == kind);
             library.revision += 1;
+            if let Err(e) = library.persist(self, peer.trust_id.as_deref()) {
+                if enabled {
+                    *library.section(kind) = None;
+                }
+                return Err(e);
+            }
         }
         Ok(library.catalog())
     }
 
     pub async fn library_remove(&self, link: &str, id: &str) -> Result<Catalog, String> {
         let mut peers = self.peers.lock().await;
-        let library = &mut peers.get_mut(link).ok_or(CLOSED)?.library;
+        let peer = peers.get_mut(link).ok_or(CLOSED)?;
+        let library = &mut peer.library;
         for rows in [&mut library.photos, &mut library.files]
             .into_iter()
             .flatten()
@@ -139,6 +165,7 @@ impl Sharing {
             rows.retain(|row| row.meta.id != id);
         }
         library.revision += 1;
+        library.persist(self, peer.trust_id.as_deref())?;
         Ok(library.catalog())
     }
 
@@ -154,8 +181,8 @@ impl Sharing {
         if bytes > MAX_BYTES {
             return Err("单个文件不能超过 10 GiB。".into());
         }
-        if kind == Kind::Photos && !photo(&name) {
-            return Err("同步相册只能选择图片。".into());
+        if kind == Kind::Photos && !photo(&name) && !is_video(&name) {
+            return Err("同步相册只能选择图片和视频。".into());
         }
         tokio::fs::create_dir_all(cache)
             .await
@@ -173,10 +200,13 @@ impl Sharing {
             entry: Entry {
                 meta: Item {
                     id: id.clone(),
+                    thumbnail: false,
+                    video: is_video(&name),
+                    folder: false,
                     name,
                     bytes,
                 },
-                file: Arc::new(Mutex::new(file)),
+                content: Content::Staged(Arc::new(Mutex::new(file))),
             },
         });
         Ok(id)
@@ -189,7 +219,10 @@ impl Sharing {
             .filter_map(|peer| peer.library.pending.as_ref())
             .find(|p| p.entry.meta.id == id)
             .ok_or(CLOSED)?;
-        Ok((item.entry.file.clone(), item.entry.meta.bytes))
+        let Content::Staged(file) = &item.entry.content else {
+            return Err(CLOSED.into());
+        };
+        Ok((file.clone(), item.entry.meta.bytes))
     }
 
     pub async fn library_append(&self, id: &str, offset: u64, data: &[u8]) -> Result<(), String> {
@@ -238,6 +271,8 @@ impl Sharing {
 enum Query {
     List(Option<u64>),
     Info(String),
+    Thumbnail(String),
+    Page { id: String, offset: u32 },
     Read { id: String, offset: u64 },
 }
 
@@ -310,6 +345,52 @@ pub(crate) async fn serve(
             let changed = revision != Some(library.revision);
             serde_json::to_vec(&changed.then(|| library.catalog())).map_err(|_| gone)?
         }
+        Query::Page { id, offset } => {
+            let entry = library.find(&id).filter(|e| e.meta.folder).ok_or(gone)?;
+            let (root_id, root, directory) = library.location(entry).ok_or(gone)?;
+            let link = link.clone();
+            drop(peers);
+            let list = sharing
+                .library_provider
+                .get()
+                .ok_or(gone)?
+                .list(root, directory, offset)
+                .await
+                .map_err(|_| gone)?;
+            authorized(&receiver, &receiver.token)?;
+            let mut peers = sharing.peers.lock().await;
+            let library = &mut peers.get_mut(&link).ok_or(gone)?.library;
+            library.find(&root_id).ok_or(gone)?;
+            serde_json::to_vec(&library.cache(id, root_id, offset, list)).map_err(|_| gone)?
+        }
+        Query::Thumbnail(id) => {
+            let entry = library
+                .find(&id)
+                .filter(|e| e.meta.thumbnail && !e.meta.folder)
+                .ok_or(gone)?;
+            let (_, root, key) = library.location(entry).ok_or(gone)?;
+            let link = link.clone();
+            drop(peers);
+            let data = sharing
+                .library_provider
+                .get()
+                .ok_or(gone)?
+                .thumbnail(root, key)
+                .await
+                .map_err(|_| gone)?;
+            authorized(&receiver, &receiver.token)?;
+            sharing
+                .peers
+                .lock()
+                .await
+                .get(&link)
+                .and_then(|p| p.library.find(&id))
+                .ok_or(gone)?;
+            if data.len() > BLOCK {
+                return Err(gone);
+            }
+            data
+        }
         Query::Info(id) => {
             serde_json::to_vec(&library.find(&id).ok_or(gone)?.meta).map_err(|_| gone)?
         }
@@ -321,10 +402,29 @@ pub(crate) async fn serve(
                 .checked_sub(offset)
                 .ok_or(gone)?
                 .min(BLOCK as u64);
-            let file = entry.file.clone();
+            if entry.meta.folder {
+                return Err(gone);
+            }
+            let staged = match &entry.content {
+                Content::Staged(f) => Some(f.clone()),
+                _ => None,
+            };
+            let location = library.location(entry);
             let link = link.clone();
             drop(peers);
             let mut bytes = vec![0; count as usize];
+            let file = if let Some((_, root, item)) = location {
+                let file = sharing
+                    .library_provider
+                    .get()
+                    .ok_or(gone)?
+                    .open(root, item)
+                    .await
+                    .map_err(|_| gone)?;
+                Arc::new(Mutex::new(file))
+            } else {
+                staged.ok_or(gone)?
+            };
             let mut file = file.lock().await;
             file.seek(SeekFrom::Start(offset)).await.map_err(|_| gone)?;
             file.read_exact(&mut bytes).await.map_err(|_| gone)?;
@@ -403,7 +503,7 @@ impl Sharing {
         }
         let bytes = self.query_library(link, Query::Info(id.into())).await?;
         let meta: Item = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
-        if !meta.valid() || meta.id != id {
+        if !meta.valid() || meta.id != id || meta.folder {
             return Err(FAILED.into());
         }
         Ok(meta)
@@ -437,6 +537,19 @@ impl Sharing {
         output.flush().await.map_err(|_| STORAGE.into())
     }
 
+    pub async fn library_thumbnail(&self, link: &str, id: &str) -> Result<Vec<u8>, String> {
+        if !valid_id(id) {
+            return Err(MISSING.into());
+        }
+        let data = self
+            .query_library(link, Query::Thumbnail(id.into()))
+            .await?;
+        if !data.starts_with(&[0xff, 0xd8, 0xff]) {
+            return Err(FAILED.into());
+        }
+        Ok(data)
+    }
+
     pub async fn library_preview(&self, link: &str, id: &str) -> Result<Vec<u8>, String> {
         let meta = self.library_info(link, id).await?;
         if meta.bytes > 20 * 1024 * 1024 {
@@ -454,6 +567,9 @@ impl Sharing {
         directory: &FsPath,
     ) -> Result<Record, String> {
         let item = self.library_info(link, id).await?;
+        if item.bytes > MAX_BYTES {
+            return Err("单个文件不能保存超过 10 GiB。".into());
+        }
         tokio::fs::create_dir_all(directory)
             .await
             .map_err(|_| STORAGE)?;
@@ -490,6 +606,6 @@ impl Item {
     fn valid(&self) -> bool {
         valid_id(&self.id)
             && safe_name(&self.name).as_ref() == Some(&self.name)
-            && self.bytes <= MAX_BYTES
+            && self.bytes < (1 << 53)
     }
 }

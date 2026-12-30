@@ -170,6 +170,7 @@ pub mod trust;
 
 pub struct Sharing {
     pub(crate) traffic: Arc<std::sync::atomic::AtomicU64>,
+    library_provider: std::sync::OnceLock<Arc<dyn library::Provider>>,
     trust_file: std::sync::OnceLock<std::path::PathBuf>,
     paused: Mutex<std::collections::HashSet<String>>,
     pub room: crate::room::Room,
@@ -204,6 +205,7 @@ impl Sharing {
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
             traffic: Default::default(),
+            library_provider: Default::default(),
             trust_file: Default::default(),
             paused: Default::default(),
             room: Default::default(),
@@ -325,7 +327,8 @@ impl Sharing {
         peers.insert(
             link.clone(),
             Peer {
-                library: Default::default(),
+                library: trust_id.as_deref().and_then(|id| self.trusted(id))
+                    .map(|peer| library::Library::restore(peer.library)).unwrap_or_default(),
                 trust_id,
                 upload: None,
                 lifetime: tokio::sync::watch::channel(()).0,

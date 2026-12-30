@@ -15,6 +15,8 @@ pub(super) struct Trusted {
     // Local opt-in only. The remote device cannot request or set this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input: Option<InputPreference>,
+    #[serde(default)]
+    pub(super) library: library::Saved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +178,17 @@ impl Sharing {
         })?
     }
 
+    pub(super) fn remember_library(&self, id: &str, library: library::Saved) -> Result<(), String> {
+        edit(self.trust_path()?, |entries| {
+            let selected = entries
+                .iter_mut()
+                .find(|entry| entry.id() == id)
+                .ok_or("自动配对已取消。")?;
+            selected.library = library;
+            Ok(())
+        })?
+    }
+
     pub(super) fn save_trust(
         &self,
         peer: &Connection,
@@ -193,13 +206,13 @@ impl Sharing {
             port: url.port().ok_or(STORE_ERROR)?,
         };
         edit(self.trust_path()?, |entries| {
-            let (key, input) = if let Some(id) = resumed {
+            let (key, input, library) = if let Some(id) = resumed {
                 let index = entries
                     .iter()
                     .position(|r| r.id() == id)
                     .ok_or("自动配对已取消。")?;
                 let saved = entries.remove(index);
-                (saved.key, saved.input)
+                (saved.key, saved.input, saved.library)
             } else {
                 let key = format!(
                     "{:x}",
@@ -207,7 +220,7 @@ impl Sharing {
                         .finalize()
                         .into_bytes()
                 );
-                (key, None)
+                (key, None, Default::default())
             };
             entries.retain(|r| r.device.ip != device.ip || r.device.name != device.name);
             entries.insert(
@@ -217,6 +230,7 @@ impl Sharing {
                     dial,
                     key,
                     input,
+                    library,
                 },
             );
             entries.truncate(32);

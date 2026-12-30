@@ -39,6 +39,14 @@ private struct DiscoveryArgs: Decodable {
 
 final class PermissionsPlugin: Plugin {
     private let discovery = LanBonjour()
+    private let library = SharedLibrary()
+
+    @objc func pickLibraryFolder(_ invoke: Invoke) {
+        DispatchQueue.main.async { self.library.pick(invoke, from: self.manager.viewController) }
+    }
+    @objc func listLibrary(_ invoke: Invoke) { library.list(invoke) }
+    @objc func libraryThumbnail(_ invoke: Invoke) { library.thumbnail(invoke) }
+    @objc func openLibrary(_ invoke: Invoke) { library.open(invoke) }
     private var castFrame = ""
     private var casting = false
     private var castGeneration = 0

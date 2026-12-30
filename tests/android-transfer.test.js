@@ -105,16 +105,15 @@ it("stops the current manual transfer from the app when notifications are unavai
   expect(view.text()).toContain("备份 2 个文件");
 });
 
-it.each([["photos","添加照片"],["files","添加文件"]])("stages Android %s only in the selected peer's library", async (kind, label) => {
+it.each([["photos","同步相册"],["files","文件夹共享"]])("opens the native %s source only for the selected peer", async (kind, label) => {
   const link = "paired";
-  calls.lan_library = {revision:1, photos:[], files:[]};
-  calls.pick_lan_files = {items:[{id:"picker-id", name:"test.jpg", size:100}]};
-  calls.send_lan_files = () => ["shared-id"];
+  calls.lan_library = {revision:1, mobile:true, photos:null, files:null};
   const view = mount(LanLibrary, {props:{link, name:"笔记本", visible:true}});
   await flushPromises();
+  await view.get('input[aria-label="'+label+'"]').setValue(true);
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_library", {link,action:"choose",kind});
   expect(invoke).not.toHaveBeenCalledWith("pick_lan_files", expect.anything());
-  await click(view, label);
-  expect(invoke).toHaveBeenCalledWith("pick_lan_files", {images:kind === "photos"});
-  expect(invoke).toHaveBeenCalledWith("send_lan_files", expect.objectContaining({kind,link,items:calls.pick_lan_files.items}));
+  expect(invoke).not.toHaveBeenCalledWith("send_lan_files", expect.anything());
   expect(invoke).not.toHaveBeenCalledWith("library_file_start", expect.anything());
 });

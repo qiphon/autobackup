@@ -331,7 +331,7 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
-  void invoke<string>("screen_platform").then(os => { persistentSharing.value = os === "windows" || os === "macos"; }).catch(() => {});
+  void invoke<string>("screen_platform").then(os => { persistentSharing.value = ["windows","macos","linux"].includes(os); }).catch(() => {});
   void resumeLan();
   window.addEventListener("online", networkReady);
   void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
