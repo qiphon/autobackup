@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { it, expect, vi, afterEach } from "vitest";
 import source from "../src-tauri/src/browser_exit.js?raw";
+import downloadToast from "../src-tauri/src/browser-download-toast.js?raw";
 
 function openBrowser(position = [10000, 7200]) {
   window.eval(source.replaceAll("__DOT_SIZE__", "58").replace("__DOT_COLOR__", "#105442")
@@ -10,6 +11,7 @@ function openBrowser(position = [10000, 7200]) {
 
 afterEach(() => {
   document.querySelectorAll('html > button, html > dialog').forEach(node => node.remove());
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -29,6 +31,28 @@ it("opens the menu during page load and restores the idle dot after navigation",
   expect(dot.firstElementChild.style.display).toBe("block");
   window.dispatchEvent(new CustomEvent("autobackup-loaded", {detail:[0,0]}));
   expect(dot.getAttribute("aria-busy")).toBe("false");
+});
+
+it("shows one temporary download toast without changing page focus or exposing request details", () => {
+  vi.useFakeTimers();
+  const input = document.createElement("input");
+  document.body.append(input);
+  input.focus();
+  const toasts = () => document.querySelectorAll('html > [role="status"]');
+  const start = () => window.eval(downloadToast);
+  expect(toasts()).toHaveLength(0);
+  start();
+  expect(toasts()).toHaveLength(1);
+  expect(toasts()[0].textContent).toBe("下载中");
+  expect(toasts()[0].style.pointerEvents).toBe("none");
+  expect(document.activeElement).toBe(input);
+  input.remove();
+  vi.advanceTimersByTime(1500);
+  start();
+  vi.advanceTimersByTime(1000);
+  expect(toasts()).toHaveLength(1);
+  vi.advanceTimersByTime(1100);
+  expect(toasts()).toHaveLength(0);
 });
 
 it("restores normalized positions across resize and ignores invalid coordinates", () => {

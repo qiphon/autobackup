@@ -87,7 +87,7 @@ pub(crate) fn seed(app: &AppHandle, id: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(mobile)]
-fn show_progress(app: AppHandle, id: String) {
+fn show_progress(app: AppHandle, id: String, mut started: bool) {
     tauri::async_runtime::spawn(async move {
         loop {
             let items = browser_downloads(app.state::<BrowserDownloads>());
@@ -123,7 +123,8 @@ fn show_progress(app: AppHandle, id: String) {
                 .run_mobile_plugin_async(
                     "browserProgress",
                     serde_json::json!({
-                        "badge":badge, "summary":lines.join("\n"), "notice":notice
+                        "badge":badge, "summary":lines.join("\n"), "notice":notice,
+                        "started": std::mem::take(&mut started) && task.status != "cancelled"
                     }),
                 )
                 .await;
@@ -135,13 +136,24 @@ fn show_progress(app: AppHandle, id: String) {
     });
 }
 
+fn check_download(items: &[Download], url: &Url) -> Result<(), &'static str> {
+    if !allowed_url(url) {
+        return Err("仅支持有效的 HTTP 或 HTTPS 下载链接。");
+    }
+    if items.iter().filter(|item| matches!(item.status, "downloading" | "saving")).count() >= 2 {
+        return Err("同时最多下载两个文件，请等当前下载完成后重试。");
+    }
+    Ok(())
+}
+
+// Only an accepted request should notify the browser that initiated it.
 fn queue_download(
     app: AppHandle,
     url: Url,
     name: Option<String>,
     cookie: Option<String>,
     user_agent: Option<String>,
-) {
+) -> bool {
     let records = Arc::clone(&app.state::<BrowserDownloads>().records);
     let name = crate::browser_download::archive_name(&url).or(name);
     let request = Arc::new(DownloadRequest { url: url.clone(), name: name.clone(), cookie, user_agent });
@@ -149,8 +161,9 @@ fn queue_download(
     let id = Uuid::new_v4().to_string();
     {
         let Ok(mut items) = records.lock() else {
-            return;
+            return false;
         };
+        let admission = check_download(&items, &url);
         items.insert(
             0,
             Download {
@@ -175,14 +188,9 @@ fn queue_download(
                 request: Some(request.clone()),
             },
         );
-        let at_capacity = items
-            .iter()
-            .filter(|item| matches!(item.status, "downloading" | "saving"))
-            .count()
-            > 2;
-        if at_capacity {
+        if let Err(reason) = admission {
             items[0].status = "failed";
-            items[0].detail = "同时最多下载两个文件，请等当前下载完成后重试。".into();
+            items[0].detail = reason.into();
         }
         if items.len() > 30
             && let Some(index) = items.iter().rposition(|item| !matches!(item.status, "downloading" | "saving"))
@@ -190,15 +198,16 @@ fn queue_download(
             items.remove(index);
         }
         #[cfg(mobile)]
-        show_progress(app.clone(), id.clone());
-        if at_capacity {
+        show_progress(app.clone(), id.clone(), admission.is_ok());
+        if admission.is_err() {
             drop(items);
             crate::log_event::DownloadTrace::new(crate::system_log::directory(&app).ok())
-                .log("error", "queue", Some("busy"));
-            return;
+                .log("error", "queue", Some(if allowed_url(&url) { "busy" } else { "invalid" }));
+            return false;
         }
     }
     start_transfer(app, id, request, signal);
+    true
 }
 
 #[tauri::command]
@@ -208,7 +217,7 @@ pub fn retry_browser_download(app: AppHandle, id: String) -> Result<(), String> 
     let (id, request, signal) = prepare_retry(&mut items, &id)?;
     drop(items);
     #[cfg(mobile)]
-    show_progress(app.clone(), id.clone());
+    show_progress(app.clone(), id.clone(), false); // The retry button lives in the main window.
     start_transfer(app, id, request, signal);
     Ok(())
 }
@@ -216,15 +225,15 @@ pub fn retry_browser_download(app: AppHandle, id: String) -> Result<(), String> 
 fn prepare_retry(items: &mut [Download], id: &str)
     -> Result<(String, Arc<DownloadRequest>, tokio::sync::watch::Receiver<bool>), String>
 {
-    if items.iter().filter(|item| matches!(item.status, "downloading" | "saving")).count() >= 2 {
-        return Err("同时最多下载两个文件，请稍后重试。".into());
-    }
-    let task = items.iter_mut().find(|item| item.id == id)
+    let index = items.iter().position(|item| item.id == id)
         .ok_or("下载记录已失效，请重新打开网页下载。")?;
+    let task = &items[index];
     if !matches!(task.status, "failed" | "cancelled") {
         return Err("该任务无法重试。".into());
     }
     let request = task.request.clone().ok_or("请重新打开网页下载。")?;
+    check_download(items, &request.url)?;
+    let task = &mut items[index];
     // A fresh ID prevents late progress or completion from the old attempt.
     task.id = Uuid::new_v4().to_string();
     let (cancel, signal) = tokio::sync::watch::channel(false);
@@ -477,6 +486,7 @@ pub async fn open_browser(
             WebviewUrl, WebviewWindowBuilder,
             webview::{DownloadEvent, NewWindowResponse},
         };
+        const DOWNLOAD_STARTED: &str = include_str!("browser-download-toast.js");
         // User-Agent is fixed at WebView creation. Reuse only matching windows.
         use sha2::{Digest, Sha256};
         let label = match &user_agent {
@@ -553,7 +563,9 @@ pub async fn open_browser(
                                     .collect::<Vec<_>>().join("; ")
                             }).filter(|value| !value.is_empty())
                         } else { None };
-                        queue_download(app, target, None, cookie, agent);
+                        if queue_download(app, target, None, cookie, agent) {
+                            let _ = browser.eval(DOWNLOAD_STARTED);
+                        }
                     });
                     return false;
                 }
@@ -621,7 +633,9 @@ pub async fn open_browser(
                                     .join("; ")
                             })
                             .filter(|cookie| !cookie.is_empty());
-                        queue_download(app, url, name, cookie, user_agent);
+                        if queue_download(app, url, name, cookie, user_agent) {
+                            let _ = webview.eval(DOWNLOAD_STARTED);
+                        }
                     });
                     return false;
                 }
@@ -809,6 +823,19 @@ mod retry_tests {
         assert!(tasks[0].detail.is_empty());
         assert!(prepare_retry(&mut tasks, "old").is_err());
         assert!(prepare_retry(&mut tasks, &id).is_err());
+    }
+
+    #[test]
+    fn only_supported_downloads_with_a_free_slot_can_start() {
+        let mut tasks = [failed(), failed()];
+        let url = Url::parse("https://example.org/a.zip").unwrap();
+        assert!(check_download(&tasks, &url).is_ok());
+        let blob = Url::parse("blob:https://example.org/123").unwrap();
+        assert!(check_download(&tasks, &blob).is_err());
+        tasks[0].status = "downloading";
+        assert!(check_download(&tasks, &url).is_ok());
+        tasks[1].status = "saving";
+        assert!(check_download(&tasks, &url).is_err());
     }
 
     #[test]

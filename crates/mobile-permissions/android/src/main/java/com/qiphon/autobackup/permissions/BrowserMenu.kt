@@ -69,9 +69,16 @@ internal object Bookmarks {
 
 @InvokeArg
 class ProgressArgs {
+    var started: Boolean = false
     lateinit var badge: String
     lateinit var summary: String
     lateinit var notice: String
+}
+
+internal fun showBrowserProgress(host: Activity, menu: BrowserMenu?, data: ProgressArgs) {
+    // Opening a direct download can dismiss the browser before the first progress callback.
+    if (data.started) Toast.makeText(host, "下载中", Toast.LENGTH_SHORT).show()
+    menu?.update(data)
 }
 
 internal class BrowserMenu(private val host: Activity, private val web: WebView, private val browser: Dialog,
@@ -123,7 +130,6 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             put("cookie", web.browserCookies(url))
             put("name", name)
         })
-        android.widget.Toast.makeText(host, "已加入应用下载列表", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     fun resumeIfPossible(next: BrowserArgs): Boolean {

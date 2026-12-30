@@ -532,7 +532,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     fun browserProgress(invoke: Invoke) {
         val args = invoke.parseArgs(ProgressArgs::class.java)
         host.runOnUiThread {
-            browserMenu?.update(args)
+            showBrowserProgress(host, browserMenu, args)
             invoke.resolve(JSObject())
         }
     }

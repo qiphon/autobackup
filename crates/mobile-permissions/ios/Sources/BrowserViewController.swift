@@ -10,6 +10,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private var draggingDot = false
     private let ring = CAShapeLayer()
     private var loadingObservation: NSKeyValueObservation?
+    private weak var downloadToast: UIView?
 
     private var dotArea: CGRect {
         let inset = exit.bounds.width / 2 + 16
@@ -56,6 +57,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     func clearSession() {
         guard !closed else { return }
         closed = true
+        downloadToast?.removeFromSuperview()
         let channel = downloads
         try? channel.send(["tools": "closed"])
         loadingObservation = nil
@@ -229,10 +231,53 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private weak var activeMenu: UIAlertController?
     private var progress = ""
 
-    func update(badge: String, summary: String, notice: String) {
+    func update(badge: String, summary: String, notice: String, started: Bool) {
+        guard !closed else { return }
         exit.setTitle(badge.isEmpty ? "•••" : badge, for: .normal)
         progress = [summary, notice].filter { !$0.isEmpty }.joined(separator: "\n")
         activeMenu?.message = progress
+        if started { showDownloadToast() }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        downloadToast?.removeFromSuperview()
+    }
+
+    private func showDownloadToast() {
+        guard !isBeingDismissed, let view = viewIfLoaded, view.window != nil else { return }
+        downloadToast?.removeFromSuperview()
+        let toast = UIView()
+        toast.translatesAutoresizingMaskIntoConstraints = false
+        toast.isUserInteractionEnabled = false
+        toast.backgroundColor = UIColor.black.withAlphaComponent(0.85)
+        toast.layer.cornerRadius = 12
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = "下载中"
+        label.textColor = .white
+        label.font = .preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
+        label.textAlignment = .center
+        label.numberOfLines = 0
+        toast.addSubview(label)
+        view.addSubview(toast)
+        downloadToast = toast
+        let safe = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            toast.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+            toast.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -24),
+            toast.widthAnchor.constraint(lessThanOrEqualTo: safe.widthAnchor, constant: -32),
+            label.topAnchor.constraint(equalTo: toast.topAnchor, constant: 10),
+            label.bottomAnchor.constraint(equalTo: toast.bottomAnchor, constant: -10),
+            label.leadingAnchor.constraint(equalTo: toast.leadingAnchor, constant: 20),
+            label.trailingAnchor.constraint(equalTo: toast.trailingAnchor, constant: -20)
+        ])
+        UIAccessibility.post(notification: .announcement, argument: label.text)
+        // Each timer owns only its own presentation, never a newer download's toast.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak toast] in
+            toast?.removeFromSuperview()
+        }
     }
 
     private func navigate(_ value: String, scanned: Bool) {

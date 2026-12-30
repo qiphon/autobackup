@@ -182,6 +182,7 @@ final class PermissionsPlugin: Plugin {
         let badge: String
         let summary: String
         let notice: String
+        let started: Bool?
     }
 
     @objc func browserProgress(_ invoke: Invoke) {
@@ -189,7 +190,8 @@ final class PermissionsPlugin: Plugin {
             let args = try invoke.parseArgs(BrowserProgress.self)
             DispatchQueue.main.async {
                 let browser = self.manager.viewController?.presentedViewController as? BrowserViewController
-                browser?.update(badge: args.badge, summary: args.summary, notice: args.notice)
+                browser?.update(badge: args.badge, summary: args.summary, notice: args.notice,
+                                started: args.started == true)
                 invoke.resolve([:])
             }
         } catch { invoke.reject("无法更新下载进度") }

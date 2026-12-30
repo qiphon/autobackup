@@ -96,6 +96,10 @@ const downloadNote = computed(() => {
 });
 let timer: ReturnType<typeof setInterval> | undefined;
 
+const downloadToast = ref(false);
+let hideToast: ReturnType<typeof setTimeout>;
+onUnmounted(() => clearTimeout(hideToast));
+
 const pendingActions = ref(new Set<string>());
 const actionError = ref("");
 async function changeDownload(id: string, retry = false) {
@@ -104,6 +108,11 @@ async function changeDownload(id: string, retry = false) {
   actionError.value = "";
   try {
     await invoke(retry ? "retry_browser_download" : "cancel_browser_download", { id });
+    if (retry) {
+      downloadToast.value = true;
+      clearTimeout(hideToast);
+      hideToast = setTimeout(() => { downloadToast.value = false; }, 2000);
+    }
     await refresh();
   } catch (problem) {
     actionError.value = retry ? String(problem) : "无法中断下载，请重试。";
@@ -253,6 +262,7 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
 
 <template>
   <main ref="panel" class="browser-panel">
+    <div v-if="downloadToast" class="download-toast" role="status">下载中</div>
     <h1><Globe :size="23" aria-hidden="true" />浏览器</h1>
     <button v-if="currentPage" class="primary" :disabled="opening || !!uaError" @click="address = currentPage; open(true)">应用设置并返回网页</button>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -395,6 +405,15 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
 </template>
 
 <style scoped>
+.download-toast {
+  position: fixed; z-index: 30; left: 50%; transform: translateX(-50%);
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px)); pointer-events: none;
+  padding: 10px 20px; border-radius: 24px; font-weight: 500;
+  background: var(--foreground); color: var(--background); box-shadow: var(--shadow);
+}
+@media (max-width: 700px) {
+  .download-toast { bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
+}
 .dot-settings { display:flex; align-items:center; flex-wrap:wrap; gap:12px; min-width:0; border:1px solid var(--border); border-radius:var(--radius); padding:12px; }
 .dot-settings input { width:100%; max-width:150px; min-height:36px; padding:2px; }
 .dot-settings span { display:grid; place-items:center; border-radius:50%; box-shadow:0 1px 3px #0003; }

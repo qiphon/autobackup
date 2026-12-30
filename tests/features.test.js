@@ -1047,6 +1047,7 @@ it("按任务中断浏览器下载，保留其它任务且不允许取消已保�
   expect(view.text()).toContain("已中断");
   expect(view.text()).toContain("10%");
   expect(view.findAll(".cancel-download")).toHaveLength(1);
+  expect(view.find(".download-toast").exists()).toBe(false);
 });
 
 it("中断失败后可重试", async () => {
@@ -1059,6 +1060,7 @@ it("中断失败后可重试", async () => {
 });
 
 it.each(["failed", "cancelled"])("仅重试选中的 %s 下载并刷新进度", async status => {
+  vi.useFakeTimers({toFake:["setTimeout", "clearTimeout", "setInterval", "clearInterval"]});
   responses.browser_downloads = [
     { id:"old", name:"a.zip", status, detail:"旧信息" },
     { id:"done", name:"b.zip", status:"saved" },
@@ -1072,6 +1074,9 @@ it.each(["failed", "cancelled"])("仅重试选中的 %s 下载并刷新进度", 
   expect(invoke).toHaveBeenCalledWith("retry_browser_download", { id:"old" });
   expect(view.text()).not.toContain("旧信息");
   expect(view.text()).toContain("中断下载");
+  expect(view.get('.download-toast[role="status"]').text()).toBe("下载中");
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(view.find(".download-toast").exists()).toBe(false);
 });
 
 it("重试被并发限制拒绝后保留重试按钮", async () => {
@@ -1081,6 +1086,7 @@ it("重试被并发限制拒绝后保留重试按钮", async () => {
   await click(view, "重试下载");
   expect(view.text()).toContain("同时最多下载两个文件");
   expect(view.get(".retry-download").element.disabled).toBe(false);
+  expect(view.find(".download-toast").exists()).toBe(false);
 });
 
 it("浏览器直接读取百度网盘配置，确认后仅合并书签", async () => {
