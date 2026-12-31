@@ -198,12 +198,14 @@ const swipeHint = "允许三指和四指切换虚拟桌面、打开任务视图�
 const macSwipeHint = "Windows 端可在「键鼠共享」中打开「允许三指和四指手势」。开启跨屏（仅鼠标）也能使用三指和四指手势。";
 const swipePending = ref(false);
 const swipeError = ref("");
-const swipeStatus = {
-  denied: "已收到手势。请打开「允许三指和四指手势」后再滑动一次。",
+const swipeStatus = computed(() => ({
+  denied: keyboard.value || swipes.value
+    ? "已收到手势，但这次滑动未获授权。请再滑动一次，若仍无响应，请停止共享后重新授权。"
+    : "已收到手势。请打开「允许三指和四指手势」后再滑动一次。",
   sent: "已向 Windows 发送桌面快捷键。左右切换需要至少两个虚拟桌面。",
   blocked: "Windows 未接受桌面快捷键。请先关闭系统授权弹窗，或切回普通窗口再试。",
-};
-type SwipeStatus = keyof typeof swipeStatus;
+}));
+type SwipeStatus = keyof typeof swipeStatus.value;
 const lastSwipe = ref<SwipeStatus>();
 const swipeReceiver = computed(() => platform.value === "windows" && mode.value === "receive" && !onlyKeys.value
   ? selected.value : undefined);
@@ -225,6 +227,9 @@ const summary = computed(() => {
   else if (keyboardRequested.value) parts.push("请求键盘授权");
   else if (mode.value === "receive") parts.push(onlyKeys.value ? "接收键盘" : keyboard.value ? "接收键鼠" : "接收鼠标");
   else if (mode.value !== "idle") parts.push(mode.value === "typing" ? "共享键盘" : "跨屏已开启");
+  if (swipeReceiver.value && lastSwipe.value) {
+    parts.push({denied:"手势未授权", sent:"已发送桌面快捷键", blocked:"Windows 未接受手势"}[lastSwipe.value]);
+  }
   if (clips.value) parts.push(clipStatus.value);
   return [peer.value?.name, ...parts].join(" · ");
 });
@@ -337,6 +342,7 @@ const background = ref(false);
 const gestureTapUnavailable = ref(false);
 const swipeLabels = {spaceLeft:"右滑", spaceRight:"左滑", overview:"上滑", appWindows:"下滑"};
 const capturedSwipe = ref<keyof typeof swipeLabels>();
+const swipeDelivered = ref(false);
 let nativeSession: number | undefined;
 let padSession: number | undefined;
 type Swipe = {kind:"swipe"; action:"nextApp" | "previousApp" | "spaceLeft" | "spaceRight" | "overview" | "desktop"};
@@ -345,6 +351,7 @@ type ControlSample = Sample & {
   session?: number;
   gestureTap?: boolean;
   capturedSwipe?: keyof typeof swipeLabels;
+  swipeDelivered?: boolean;
   swipe?: Swipe;
 };
 function releaseInput(session: number) {
@@ -492,12 +499,13 @@ async function allow(typing = false, upgrade = false, manual = false) {
     async function renew() {
       if (generation !== id) return;
       try {
+        const granted = keyboard.value || swipes.value;
         const reply = await invoke<boolean | {swipe:SwipeStatus}>("mouse_lease", { stop:false });
         if (!reply) throw "无法接收鼠标，请检查辅助功能权限或重新授权。";
         if (generation !== id) return;
         if (typeof reply === "object" && swipeReceiver.value) {
           // A heartbeat started before a grant change may carry the previous result.
-          if ((reply.swipe === "denied") !== (keyboard.value || swipes.value)) lastSwipe.value = reply.swipe;
+          if (granted === (keyboard.value || swipes.value)) lastSwipe.value = reply.swipe;
         }
         // Pace in Rust so background WebView timer throttling cannot expire consent.
         if (["macos", "windows"].includes(platform.value) && "__TAURI_INTERNALS__" in window) void renew();
@@ -622,6 +630,7 @@ function arm() {
       if (current.session !== session || nativeSession !== session || generation !== id) return;
       if (current.gestureTap !== undefined) gestureTapUnavailable.value = !current.gestureTap;
       capturedSwipe.value = current.capturedSwipe;
+      swipeDelivered.value = current.swipeDelivered === true;
     }
   }
   async function tick(delay?: number) {
@@ -694,6 +703,7 @@ function arm() {
             nativeSession = session;
             gestureTapUnavailable.value = gestureTap === false;
             capturedSwipe.value = undefined;
+            swipeDelivered.value = false;
           } else {
             if (platform.value === "windows" && keyboardActive.value) {
               // Only subscribe after an authenticated entry. Missing precision
@@ -947,7 +957,7 @@ onUnmounted(() => {
       <template v-else-if="mode === 'control' && background">
         <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · 移回{{ opposite[side] }}边缘返回</p>
         <small v-if="keyboardDeferred" role="status">{{ keyboardHint }}</small>
-        <small v-if="capturedSwipe" role="status">Mac 已识别{{ swipeLabels[capturedSwipe] }}。<template v-if="!keyboardActive">若 Windows 未响应，请在 Windows「局域网互传 → 键鼠共享」中打开「允许三指和四指手势」。</template></small>
+        <small v-if="capturedSwipe" role="status">Mac 已识别{{ swipeLabels[capturedSwipe] }}，{{ swipeDelivered ? "对方已收到手势数据" : "正在等待对方确认" }}。<template v-if="!keyboardActive">若 Windows 未响应，请在 Windows「局域网互传 → 键鼠共享」中打开「允许三指和四指手势」。</template></small>
         <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请检查 Mac「隐私与安全性」中的「辅助功能」和「输入监控」，退出并重新打开 AutoBackup。</small>
         <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>

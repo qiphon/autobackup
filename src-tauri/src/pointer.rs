@@ -351,36 +351,69 @@ pub async fn mouse_send(
 ) -> Result<Option<String>, String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
-    let key = pointer_cipher(&sharing.screen_key(&link).await?);
-    let typing = typing.unwrap_or(false);
-    let endpoint = if typing {
-        if !keyboard.unwrap_or(false) {
-            return Err("请先开启键盘共享。".into());
-        }
-        "typing"
-    } else if keyboard.unwrap_or(false) {
-        "keyboard"
-    } else {
-        "pointer"
-    };
-    // The empty authorization probe can include a cold connection. Never
-    // extend the deadline for input packets or replay them after a timeout.
-    let probe = packet.is_none();
-    let timeout = if probe && !typing {
-        Duration::from_secs(2)
-    } else {
-        Duration::from_millis(450)
-    };
-    let mut request = sharing
-        .client()?
-        .post(format!("{link}/{endpoint}"))
-        .timeout(timeout);
-    if let Some(mut packet) = packet {
-        packet.prepare_gesture(keyboard.unwrap_or(false) && !typing);
-        let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
-        request = request.body(seal(&key, json)?);
+    let sender = PointerSender::new(
+        &sharing,
+        &link,
+        keyboard.unwrap_or(false),
+        typing.unwrap_or(false),
+    )
+    .await?;
+    sender.send(challenge, packet).await.map(|(reply, _)| reply)
+}
+
+// A crossing owns its client and key for the lifetime of this authenticated
+// connection. Never contend with discovery or settings polling for every move.
+struct PointerSender {
+    client: reqwest::Client,
+    endpoint: &'static str,
+    url: String,
+    key: ring::aead::LessSafeKey,
+}
+
+impl PointerSender {
+    async fn new(
+        sharing: &autobackup_lan::sharing::Sharing,
+        link: &str,
+        keyboard: bool,
+        typing: bool,
+    ) -> Result<Self, String> {
+        let key = pointer_cipher(&sharing.screen_key(link).await?);
+        let endpoint = match (typing, keyboard) {
+            (true, false) => return Err("请先开启键盘共享。".into()),
+            (true, true) => "typing",
+            (false, true) => "keyboard",
+            (false, false) => "pointer",
+        };
+        Ok(Self {
+            client: sharing.client()?,
+            endpoint,
+            url: format!("{link}/{endpoint}"),
+            key,
+        })
     }
-    mouse_reply(request.send().await, endpoint, probe).await
+
+    async fn send(
+        &self,
+        challenge: String,
+        packet: Option<Packet>,
+    ) -> Result<(Option<String>, Option<gesture::Swipe>), String> {
+        let probe = packet.is_none();
+        let timeout = if probe && self.endpoint != "typing" {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(450)
+        };
+        let mut request = self.client.post(&self.url).timeout(timeout);
+        let mut swipe = None;
+        if let Some(mut packet) = packet {
+            packet.prepare_gesture(self.endpoint == "keyboard");
+            swipe = packet.desktop_action();
+            let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
+            request = request.body(seal(&self.key, json)?);
+        }
+        let reply = mouse_reply(request.send().await, self.endpoint, probe).await?;
+        Ok((reply, swipe))
+    }
 }
 
 // Null tells the controller to negotiate a fresh pointer-only challenge.
@@ -446,6 +479,9 @@ pub struct Sample {
     #[cfg(target_os = "macos")]
     #[serde(rename = "capturedSwipe", skip_serializing_if = "Option::is_none")]
     captured_swipe: Option<gesture::Swipe>,
+    #[cfg(target_os = "macos")]
+    #[serde(rename = "swipeDelivered", skip_serializing_if = "std::ops::Not::not")]
+    swipe_delivered: bool,
 }
 
 // On macOS Tao reports the global cursor at the primary scale, but a
@@ -609,11 +645,13 @@ async fn drive_panel(
 ) -> Result<Option<[f64; 2]>, String> {
     let keyboard = route.keyboard;
     let state = stream::Stream::new(route)?;
-    let (_, mut connection) = shared(window.app_handle())
-        .await?
+    let sharing = shared(window.app_handle()).await?;
+    let (_, mut connection) = sharing
         .watch_connection(&link)
         .await
         .ok_or("设备已断开。")?;
+    let sender = PointerSender::new(&sharing, &link, keyboard, false).await?;
+    drop(sharing);
     let feed = std::sync::Arc::new(stream::Feed::default());
     let producer = feed.clone();
     on_main(window, move |_| mac::attach(id, state, producer)).await??;
@@ -628,16 +666,15 @@ async fn drive_panel(
         let Some((packet, target)) = next else {
             return Ok(None);
         };
-        challenge = mouse_send(
-            window.clone(),
-            link.clone(),
-            challenge,
-            Some(packet),
-            Some(keyboard),
-            None,
-        )
-        .await?
-        .ok_or("跨屏授权已失效。")?;
+        let (reply, swipe) = tokio::select! {
+            biased;
+            _ = connection.changed() => return Err("设备已断开。".into()),
+            result = sender.send(challenge, Some(packet)) => result?,
+        };
+        challenge = reply.ok_or("跨屏授权已失效。")?;
+        if let Some(action) = swipe {
+            feed.confirm(action);
+        }
         if target.is_some() {
             return Ok(target);
         }
@@ -726,12 +763,13 @@ pub async fn mouse_position(
                     // Pace the lease in Rust so a throttled JS timer cannot
                     // stall motion. A late ping cannot renew a newer panel.
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    if let Some((available, swipe)) =
+                    if let Some((available, swipe, delivered)) =
                         on_main(&window, move |_| mac::renew(id)).await?
                     {
                         sample.session = Some(id);
                         sample.gesture_tap = Some(available);
                         sample.captured_swipe = swipe;
+                        sample.swipe_delivered = delivered;
                     }
                 }
                 "release" => on_main(&window, move |_| mac::finish(id, None)).await??,
@@ -1389,6 +1427,91 @@ mod tests {
 
     // TwinDesk's Mac helper commits a meaning on the terminal packet. The
     // Windows receiver should not need earlier animation samples to interpret it.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn mac_contacts_reach_windows_through_the_mouse_only_http_sender() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sender = PointerSender {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            endpoint: "pointer",
+            url: format!("http://{}/pointer", listener.local_addr().unwrap()),
+            key: pointer_cipher(&[4; 32]),
+        };
+        let receiver_key = pointer_cipher(&[4; 32]);
+        let mut challenge = uuid::Uuid::new_v4().to_string();
+        let mut playback = receiver::Playback::new(true);
+        let mut hand = mac_swipe::Swipes::default();
+        let route = serde_json::from_str(r#"{"display":[0,0,1920,1080,1],"vertical":false,"forward":true,"x":200,"y":500,"keyboard":false}"#).unwrap();
+        let mut stream = stream::Stream::new(route).unwrap();
+        let feed = stream::Feed::default();
+        for (fingers, grant) in [(3, false), (3, true), (4, true)] {
+            let mut events = stream::Events::default();
+            for y in [0.2, 0.6] {
+                let points: Vec<_> = (0..fingers).map(|i| (i, 0.2 * i as f64, y)).collect();
+                assert!(hand.touches(&points, false).is_none());
+            }
+            events.gesture(hand.touches(&[], false).unwrap());
+            stream
+                .publish(&feed, 0., 0., events, &mut Instant::now())
+                .unwrap();
+            let (packet, _) = feed.next().await.unwrap().unwrap();
+            let server = listener.try_clone().unwrap();
+            let next = uuid::Uuid::new_v4().to_string();
+            let reply = next.clone();
+            let read = std::thread::spawn(move || {
+                let mut input = BufReader::new(server.accept().unwrap().0);
+                input
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut headers = input.by_ref().lines().map(Result::unwrap);
+                assert_eq!(headers.next().unwrap(), "POST /pointer HTTP/1.1");
+                let size: usize = headers
+                    .take_while(|s| !s.is_empty())
+                    .filter_map(|s| {
+                        s.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .last()
+                    .unwrap();
+                assert!(size <= 512);
+                let mut data = vec![0; size];
+                input.read_exact(&mut data).unwrap();
+                write!(
+                    input.get_mut(),
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 36\r\n\r\n{reply}"
+                )
+                .unwrap();
+                data
+            });
+            let (ack, action) = sender.send(challenge.clone(), Some(packet)).await.unwrap();
+            assert_eq!(ack, Some(next.clone()));
+            assert_eq!(action, Some(gesture::Swipe::Overview));
+            let data = open(&receiver_key, &mut read.join().unwrap()).unwrap();
+            let (received, packet): (String, Packet) = serde_json::from_str(&data).unwrap();
+            assert_eq!(received, challenge);
+            challenge = next;
+            assert!(!packet.gesture_keys && packet.stroke.is_none());
+            playback.allow_swipes = grant;
+            let mut mouse = MockMouse::default();
+            playback.deliver(&mut mouse, &packet, false, false).unwrap();
+            use receiver::SwipeStatus::{Denied, Sent};
+            assert_eq!(playback.notice, Some(if grant { Sent } else { Denied }));
+            assert_eq!(
+                mouse
+                    .keys
+                    .iter()
+                    .filter(|k| **k == (enigo::Key::Tab, Direction::Click))
+                    .count(),
+                usize::from(grant)
+            );
+        }
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn mac_completion_survives_wire_roundtrip_without_a_windows_animation() {

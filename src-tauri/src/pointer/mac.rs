@@ -90,6 +90,7 @@ define_class!(
                         // Local fallback when Accessibility is not available.
                         if let Some(gesture) = quartz::local(event, &mut state.swipes.borrow_mut()) {
                             state.events.borrow_mut().gesture(gesture);
+                            self.sample(false);
                         }
                         return;
                     }
@@ -129,12 +130,7 @@ impl InputPanel {
             if motion_event && sampler.last.elapsed() < PERIOD / 2 {
                 return;
             }
-            let sample = s.poll();
-            if let Some(sampler) = &mut s.sampler
-                && !sampler.publish(sample)
-            {
-                sampler.timer.invalidate();
-            }
+            s.publish(None);
         });
     }
 }
@@ -223,14 +219,11 @@ impl Sampler {
             self.feed.close(Ok(()));
             return false;
         }
-        match sample
-            .and_then(|(dx, dy, events)| self.stream.update(dx, dy, events, self.last.elapsed()))
-        {
-            Ok(Some(packet)) => {
-                self.last = Instant::now();
-                self.feed.push(packet, self.stream.return_point())
-            }
-            Ok(None) => true,
+        match sample.and_then(|(dx, dy, events)| {
+            self.stream
+                .publish(&self.feed, dx, dy, events, &mut self.last)
+        }) {
+            Ok(running) => running,
             Err(error) => {
                 self.feed.close(Err(error));
                 false
@@ -293,6 +286,7 @@ struct Session {
     primary_height: f64,
     center: NSPoint,
     motion: super::Capture,
+    relative: bool,
     warped_at: Instant,
     taps: Vec<quartz::Tap>,
     last_swipe: Option<(Swipe, Instant)>,
@@ -317,6 +311,7 @@ fn warp(point: NSPoint) -> Result<(), String> {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.release_motion();
         self.taps.clear();
         self.sampler.take();
         self.panel.orderOut(None);
@@ -406,8 +401,9 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         primary_height,
         center,
         motion,
+        relative: false,
         warped_at: Instant::now(),
-        taps: quartz::Tap::install(),
+        taps: quartz::Tap::install(true),
         last_swipe: None,
     };
     session.recenter()?;
@@ -418,14 +414,52 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
 
 pub(super) fn restore_tap() {
     ACTIVE.with(|slot| {
-        if let Ok(slot) = slot.try_borrow()
-            && let Some(session) = slot.as_ref()
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(session) = slot.as_mut()
         {
+            session.resume_absolute();
+            if let Ok(mut swipes) = session.panel.ivars().swipes.try_borrow_mut() {
+                swipes.reset();
+            }
             for tap in &session.taps {
                 tap.enable();
             }
         }
     });
+}
+
+// The HID tap precedes AppKit coalescing. Publish each relative move directly
+// into the bounded feed, including drags, without waiting for an NSTimer.
+pub(super) fn capture_motion(delta: [f64; 2], point: NSPoint) -> bool {
+    ACTIVE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(s) = slot.as_mut() else { return false };
+        // Only the panel HID tap subscribes to motion. Avoid a synchronous
+        // WindowServer health check in every high-frequency callback.
+        if !s.capturing() {
+            s.release_motion();
+            return false;
+        }
+        let Some(delta) = super::motion::quartz_delta(delta, s.scale) else {
+            return false;
+        };
+        // Some nonactivating panels cannot detach the cursor, or lose
+        // detachment when switching apps. Keep the hidden cursor over the
+        // panel for clicks/scrolls without counting its warp as motion.
+        let drift = !s.motion.inside([point.x, s.primary_height - point.y], 0.5);
+        if drift && CGWarpMouseCursorPosition(s.pin()) != CGError::Success {
+            s.stop_with_error(super::POSITION_ERROR.into());
+            return false;
+        }
+        if !s.relative || drift {
+            let _ = CGAssociateMouseAndMouseCursorPosition(false);
+            s.relative = true;
+        }
+        s.publish(Some(delta));
+        true
+    })
 }
 
 pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
@@ -434,13 +468,7 @@ pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
             return false;
         };
         let Some(s) = slot.as_mut() else { return false };
-        if s.taps.is_empty()
-            || !s.panel.isKeyWindow()
-            || s.renewed.elapsed() >= super::LEASE
-            || s.sampler
-                .as_ref()
-                .is_none_or(|sampler| !sampler.timer.isValid())
-        {
+        if s.taps.is_empty() || !s.capturing() {
             return false;
         }
         let Ok(mut events) = s.panel.ivars().events.try_borrow_mut() else {
@@ -452,16 +480,74 @@ pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
         let Ok(mut swipes) = s.panel.ivars().swipes.try_borrow_mut() else {
             return false;
         };
-        quartz::capture_panel(event, &mut swipes, &mut events)
+        let consumed = quartz::capture_panel(event, &mut swipes, &mut events);
+        let ready = !events.gestures.is_empty();
+        drop(swipes);
+        drop(events);
+        if ready {
+            s.publish(None);
+        }
+        consumed
     })
 }
 
 impl Session {
+    fn capturing(&self) -> bool {
+        self.panel.isKeyWindow()
+            && self.renewed.elapsed() < super::LEASE
+            && self
+                .sampler
+                .as_ref()
+                .is_some_and(|sampler| sampler.timer.isValid())
+            && self
+                .panel
+                .ivars()
+                .events
+                .try_borrow()
+                .is_ok_and(|events| !events.stopped)
+    }
+
+    fn release_motion(&mut self) {
+        if std::mem::take(&mut self.relative) {
+            let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        }
+    }
+
+    fn resume_absolute(&mut self) {
+        if self.relative {
+            self.release_motion();
+            if self.capturing()
+                && let Err(error) = self.recenter()
+            {
+                self.stop_with_error(error);
+            }
+        }
+    }
+
+    fn stop_with_error(&mut self, error: String) {
+        self.release_motion();
+        if let Some(sampler) = &self.sampler {
+            sampler.timer.invalidate();
+            sampler.feed.close(Err(error));
+        }
+    }
+
+    fn publish(&mut self, delta: Option<[f64; 2]>) {
+        let sample = self.poll(delta);
+        if let Some(sampler) = &mut self.sampler
+            && !sampler.publish(sample)
+        {
+            sampler.timer.invalidate();
+            self.release_motion();
+        }
+    }
+
+    fn pin(&self) -> NSPoint {
+        NSPoint::new(self.center.x, self.primary_height - self.center.y)
+    }
+
     fn recenter(&mut self) -> Result<(), String> {
-        warp(NSPoint::new(
-            self.center.x,
-            self.primary_height - self.center.y,
-        ))?;
+        warp(self.pin())?;
         // A queued Quartz warp may still read back the old edge. Never count
         // that jump as a physical movement back to the original screen.
         let p = NSEvent::mouseLocation();
@@ -473,7 +559,7 @@ impl Session {
 
 // Only the owner in the webview may renew the session. The native input
 // loop must never keep its own authorization alive after a crash or reload.
-pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>)> {
+pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool)> {
     ACTIVE.with_borrow_mut(|slot| {
         let s = slot.as_mut().filter(|s| s.id == id)?;
         if s.renewed.elapsed() > super::LEASE {
@@ -482,9 +568,17 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>)> {
         s.renewed = Instant::now();
         let captured = s
             .last_swipe
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
-            .map(|(action, _)| action);
-        Some((quartz::Tap::refresh(&mut s.taps), captured))
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(3));
+        let delivered = captured.is_some_and(|(action, at)| {
+            s.sampler
+                .as_ref()
+                .is_some_and(|sampler| sampler.feed.confirmed(action, at))
+        });
+        let available = quartz::Tap::refresh(&mut s.taps);
+        if !available {
+            s.resume_absolute();
+        }
+        Some((available, captured.map(|(action, _)| action), delivered))
     })
 }
 
@@ -504,7 +598,7 @@ fn panel_motion(
 }
 
 impl Session {
-    fn poll(&mut self) -> Result<(f64, f64, Events), String> {
+    fn poll(&mut self, delta: Option<[f64; 2]>) -> Result<(f64, f64, Events), String> {
         if self.renewed.elapsed() > super::LEASE {
             return Err("跨屏控制会话已超时。".into());
         }
@@ -526,6 +620,14 @@ impl Session {
             }
             if state.overflow.get() {
                 return Err("输入积压，已停止控制。".into());
+            }
+            if let Some([dx, dy]) = delta {
+                return Ok((dx, dy, events));
+            }
+            if self.relative {
+                // Gesture, key and fallback timer callbacks must not add a
+                // second displacement for motion already taken from Quartz.
+                return Ok((0., 0., events));
             }
             let p = NSEvent::mouseLocation();
             let ([dx, dy], recenter) =

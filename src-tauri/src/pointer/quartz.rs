@@ -1,5 +1,5 @@
-// The gesture taps live on the main run loop. They pass through scrolling
-// and never observe keys or pointer motion.
+// Only the active input panel uses HID motion. Both surfaces pass through
+// ordinary scrolling and never subscribe to keyboard events.
 use super::gesture::{Gesture, Phase, Swipe};
 use super::mac_swipe::{Swipes, phase};
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType, NSTouchPhase};
@@ -43,7 +43,7 @@ pub(super) fn access(request: bool) -> Result<&'static str, String> {
             CGRequestListenEventAccess();
         }
         ("monitoring", "Privacy_ListenEvent")
-    } else if Tap::at(Location::HIDEventTap).is_none() {
+    } else if Tap::at(Location::HIDEventTap, true).is_none() {
         // TCC may still list an older installation as permitted. Exercise
         // the same active tap used during a crossing and immediately drop it.
         ("tap", "Privacy_Accessibility")
@@ -69,24 +69,29 @@ pub(super) struct Tap {
 }
 
 impl Tap {
-    pub fn install() -> Vec<Self> {
+    pub fn install(panel: bool) -> Vec<Self> {
         // Some drivers deliver gestures directly to the session. Events
         // consumed by the HID tap never reach the second tap.
         [Location::HIDEventTap, Location::SessionEventTap]
             .into_iter()
-            .filter_map(Self::at)
+            .filter_map(|location| Self::at(location, panel))
             .collect()
     }
 
-    fn at(location: Location) -> Option<Self> {
+    fn at(location: Location, panel: bool) -> Option<Self> {
         let run_loop = CFRunLoop::main()?;
         // Include a public pointer event in the mask alongside the private
         // gesture types, as in TwinDesk. AppKit still owns ordinary scrolls.
-        let mask = [18, 19, 20, 29, 30, 31, 32]
+        let mut mask = [18, 19, 20, 29, 30, 31, 32]
             .into_iter()
             .fold(1u64 << CGEventType::ScrollWheel.0, |m, event| {
                 m | (1u64 << event)
             });
+        if panel && location == Location::HIDEventTap {
+            for kind in MOTION_EVENTS {
+                mask |= 1u64 << kind.0;
+            }
+        }
         let port = {
             // SAFETY: The static callback uses no context pointer. Its only
             // run loop source is installed on the main thread below.
@@ -123,7 +128,7 @@ impl Tap {
                 } else {
                     Location::SessionEventTap
                 };
-                let Some(replacement) = Self::at(location) else {
+                let Some(replacement) = Self::at(location, true) else {
                     return false;
                 };
                 *tap = replacement;
@@ -166,7 +171,7 @@ thread_local! {
 }
 
 pub(super) fn start_edge(owner: usize, send: impl Fn(Swipe) + 'static) {
-    let taps = Tap::install();
+    let taps = Tap::install(false);
     EDGE.set(Some(Edge {
         owner,
         taps,
@@ -231,6 +236,13 @@ fn capture_edge(event: &CGEvent) -> bool {
     })
 }
 
+const MOTION_EVENTS: [CGEventType; 4] = [
+    CGEventType::MouseMoved,
+    CGEventType::LeftMouseDragged,
+    CGEventType::RightMouseDragged,
+    CGEventType::OtherMouseDragged,
+];
+
 unsafe extern "C-unwind" fn filter(
     _: CGEventTapProxy,
     kind: CGEventType,
@@ -243,9 +255,10 @@ unsafe extern "C-unwind" fn filter(
     ) {
         super::mac::restore_tap();
         EDGE.with(|slot| {
-            if let Ok(slot) = slot.try_borrow()
-                && let Some(edge) = slot.as_ref()
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && let Some(edge) = slot.as_mut()
             {
+                edge.swipes.reset();
                 for tap in &edge.taps {
                     tap.enable();
                 }
@@ -259,9 +272,21 @@ unsafe extern "C-unwind" fn filter(
     // SAFETY: Quartz lends the event only for this callback. Pass it back
     // unchanged, or consume it without retaining or releasing it.
     let borrowed = unsafe { event.as_ref() };
-    if CGEvent::integer_value_field(Some(borrowed), Field::EventSourceUserData) != MARK
-        && (super::mac::capture_gesture(borrowed) || capture_edge(borrowed))
-    {
+    if CGEvent::integer_value_field(Some(borrowed), Field::EventSourceUserData) == MARK {
+        return event.as_ptr();
+    }
+    let consumed = if MOTION_EVENTS.contains(&kind) {
+        super::mac::capture_motion(
+            [
+                CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaX),
+                CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaY),
+            ],
+            CGEvent::location(Some(borrowed)),
+        )
+    } else {
+        super::mac::capture_gesture(borrowed) || capture_edge(borrowed)
+    };
+    if consumed {
         std::ptr::null_mut()
     } else {
         event.as_ptr()
@@ -292,7 +317,7 @@ pub(super) fn local(event: &NSEvent, swipes: &mut Swipes) -> Option<Gesture> {
     }
     if matches!(
         event.r#type(),
-        NSEventType::Magnify | NSEventType::SmartMagnify | NSEventType::Rotate | NSEventType::Swipe
+        NSEventType::Magnify | NSEventType::SmartMagnify | NSEventType::Rotate
     ) {
         swipes.cancel_contacts();
     }
@@ -314,15 +339,17 @@ pub(super) fn local(event: &NSEvent, swipes: &mut Swipes) -> Option<Gesture> {
             })
         }
         NSEventType::SmartMagnify => Some(Gesture::SmartZoom),
-        NSEventType::Swipe if event.deltaY().abs() > event.deltaX().abs() => Some(Gesture::Swipe {
-            action: if event.deltaY() > 0. {
-                Swipe::Overview
-            } else {
-                Swipe::AppWindows
-            },
-        }),
-        NSEventType::Swipe if event.deltaX() > 0. => Some(Gesture::Back),
-        NSEventType::Swipe if event.deltaX() < 0. => Some(Gesture::Forward),
+        NSEventType::Swipe => {
+            let mut cancelled = event.phase().contains(NSEventPhase::Cancelled);
+            let mut fingers = 0;
+            for touch in event.allTouches().iter() {
+                cancelled |= touch.phase().contains(NSTouchPhase::Cancelled);
+                if !touch.isResting() {
+                    fingers += 1;
+                }
+            }
+            swipes.appkit(fingers, event.deltaX(), event.deltaY(), cancelled)
+        }
         _ => None,
     }
 }

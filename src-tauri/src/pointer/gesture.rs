@@ -243,11 +243,64 @@ impl Gesture {
 #[derive(Default)]
 pub(super) struct Playback {
     active: Option<(Gesture, Instant)>,
+    // Windows may receive an older stream with no explicit Dock action.
+    // Remember consent from the first sample until that swipe finishes.
+    dock_permitted: bool,
+    dock_closed: bool,
     #[cfg(not(target_os = "macos"))]
     zoom: f64,
 }
 
 impl Playback {
+    /// Resolve an old or current Windows desktop swipe without letting an
+    /// untrusted action override its axis or the last movement of this hand.
+    pub(super) fn windows_dock_end(
+        &self,
+        frame: Gesture,
+        declared: Option<Swipe>,
+    ) -> Option<(Swipe, bool)> {
+        let Gesture::Dock {
+            phase: Phase::End,
+            motion: axis @ (1 | 2),
+            mut progress,
+            ..
+        } = frame.bounded()?
+        else {
+            return None;
+        };
+        let permitted = match self.active {
+            Some((
+                Gesture::Dock {
+                    motion,
+                    progress: last,
+                    ..
+                },
+                _,
+            )) if axis == motion => {
+                if self.deadline()? <= Instant::now() {
+                    return None;
+                }
+                if progress == 0. {
+                    progress = last;
+                }
+                self.dock_permitted
+            }
+            // A self-contained terminal packet can be the first sample. A
+            // bare legacy tail cannot revive a canceled or completed stream.
+            None if declared.is_some() || !self.dock_closed => true,
+            _ => return None,
+        };
+        let action = Swipe::dock(axis, progress)?;
+        declared
+            .is_none_or(|sent| sent == action)
+            .then_some((action, permitted))
+    }
+
+    pub(super) fn close_dock(&mut self) {
+        self.dock_closed = true;
+        self.cancel();
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.active.map(|(gesture, at)| {
             // A user can pause mid-swipe while choosing a desktop.
@@ -260,6 +313,7 @@ impl Playback {
     }
 
     pub fn cancel(&mut self) {
+        self.dock_closed |= matches!(self.active, Some((Gesture::Dock { .. }, _)));
         #[cfg(target_os = "macos")]
         if let Some((gesture, _)) = self.active {
             super::quartz::post(gesture.boundary(Phase::Cancel));
@@ -311,6 +365,10 @@ impl Playback {
                 && let Some((Gesture::Dock { progress: last, .. }, _)) = self.active
             {
                 *progress = last;
+            }
+            if matches!(gesture, Gesture::Dock { .. }) {
+                self.dock_permitted = keyboard && (self.active.is_none() || self.dock_permitted);
+                self.dock_closed = matches!(phase, Phase::End | Phase::Cancel);
             }
             self.active =
                 matches!(phase, Phase::Begin | Phase::Change).then(|| (gesture, Instant::now()));

@@ -123,6 +123,15 @@ impl Playback {
             (!released || self.held != 0).then(|| Instant::now() + Duration::from_millis(100));
     }
 
+    fn desktop_action(&self, packet: &Packet) -> Option<(gesture::Swipe, bool)> {
+        match packet.gesture? {
+            frame @ gesture::Gesture::Dock { .. } => {
+                self.gesture.windows_dock_end(frame, packet.dock_action)
+            }
+            _ => packet.desktop_action().map(|action| (action, true)),
+        }
+    }
+
     pub(super) fn deliver(
         &mut self,
         mouse: &mut impl Device,
@@ -136,7 +145,7 @@ impl Playback {
         }
         // Report the result of a completed action, never intermediate samples.
         // Early exits for the secure desktop or a pending release are blocked.
-        if self.windows && !typing && packet.desktop_action().is_some() {
+        if self.windows && !typing && self.desktop_action(packet).is_some() {
             self.notice = Some(SwipeStatus::Blocked);
         }
         if self.windows && self.drag.is_some_and(|at| at.elapsed() >= DRAG_TIMEOUT) {
@@ -184,16 +193,27 @@ impl Playback {
             let permitted = (keyboard && packet.gesture_keys)
                 || (self.windows && self.allow_swipes && gesture.desktop_swipe());
             if self.windows
-                && let Some(action) = packet.desktop_action()
+                && gesture.desktop_swipe()
+                && matches!(
+                    gesture,
+                    gesture::Gesture::Swipe { .. }
+                        | gesture::Gesture::Dock {
+                            phase: gesture::Phase::End,
+                            ..
+                        }
+                )
             {
                 // Commit exactly once, using Windows scan codes even when the
                 // Mac sends no keyboard events. A refusal is never retried.
-                self.gesture.cancel();
-                if permitted {
-                    mouse.desktop_action(action)?;
-                    self.notice = Some(SwipeStatus::Sent);
-                } else {
-                    self.notice = Some(SwipeStatus::Denied);
+                let resolved = self.desktop_action(packet);
+                self.gesture.close_dock();
+                if let Some((action, allowed)) = resolved {
+                    if permitted && allowed {
+                        mouse.desktop_action(action)?;
+                        self.notice = Some(SwipeStatus::Sent);
+                    } else {
+                        self.notice = Some(SwipeStatus::Denied);
+                    }
                 }
             } else {
                 let frame = if self.windows
@@ -216,5 +236,169 @@ impl Playback {
         }
         self.drag = (self.held != 0).then(Instant::now);
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use SwipeStatus::*;
+    use enigo::{Axis, Button, Coordinate, Key};
+    use gesture::{Gesture, Phase::*, Swipe::*};
+
+    #[derive(Default)]
+    struct Recorder {
+        actions: Vec<gesture::Swipe>,
+        blocked: bool,
+    }
+
+    impl Device for Recorder {
+        fn desktop_action(&mut self, action: gesture::Swipe) -> InputResult<()> {
+            self.actions.push(action);
+            if self.blocked {
+                return Err(InputError::Simulate("blocked"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Keyboard for Recorder {
+        fn key(&mut self, _: Key, _: Direction) -> InputResult<()> {
+            panic!("Windows desktop swipes must not use the generic keyboard path")
+        }
+        fn raw(&mut self, _: u16, _: Direction) -> InputResult<()> {
+            unreachable!()
+        }
+        fn fast_text(&mut self, _: &str) -> InputResult<Option<()>> {
+            unreachable!()
+        }
+    }
+
+    impl Mouse for Recorder {
+        fn main_display(&self) -> InputResult<(i32, i32)> {
+            Ok((1280, 720))
+        }
+        fn location(&self) -> InputResult<(i32, i32)> {
+            Ok((0, 0))
+        }
+        fn move_mouse(&mut self, _: i32, _: i32, _: Coordinate) -> InputResult<()> {
+            Ok(())
+        }
+        fn button(&mut self, _: Button, _: Direction) -> InputResult<()> {
+            unreachable!()
+        }
+        fn scroll(&mut self, _: i32, _: Axis) -> InputResult<()> {
+            unreachable!()
+        }
+    }
+
+    fn dock(phase: gesture::Phase, motion: u8, progress: f64) -> Packet {
+        let mut p: Packet = serde_json::from_str(r#"{"x":0,"y":0,"buttons":0,"wheel":0}"#).unwrap();
+        p.gesture = Some(Gesture::Dock {
+            phase,
+            motion,
+            progress,
+            velocity: 0.,
+        });
+        p
+    }
+
+    fn receive(state: &mut Playback, mouse: &mut Recorder, p: Packet) -> Option<SwipeStatus> {
+        state.deliver(mouse, &p, false, false).unwrap();
+        state.notice.take()
+    }
+
+    #[test]
+    fn legacy_dock_uses_the_windows_driver_and_reports_the_actual_result() {
+        let mut state = Playback::new(true);
+        let mut mouse = Recorder::default();
+        state.allow_swipes = true;
+        assert_eq!(
+            receive(&mut state, &mut mouse, dock(End, 1, 0.5)),
+            Some(Sent)
+        );
+        assert_eq!(receive(&mut state, &mut mouse, dock(End, 1, 0.5)), None);
+        for frame in [dock(Begin, 2, 0.), dock(Change, 2, -0.8)] {
+            assert_eq!(receive(&mut state, &mut mouse, frame), None);
+        }
+        assert_eq!(
+            receive(&mut state, &mut mouse, dock(End, 2, 0.)),
+            Some(Sent)
+        );
+        assert_eq!(receive(&mut state, &mut mouse, dock(End, 2, 0.)), None);
+        assert!(state.deadline().is_none());
+        mouse.blocked = true;
+        receive(&mut state, &mut mouse, dock(Change, 1, -0.6));
+        assert_eq!(
+            receive(&mut state, &mut mouse, dock(End, 1, 0.)),
+            Some(Blocked)
+        );
+        assert_eq!(mouse.actions, [SpaceRight, Overview, SpaceLeft]);
+    }
+
+    #[test]
+    fn declared_action_must_match_the_last_progress_even_when_end_omits_it() {
+        let mut state = Playback::new(true);
+        let mut mouse = Recorder::default();
+        state.allow_swipes = true;
+        for (action, notice) in [(Overview, None), (AppWindows, Some(Sent))] {
+            receive(&mut state, &mut mouse, dock(Begin, 2, -0.8));
+            receive(&mut state, &mut mouse, dock(Change, 2, 0.7));
+            let mut end = dock(End, 2, 0.);
+            end.dock_action = Some(action);
+            assert_eq!(receive(&mut state, &mut mouse, end), notice);
+        }
+        assert_eq!(mouse.actions, [AppWindows]);
+    }
+
+    #[test]
+    fn dock_requires_consent_throughout_the_swipe() {
+        let mut state = Playback::new(true);
+        let mut mouse = Recorder::default();
+        for (begin, change, end) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            state.allow_swipes = begin;
+            receive(&mut state, &mut mouse, dock(Begin, 1, 0.));
+            state.allow_swipes = change;
+            receive(&mut state, &mut mouse, dock(Change, 1, -0.6));
+            state.allow_swipes = end;
+            assert_eq!(
+                receive(&mut state, &mut mouse, dock(End, 1, 0.)),
+                Some(Denied)
+            );
+        }
+        state.allow_swipes = true;
+        receive(&mut state, &mut mouse, dock(Begin, 1, 0.));
+        let mut end = dock(End, 1, -0.8);
+        end.dock_action = Some(Overview);
+        assert_eq!(receive(&mut state, &mut mouse, end), None);
+        assert!(mouse.actions.is_empty());
+    }
+
+    #[test]
+    fn canceled_expired_changed_axis_and_reversed_dock_do_not_commit() {
+        let mut mouse = Recorder::default();
+        let mut state = Playback::new(true);
+        state.allow_swipes = true;
+        let mut cancel = dock(Cancel, 2, 0.);
+        cancel.gesture = Some(Gesture::Cancel);
+        for frame in [
+            cancel,
+            dock(Cancel, 2, 0.),
+            dock(Change, 2, 0.),
+            dock(End, 1, 0.),
+        ] {
+            receive(&mut state, &mut mouse, dock(Begin, 2, -0.5));
+            assert_eq!(receive(&mut state, &mut mouse, frame), None);
+            assert_eq!(receive(&mut state, &mut mouse, dock(End, 2, 0.)), None);
+        }
+        receive(&mut state, &mut mouse, dock(Change, 2, 0.6));
+        state.expire(&mut mouse, state.deadline().unwrap());
+        assert_eq!(receive(&mut state, &mut mouse, dock(End, 2, 0.6)), None);
+        assert_eq!(receive(&mut state, &mut mouse, dock(End, 2, 0.)), None);
+        assert!(mouse.actions.is_empty());
     }
 }

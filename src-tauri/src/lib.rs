@@ -112,6 +112,17 @@ pub fn run() {
         return;
     }
 
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        // WKWebView can suspend a hidden main window on macOS 14+. The
+        // controller must keep renewing its lease even when minimized.
+        let mut context = context;
+        if let Some(main) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main") {
+            main.background_throttling = Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+        }
+        context
+    };
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder.manage(cast::Viewer::default()).manage(pointer::Receiver::default()).manage(pointer::CursorAnchor::default()).manage(clip_sync::Session::default());
@@ -298,6 +309,6 @@ pub fn run() {
             cast::screen_active,
             lan_sharing::lan_sharing_files
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("failed to run AutoBackup");
 }

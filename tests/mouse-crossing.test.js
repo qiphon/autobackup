@@ -853,11 +853,11 @@ it.each([false,true,undefined])("keeps native control active and explains unavai
 it("updates Mac gesture availability during a lease without restarting the mouse stream", async () => {
   const stream = minimizedMac(async () => ({session:7, gestureTap:true}));
   const normal = invoke.getMockImplementation();
-  let available = false;
+  let available = false, swipeDelivered = false;
   invoke.mockImplementation(async (cmd, args) => {
     const result = await normal(cmd, args);
     return cmd === "mouse_position" && args.mode === "renew"
-      ? { ...result, gestureTap: available, capturedSwipe: available ? "overview" : undefined } : result;
+      ? { ...result, gestureTap: available, capturedSwipe: available ? "overview" : undefined, swipeDelivered } : result;
   });
   await enter();
   await tick(450);
@@ -865,7 +865,11 @@ it("updates Mac gesture availability during a lease without restarting the mouse
   available = true;
   await tick(450);
   expect(view.text()).not.toContain("部分多指手势无法转发");
-  expect(view.text()).toContain("Mac 已识别上滑");
+  expect(view.text()).toContain("Mac 已识别上滑，正在等待对方确认");
+  expect(view.text()).not.toContain("对方已收到手势数据");
+  swipeDelivered = true;
+  await tick(450);
+  expect(view.text()).toContain("对方已收到手势数据");
   expect(view.text()).toContain("正在控制 first");
   expect(calls("mouse_stream")).toHaveLength(1);
   stream.resolve(true);

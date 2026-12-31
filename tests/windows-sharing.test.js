@@ -86,6 +86,13 @@ if (platform === "windows") it("can change a restored mouse grant live and see w
   feedback = "blocked";
   await tick(450);
   expect(panel().text()).toContain("Windows 未接受");
+  await tab("网盘");
+  expect(view.get(".sharing-status").text()).toContain("Windows 未接受");
+  await tab("局域网互传");
+  feedback = "denied";
+  await tick(450);
+  expect(panel().text()).toContain("已收到手势，但这次滑动未获授权");
+  expect(panel().text()).not.toContain("请打开「允许三指和四指手势」");
   await swipeOption().setValue(false);
   await flushPromises();
   expect(calls("mouse_allow").at(-1)).toEqual({link:peer.link,upgrade:true,swipes:false});

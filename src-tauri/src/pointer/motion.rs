@@ -1,3 +1,11 @@
+// Quartz supplies physical motion relative to the previous event (+Y down).
+// Unlike AppKit screen positions it does not include the recenter warp.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn quartz_delta(delta: [f64; 2], scale: f64) -> Option<[f64; 2]> {
+    let scaled = delta.map(|v| v * scale);
+    scaled.iter().all(|v| v.is_finite()).then_some(scaled)
+}
+
 // Use global cursor units throughout. On macOS the window origin and size
 // are reported at the window's scale, not necessarily the primary scale.
 pub(super) fn window_offset(global: f64, origin: i32, scale: f64) -> i32 {
@@ -24,18 +32,15 @@ impl Capture {
         }
     }
 
-    fn inside(&self, point: [f64; 2], fraction: f64) -> bool {
+    pub(super) fn inside(&self, point: [f64; 2], fraction: f64) -> bool {
         (0..2).all(|i| (point[i] - self.center[i]).abs() < self.half[i] * fraction)
     }
 
     // set_cursor_position may only have queued the warp. A readback at the
     // old edge must never become the origin of the next relative movement.
     pub(super) fn land(&mut self, point: [f64; 2]) -> bool {
-        if !self.inside(point, 0.5) {
-            return false;
-        }
-        self.last = Some(point);
-        true
+        self.last = self.inside(point, 0.5).then_some(point);
+        self.last.is_some()
     }
 
     // Use successive real samples until the cursor approaches the window
@@ -93,6 +98,16 @@ mod coordinates {
             }
             assert_eq!(capture.sample([961., 538.5]), Some(([1., -1.], false)));
         }
+    }
+
+    #[test]
+    fn losing_a_relative_tap_discards_the_old_absolute_anchor() {
+        let mut capture = Capture::new([80, 160], [400, 300], 1.);
+        assert!(capture.land([480., 460.]));
+        assert!(!capture.land([0., 0.]));
+        assert!(capture.sample([479., 460.]).is_none());
+        assert!(capture.land([479., 460.]));
+        assert_eq!(capture.sample([482., 462.]), Some(([3., 2.], false)));
     }
 
     #[test]

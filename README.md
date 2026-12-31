@@ -128,7 +128,12 @@ Android 的「相册备份 → 备份权限」还可单独申请以下特殊权�
 2. 在 Mac「系统设置 → 隐私与安全性」中，按照应用提示开启 AutoBackup 的「辅助功能」和「输入监控」。退出并重新打开应用，点「开启跨屏」，将鼠标移到 Windows。仅共享鼠标时，单独授权的手势可以切换桌面、打开任务视图和显示桌面，不能用来输入文字。
 3. 三指或四指上滑打开任务视图（Win + Tab），下滑显示桌面（Win + D），左右滑动切换相邻的虚拟桌面（Win + Ctrl + 方向键，需至少两个桌面）。回屏或按 Esc 后，手势恢复在 Mac 上执行。
 
-Mac 面板会短暂显示识别到的滑动方向。如果 Mac 显示「已识别上滑」但 Windows 没反应，在 Windows 的「键盘和鼠标」中点「管理跨屏手势」，或直接进入「键鼠共享」。未授权时，打开手势开关后再滑一次。若 Windows 未接受快捷键，先处理本机系统授权弹窗，再切回普通窗口测试。若手势仍在 Mac 上执行，请检查 Mac 面板的权限提示。
+跨屏时可以切换到其他 Mac 应用，或最小化 AutoBackup。Mac 直接读取鼠标和触控板位移，退回本机、按 Esc 或授权超时后恢复本机光标。macOS 14 及以上会保持主窗口的后台任务运行，以便最小化后继续检查共享授权。
+
+**上滑没有反应时**，先用上滑测试任务视图，一个虚拟桌面也能测试。
+
+- Mac 显示「已识别上滑」表示本机识别成功。「对方已收到手势数据」表示对端已将手势加入接收队列，执行结果请看 Windows。若手势仍在 Mac 本机生效，请检查 Mac 面板的权限提示。
+- 在 Windows 的「键盘和鼠标」中点「管理跨屏手势」，或直接进入「键鼠共享」。未授权时打开手势开关再滑一次。若提示 Windows 未接受快捷键，先处理本机系统授权弹窗，再切回普通窗口测试。切到其他页面后也能在共享状态栏看到最近一次手势的结果。
 
 如果使用的是「桌面穿屏」，请在 Windows「键盘和鼠标 → 本机授权」选择「鼠标和三指、四指手势」或「键盘和鼠标」，再点「允许对方控制本机」。这个入口的「仅鼠标」保持关闭手势。
 
@@ -151,7 +156,7 @@ Mac 面板会短暂显示识别到的滑动方向。如果 Mac 显示「已识�
 - Android 接收端先在「无障碍设置」启用「AutoBackup 局域网键鼠」，回到应用单独授权。服务模拟触摸并编辑当前可编辑输入框，拖动在松开后执行。点屏幕顶部「停止键鼠控制」可随时终止。锁屏、受保护输入框和系统授权窗口会中断控制。应用对无障碍操作的支持各异。
 - iOS 可作为控制端。空中鼠标需要设备和 WebView 支持运动传感器，并由用户授予所需权限。
 
-交互参考 [TwinDesk 的键鼠共享](https://github.com/InukaAsith/TwinDesk/tree/f8eb78214ff691fc3c5306b96bd1f0857992d2ca)。Mac 到 Windows 的滑动参照 [TwinDesk 的 Mac 捕获逻辑](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/mac-helper/Sources/macshare-helper/Capture.swift#L873-L926)、[Windows 手势映射](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/windows/kvm.js#L832-L869)和 [Windows 扫描码处理](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/windows-helper/src/Inject.cs#L421-L435)，用 Rust 实现。本项目使用 AutoBackup 的配对协议和按序传输，未接入 TwinDesk 客户端、蓝牙或系统级后台键盘采集。
+交互参考 [TwinDesk 的键鼠共享](https://github.com/InukaAsith/TwinDesk/tree/f8eb78214ff691fc3c5306b96bd1f0857992d2ca)。Mac 到 Windows 的控制参照 [TwinDesk 的鼠标位移处理](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/mac-helper/Sources/macshare-helper/Capture.swift#L1066-L1110)、[Mac 手势捕获](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/mac-helper/Sources/macshare-helper/Capture.swift#L873-L926)、[Windows 手势映射](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/windows/kvm.js#L832-L869)和 [Windows 扫描码处理](https://github.com/InukaAsith/TwinDesk/blob/b1f905b6740b1c96bfa52ef799d3fd6c4e39cd9b/windows-helper/src/Inject.cs#L421-L435)，用 Rust 实现。本项目使用 AutoBackup 的配对协议和按序传输，未接入 TwinDesk 客户端、蓝牙或系统级后台键盘采集。
 
 ### GitHub Actions 全平台构建
 

@@ -2,11 +2,15 @@
 // Only normalized, authorized packets enter the existing encrypted transport.
 use super::{
     Packet,
-    gesture::{Gesture, Phase},
+    gesture::{Gesture, Phase, Swipe},
     input::Stroke,
 };
 use serde::Deserialize;
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tokio::sync::Notify;
 
 pub(super) const PERIOD: Duration = Duration::from_millis(8);
@@ -27,9 +31,12 @@ struct Pending {
     buttons: u8,
     target: Option<[f64; 2]>,
     ended: Option<Result<(), String>>,
+    sending: Option<Instant>,
+    confirmed: Option<(Swipe, Instant)>,
 }
 
 struct Queued {
+    queued_at: Instant,
     packet: Packet,
     discrete: bool,
 }
@@ -96,6 +103,22 @@ fn merge_tail(prev: &mut Packet, next: &Packet) -> bool {
 }
 
 impl Feed {
+    // The HTTP response confirms queue admission, not execution by Windows.
+    pub fn confirm(&self, action: Swipe) {
+        if let Ok(mut q) = self.pending.lock() {
+            // There is one in-flight request. Compare capture time with its
+            // queue time, never with the time a delayed reply arrived.
+            q.confirmed = q.sending.take().map(|at| (action, at));
+        }
+    }
+
+    pub fn confirmed(&self, action: Swipe, captured: Instant) -> bool {
+        self.pending.lock().is_ok_and(|q| {
+            q.confirmed
+                .is_some_and(|(sent, at)| sent == action && at >= captured)
+        })
+    }
+
     pub fn push(&self, mut packet: Packet, target: Option<[f64; 2]>) -> bool {
         let mut q = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if q.ended.is_some() || q.target.is_some() {
@@ -131,7 +154,11 @@ impl Feed {
                     packet.gesture = Some(Gesture::Cancel);
                 }
                 if q.actions.len() < MAX_PENDING {
-                    q.actions.push_back(Queued { packet, discrete });
+                    q.actions.push_back(Queued {
+                        packet,
+                        discrete,
+                        queued_at: Instant::now(),
+                    });
                 } else if discrete {
                     q.actions.clear();
                     q.ended = Some(Err("输入积压，已停止控制。".into()));
@@ -162,7 +189,11 @@ impl Feed {
                 if let Some(end) = &q.ended {
                     return end.clone().map(|()| None);
                 }
-                if let Some(Queued { packet, .. }) = q.actions.pop_front() {
+                if let Some(Queued {
+                    packet, queued_at, ..
+                }) = q.actions.pop_front()
+                {
+                    q.sending = Some(queued_at);
                     return Ok(Some((packet, None)));
                 }
                 if let Some(packet) = q.motion.take() {
@@ -273,6 +304,30 @@ impl Stream {
         } else {
             [left + along, top + other]
         })
+    }
+
+    // One coalesced AppKit callback can contain Begin, Change and End. Drain
+    // its discrete events now, even if the next background timer is delayed.
+    pub fn publish(
+        &mut self,
+        feed: &Feed,
+        dx: f64,
+        dy: f64,
+        events: Events,
+        last: &mut Instant,
+    ) -> Result<bool, String> {
+        let mut next = self.update(dx, dy, events, last.elapsed())?;
+        while let Some(packet) = next {
+            *last = Instant::now();
+            if !feed.push(packet, self.return_point()) {
+                return Ok(false);
+            }
+            if self.changes.is_empty() && self.strokes.is_empty() && self.gestures.is_empty() {
+                break;
+            }
+            next = self.update(0., 0., Events::default(), Duration::ZERO)?;
+        }
+        Ok(true)
     }
 
     pub fn update(
@@ -398,6 +453,94 @@ mod tests {
             alt: false,
             shift: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_background_burst_drains_the_swipe_end_without_another_timer_tick() {
+        use super::super::gesture::Phase::*;
+        let feed = Feed::default();
+        let mut stream = Stream::new(route()).unwrap();
+        let mut events = Events::default();
+        events.gesture(dock(Begin, 0.));
+        events.gesture(dock(Change, 0.5));
+        events.gesture(dock(End, 0.5));
+        let captured = std::time::Instant::now();
+        let mut last = Instant::now();
+        assert!(stream.publish(&feed, 0., 0., events, &mut last).unwrap());
+        for phase in [Begin, Change, End] {
+            let (mut packet, _) = tokio::time::timeout(PERIOD, feed.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            packet.prepare_gesture(false);
+            assert_eq!(
+                packet.gesture,
+                Some(dock(phase, if phase == Begin { 0. } else { 0.5 }))
+            );
+            assert!(!feed.confirmed(Swipe::SpaceRight, captured));
+            if phase == End {
+                feed.confirm(packet.desktop_action().unwrap());
+            }
+        }
+        assert!(feed.confirmed(Swipe::SpaceRight, captured));
+        assert!(!feed.confirmed(Swipe::Overview, captured));
+        assert!(!feed.confirmed(Swipe::SpaceRight, std::time::Instant::now() + PERIOD));
+        assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_slow_reply_cannot_confirm_the_next_swipe_in_the_same_direction() {
+        let feed = Feed::default();
+        let mut stream = Stream::new(route()).unwrap();
+        let mut last = Instant::now();
+        let mut swipe = || {
+            let mut events = Events::default();
+            events.gesture(Gesture::Swipe {
+                action: Swipe::Overview,
+            });
+            stream.publish(&feed, 0., 0., events, &mut last).unwrap();
+        };
+        swipe();
+        feed.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let second = Instant::now();
+        swipe();
+        feed.confirm(Swipe::Overview);
+        assert!(!feed.confirmed(Swipe::Overview, second));
+        feed.next().await.unwrap().unwrap();
+        feed.confirm(Swipe::Overview);
+        assert!(feed.confirmed(Swipe::Overview, second));
+    }
+
+    #[tokio::test]
+    async fn relative_moves_and_drags_use_each_delta_once_even_without_polling() {
+        let feed = Feed::default();
+        let mut stream = Stream::new(route()).unwrap();
+        let mut events = Events::default();
+        events.changes.push(1);
+        let motion = |x, y| super::super::motion::quartz_delta([x, y], 2.).unwrap();
+        let mut last = Instant::now();
+        let [dx, dy] = motion(12., 3.);
+        assert!(stream.publish(&feed, dx, dy, events, &mut last).unwrap());
+        let [dx, dy] = motion(-12., -3.);
+        assert!(
+            stream
+                .publish(&feed, dx, dy, Events::default(), &mut last)
+                .unwrap()
+        );
+        assert!(
+            stream
+                .publish(&feed, 0., 0., Events::default(), &mut last)
+                .unwrap()
+        );
+        let (down, _) = feed.next().await.unwrap().unwrap();
+        let (back, _) = feed.next().await.unwrap().unwrap();
+        assert_eq!(down.buttons, 1);
+        assert!(down.x > back.x && down.y > back.y);
+        assert_eq!((back.x, back.y), (route().x, route().y));
+        assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
+        assert!(super::super::motion::quartz_delta([f64::NAN, 0.], 2.).is_none());
     }
 
     #[tokio::test]
