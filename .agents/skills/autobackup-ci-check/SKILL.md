@@ -5,6 +5,8 @@ description: 在 qiphon/autobackup 最新 release 分支开发，完成改动后
 
 # AutoBackup 自动推送与构建检查
 
+开发任务遵循 [多 Agent 协作](../autobackup-multi-agent/SKILL.md)。以下分支操作、提交、推送及构建检查由主 Agent 统一执行。子 Agent 完成分工后向主 Agent 回报。已调度的独立检查任务仍直接进入「到点检查一次」。
+
 ## 选择开发分支
 
 1. 开始开发前检查 `git status` 和远端地址，确认 `origin` 指向 `qiphon/autobackup`，执行 `git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'`。保护用户未提交的改动，必要时使用独立工作树。
