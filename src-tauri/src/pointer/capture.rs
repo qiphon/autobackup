@@ -73,12 +73,17 @@ impl Output {
         })
     }
 
-    pub fn renew(&self, now: Instant) -> bool {
-        let Some(mut state) = self.active() else {
-            return false;
-        };
+    // Report the lock with the existing heartbeat, away from the movement path.
+    pub fn renew(&self, now: Instant) -> Option<bool> {
+        let mut state = self.active()?;
         state.renewed = now;
-        true
+        Some(state.stream.return_locked)
+    }
+
+    pub fn toggle_return_lock(&self) {
+        if let Some(mut state) = self.active() {
+            state.stream.toggle_return_lock();
+        }
     }
 
     pub fn stop(&self, result: Result<(), String>) {
@@ -235,10 +240,32 @@ mod tests {
             assert!(!out.movement([4., 1.]));
             assert!(!out.button(1, true));
             assert!(!out.enable_native());
-            assert!(!out.renew(Instant::now()));
+            assert_eq!(out.renew(Instant::now()), None);
             assert_eq!(out.mode(), None);
             assert!(matches!(out.feed.next().await, Ok(None) | Err(_)));
         }
+    }
+
+    #[test]
+    fn return_lock_survives_input_source_changes_but_does_not_accumulate_overshoot() {
+        let out = crossing();
+        assert_eq!(out.renew(Instant::now()), Some(false));
+        out.toggle_return_lock();
+        assert!(out.panel(-100., 0., Events::default()));
+        assert!(out.enable_native());
+        assert!(out.movement([-100., 0.]));
+        assert_eq!(out.renew(Instant::now()), Some(true));
+        out.toggle_return_lock();
+        assert!(out.movement([-1., 0.]));
+        assert_eq!(out.renew(Instant::now()), Some(false));
+        assert!(out.movement([-5., 0.]));
+        assert_eq!(out.mode(), None);
+
+        let out = crossing();
+        out.toggle_return_lock();
+        out.stop(Ok(()));
+        out.toggle_return_lock();
+        assert_eq!(out.renew(Instant::now()), None);
     }
 
     #[tokio::test]

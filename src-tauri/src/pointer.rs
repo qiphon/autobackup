@@ -10,6 +10,7 @@ mod mac_contacts;
 mod mac_hid;
 #[cfg(any(target_os = "macos", test))]
 mod mac_swipe;
+mod modifiers;
 mod motion;
 #[cfg(target_os = "macos")]
 mod quartz;
@@ -471,6 +472,8 @@ pub struct Sample {
     x: f64,
     y: f64,
     displays: Vec<[f64; 5]>,
+    #[serde(rename = "edgeModifiers", skip_serializing_if = "Option::is_none")]
+    edge_modifiers: Option<u8>,
     #[cfg(target_os = "macos")]
     background: bool,
     #[cfg(any(windows, target_os = "macos"))]
@@ -488,6 +491,9 @@ pub struct Sample {
     #[cfg(target_os = "macos")]
     #[serde(rename = "swipeDelivered", skip_serializing_if = "std::ops::Not::not")]
     swipe_delivered: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locked: Option<bool>,
 }
 
 // On macOS Tao reports the global cursor at the primary scale, but a
@@ -558,29 +564,6 @@ pub(crate) fn desktop_swipe(
     }
     action.perform(device, cfg!(target_os = "macos"));
     Ok(true)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) use quartz::stop_edge;
-
-#[cfg(target_os = "macos")]
-pub(crate) async fn edge_gestures(window: &WebviewWindow, enter: bool) {
-    use tauri::Emitter;
-    let Ok(owner) = window.ns_window().map(|ptr| ptr as usize) else {
-        return;
-    };
-    let app = window.app_handle().clone();
-    let _ = on_main(window, move |_| {
-        if enter {
-            quartz::start_edge(owner, move |name| {
-                let event = serde_json::json!({ "type": "action", "name": name });
-                let _ = app.emit_to("main", "edge-input", event);
-            });
-        } else {
-            stop_edge(owner);
-        }
-    })
-    .await;
 }
 
 #[cfg(target_os = "macos")]
@@ -713,6 +696,7 @@ pub async fn mouse_position(
     session: Option<u32>,
     keyboard: Option<bool>,
     delay: Option<u64>,
+    check_modifiers: Option<bool>,
 ) -> Result<Sample, String> {
     main_only(&window)?;
     let fail = |_| POSITION_ERROR.to_owned();
@@ -786,13 +770,14 @@ pub async fn mouse_position(
                     // Pace the lease in Rust so a throttled JS timer cannot
                     // stall motion. A late ping cannot renew a newer panel.
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    if let Some((available, swipe, delivered)) =
+                    if let Some((available, swipe, delivered, locked)) =
                         on_main(&window, move |_| mac::renew(id)).await?
                     {
                         sample.session = Some(id);
                         sample.gesture_tap = Some(available);
                         sample.captured_swipe = swipe;
                         sample.swipe_delivered = delivered;
+                        sample.locked = Some(locked);
                     }
                 }
                 "release" => on_main(&window, move |_| mac::finish(id, None)).await??,
@@ -808,6 +793,9 @@ pub async fn mouse_position(
             .ok_or("没有主屏幕")?
             .scale_factor();
         [sample.x, sample.y] = cursor(&window)?;
+        if check_modifiers == Some(true) {
+            sample.edge_modifiers = Some(modifiers::current(&window).await?);
+        }
         for monitor in window.available_monitors().map_err(fail)? {
             let k = ratio(scale, monitor.scale_factor());
             sample.displays.push([

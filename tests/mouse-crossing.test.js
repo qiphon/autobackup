@@ -127,7 +127,7 @@ it.each(["handshake", "focus", "first packet"])("stays armed after an edge %s fa
     }
     return original(cmd, args);
   });
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   expect(view.get('[role="alert"]').text()).toBe(message);
   expect(view.find(".capture").exists()).toBe(false);
@@ -167,7 +167,7 @@ it.each([true,false])("requires focus after a macOS WebView activation blur (ref
   const original = invoke.getMockImplementation();
   invoke.mockImplementation((cmd,args) => cmd === "mouse_send" && args.packet
     ? new Promise(done => { resolve = done; }) : original(cmd,args));
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   window.dispatchEvent(new Event("blur"));
   document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"z",bubbles:true}));
@@ -193,7 +193,7 @@ it("does not retry an unsuccessful edge entry after the target disconnects", asy
   expect(view.find(".row").exists()).toBe(true);
 });
 it("pauses on a late Mac activation blur and resumes only after focus returns, without sending paused input", async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   window.dispatchEvent(new Event("blur"));
   await tick(24);
@@ -326,8 +326,8 @@ it("returns to the Windows edge on focus loss, dropping queued keys and keeping 
   invoke.mockResolvedValueOnce("windows");
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  await view.findAll("input")[1].setValue(true);
-  await view.findAll("input")[0].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
+  await view.get('[aria-label="双向同步文字剪贴板"]').setValue(true);
   await enter();
   await view.get(".capture").trigger("mousedown",{buttons:1});
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"s"}));
@@ -388,7 +388,7 @@ it.each(["windows","macos"])("keeps %s receiver and clipboard heartbeats indepen
     pending[cmd].push(reply);
     return reply.promise;
   });
-  await view.findAll("input")[0].setValue(true);
+  await view.get('[aria-label="双向同步文字剪贴板"]').setValue(true);
   await flushPromises();
   await click("允许对方");
   window.dispatchEvent(new Event("blur"));
@@ -443,7 +443,7 @@ it("uses only one native receiver heartbeat at a time and stops immediately on a
 });
 
 it("keeps the authorized pointer when the keyboard probe is denied and retries keys at the next crossing", async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   handshake = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("pointer-token")
     .mockResolvedValueOnce("keyboard-token");
   await enter();
@@ -486,7 +486,7 @@ it("keeps the authorized pointer when the keyboard probe is denied and retries k
 });
 
 it("never captures either device when both probes are denied", async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   handshake = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce("对方未允许鼠标");
   await enter();
   expect(calls("mouse_send")).toHaveLength(2);
@@ -498,7 +498,7 @@ it("never captures either device when both probes are denied", async () => {
 it("cancels a delayed mouse-only probe on Escape without sending an entry packet", async () => {
   const pending = Promise.withResolvers();
   handshake = vi.fn().mockResolvedValueOnce(null).mockReturnValueOnce(pending.promise);
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   expect(calls("mouse_send")).toHaveLength(2);
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
@@ -511,7 +511,7 @@ it("cancels a delayed mouse-only probe on Escape without sending an entry packet
 it("negotiates mouse-only capture and streaming on a minimized Mac", async () => {
   const stream = minimizedMac();
   handshake = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("pointer-token");
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   expect(calls("mouse_position").find(a => a.mode === "capture")).toMatchObject({keyboard:false});
   expect(calls("mouse_stream")[0].route.keyboard).toBe(false);
@@ -528,7 +528,7 @@ it("keeps keyboard local in mouse-only mode", async () => {
   expect(calls("mouse_send").at(-1).packet.stroke).toBeUndefined();
 });
 it("forwards shortcuts, navigation and committed IME text only in control mode", async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   expect(calls("mouse_send")[0].keyboard).toBe(true);
   const input = view.get(".ime");
@@ -544,33 +544,33 @@ it("forwards shortcuts, navigation and committed IME text only in control mode",
   window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
   await tick(24);
   expect(view.find(".ime").exists()).toBe(false);
-  expect(view.findAll("input")[1].element.checked).toBe(false);
+  expect(view.get('[aria-label="键盘跟随鼠标跨屏"]').element.checked).toBe(false);
 });
 it("passes keyboard permission only on explicit opt-in",async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await click("允许对方");
   expect(calls("mouse_allow")).toEqual([{link:peers[0].link,keyboard:true}]);
 });
 it("revokes clipboard sync when selecting a different peer",async () => {
   expect(calls("clip_start")).toEqual([]);
-  await view.get("input").setValue(true);
+  await view.get('[aria-label="双向同步文字剪贴板"]').setValue(true);
   await flushPromises();
   expect(calls("clip_start")).toEqual([{link:peers[0].link}]);
   await click("second");
   await tick(1000);
   expect(calls("clip_lease")).toEqual([{stop:false},{stop:true}]);
-  expect(view.get("input").element.checked).toBe(false);
+  expect(view.get('[aria-label="双向同步文字剪贴板"]').element.checked).toBe(false);
 });
 it("shows clipboard failure and disables sync on worker exit",async () => {
   allowed = false;
-  await view.get("input").setValue(true);
+  await view.get('[aria-label="双向同步文字剪贴板"]').setValue(true);
   await flushPromises();
   expect(view.get("[role=alert]").text()).toContain("剪贴板同步已停止");
-  expect(view.get("input").element.checked).toBe(false);
+  expect(view.get('[aria-label="双向同步文字剪贴板"]').element.checked).toBe(false);
 });
 
 it("handles focus falling back to the page but never forwards another field's keys", async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   const event = key => new KeyboardEvent("keydown", {key,bubbles:true,cancelable:true});
   const field = document.createElement("input");
@@ -589,7 +589,7 @@ it("handles focus falling back to the page but never forwards another field's ke
 });
 
 it("supports text inserted without a printable keydown", async () => {
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   const input = view.get(".ime").element;
   input.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertText",data:"字",cancelable:true}));
@@ -613,7 +613,7 @@ it.each([["windows",false],["linux",true]])("forwards %s pinch without local zoo
   invoke.mockResolvedValueOnce(platform);
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  if (keyboard) await view.findAll("input")[1].setValue(true);
+  if (keyboard) await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   const local = new WheelEvent("wheel",{cancelable:true,bubbles:true,ctrlKey:true,deltaY:50});
   view.element.dispatchEvent(local);
   expect(local.defaultPrevented).toBe(false);
@@ -734,7 +734,7 @@ it.each([true,false])("Windows touchpad swipes follow the negotiated keyboard gr
   invoke.mockResolvedValueOnce("windows");
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   const normal = invoke.getMockImplementation();
   const swipe = {kind:"swipe",action:"spaceRight"};
   invoke.mockImplementation((cmd, args) => {
@@ -764,7 +764,7 @@ it("drops a late Windows touchpad subscription on Escape without sending a swipe
   invoke.mockResolvedValueOnce("windows");
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   const pending = Promise.withResolvers();
   const normal = invoke.getMockImplementation();
   invoke.mockImplementation((cmd,args) => args?.mode === "touchpad" ? pending.promise : normal(cmd,args));
@@ -783,7 +783,7 @@ it("forwards Windows Ctrl chords reported as Process but never sends IME preedit
   invoke.mockResolvedValueOnce("windows");
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   const input = view.get(".ime").element;
   const press = options => input.dispatchEvent(new KeyboardEvent("keydown",{key:"Process",keyCode:229,code:"KeyC",...options}));
@@ -915,7 +915,7 @@ it.each([true, false])("uses native edge pacing and one panel while inactive (mi
 // pointer/stream.rs. No per-frame input should pass through a minimized webview.
 it("hands the acknowledged session to one native stream and returns silently", async () => {
   const stream = minimizedMac();
-  await view.findAll("input")[1].setValue(true);
+  await view.get('[aria-label="键盘跟随鼠标跨屏"]').setValue(true);
   await enter();
   expect(view.find(".capture").exists()).toBe(false);
   expect(view.text()).toContain("正在控制 first");

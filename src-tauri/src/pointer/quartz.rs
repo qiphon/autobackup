@@ -1,6 +1,8 @@
 // AppKit handles gestures on the main thread. The panel's mouse tap runs
 // independently so a busy or background WebView cannot stall cursor motion.
-use super::gesture::{Gesture, Phase, Swipe};
+#[cfg(test)]
+use super::gesture::Swipe;
+use super::gesture::{Gesture, Phase};
 use super::mac_swipe::{Swipes, phase};
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType, NSTouchPhase};
 use objc2_core_foundation::{
@@ -10,7 +12,7 @@ use objc2_core_graphics::{
     CGEvent, CGEventField as Field, CGEventTapCallBack, CGEventTapLocation as Location,
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
+use std::{ffi::c_void, ptr::NonNull};
 
 // WindowServer gesture fields are undocumented. Restrict decoding and
 // synthesis to known values, and never forward raw event data across the LAN.
@@ -174,85 +176,6 @@ impl Drop for Tap {
     }
 }
 
-// The edge window is a separate WebKit surface. Forward completed swipes
-// here, leaving scrolling and other webview events to the window.
-struct Edge {
-    owner: usize,
-    taps: Vec<Tap>,
-    swipes: Swipes,
-    send: Box<dyn Fn(Swipe)>,
-}
-
-thread_local! {
-    static EDGE: RefCell<Option<Edge>> = const { RefCell::new(None) };
-}
-
-pub(super) fn start_edge(owner: usize, send: impl Fn(Swipe) + 'static) {
-    let taps = Tap::install();
-    EDGE.set(Some(Edge {
-        owner,
-        taps,
-        swipes: Swipes::default(),
-        send: Box::new(send),
-    }));
-}
-
-pub(crate) fn stop_edge(owner: usize) {
-    EDGE.with_borrow_mut(|slot| {
-        slot.take_if(|edge| edge.owner == owner);
-    });
-}
-
-fn capture_edge(event: &CGEvent) -> bool {
-    let int = |field| CGEvent::integer_value_field(Some(event), field);
-    let control = dock_control(event);
-    let companion = (matches!(int(HID_KIND), 61 | 62) && int(Field(117)) == 23)
-        || (CGEvent::r#type(Some(event)).0 == 29 && int(Field(41)) == 33231);
-    let touch = plain_touch(event);
-    if !control && !companion && !touch {
-        return false;
-    }
-    EDGE.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return false;
-        };
-        let Some(edge) = slot.as_mut() else {
-            return false;
-        };
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return false;
-        };
-        // Compare identities only. Never dereference a saved window pointer.
-        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-        if !app
-            .keyWindow()
-            .is_some_and(|key| objc2::rc::Retained::as_ptr(&key) as usize == edge.owner)
-        {
-            return false;
-        }
-        let action = if control {
-            decode(event, &mut edge.swipes).and_then(Gesture::dock_action)
-        } else if touch {
-            let Some(ns) = NSEvent::eventWithCGEvent(event) else {
-                return false;
-            };
-            if ns.r#type() != NSEventType::Gesture || ns.allTouches().is_empty() {
-                return false;
-            }
-            match local(&ns, &mut edge.swipes) {
-                Some(Gesture::Swipe { action }) => Some(action),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(action) = action {
-            (edge.send)(action);
-        }
-        true
-    })
-}
-
 unsafe extern "C-unwind" fn filter(
     _: CGEventTapProxy,
     kind: CGEventType,
@@ -264,16 +187,6 @@ unsafe extern "C-unwind" fn filter(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         super::mac::restore_tap();
-        EDGE.with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut()
-                && let Some(edge) = slot.as_mut()
-            {
-                edge.swipes.reset();
-                for tap in &edge.taps {
-                    tap.enable();
-                }
-            }
-        });
         return event.as_ptr();
     }
     if kind == CGEventType::ScrollWheel {
@@ -285,7 +198,7 @@ unsafe extern "C-unwind" fn filter(
     if CGEvent::integer_value_field(Some(borrowed), Field::EventSourceUserData) == MARK {
         return event.as_ptr();
     }
-    if super::mac::capture_gesture(borrowed) || capture_edge(borrowed) {
+    if super::mac::capture_gesture(borrowed) {
         std::ptr::null_mut()
     } else {
         event.as_ptr()

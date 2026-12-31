@@ -1,22 +1,21 @@
 <script setup lang="ts">
-import { Keyboard, ShieldAlert } from "@lucide/vue";
-import { onMounted, onUnmounted, ref } from "vue";
+import { ShieldAlert } from "@lucide/vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "./diagnostics";
-import InputEdge from "./InputEdge.vue";
 import InputControl from "./InputControl.vue";
 
-const props = defineProps<{ peer: { name: string; link: string }; receivingMouse?: boolean }>();
-const emit = defineEmits<{ manageSwipes: [] }>();
+const props = defineProps<{ peer: { name: string; link: string }; platform: string }>();
 const link = props.peer.link;
-const platform = ref("");
 const scopes = { all: "键盘和鼠标", mouse: "仅鼠标", keyboard: "仅键盘", mouseSwipes: "鼠标和三指、四指手势" };
 const scope = ref<keyof typeof scopes>("all");
 const receiving = ref(false);
 const controlling = ref(false);
-const edge = ref(false);
 const pending = ref(false);
 const error = ref("");
-let disposed = false;
+const status = computed(() => pending.value ? "正在更新触控板授权" :
+  receiving.value ? "已授权远程触控板" : controlling.value ? "正在使用远程触控板" : "");
+defineExpose({ status });
+let grantRequest = 0;
 let heartbeat: ReturnType<typeof setTimeout> | undefined;
 
 function showError(reason: unknown) {
@@ -50,11 +49,12 @@ async function check() {
 }
 
 async function allow() {
+  const request = ++grantRequest;
   error.value = "";
   pending.value = true;
   try {
     await invoke("input_allow", scope.value === "all" ? { link } : { link, scope: scope.value });
-    if (disposed) return await revoke();
+    if (request !== grantRequest) return await revoke();
     receiving.value = true;
     heartbeat = setTimeout(check, 1000);
   } catch (reason) { showError(reason); }
@@ -62,30 +62,28 @@ async function allow() {
 }
 
 function stop(message = "") {
-  edge.value = controlling.value = false;
+  controlling.value = false;
   error.value = message;
 }
 
 function escape(event: KeyboardEvent) {
-  if (receiving.value && event.key === "Escape") {
-    event.preventDefault();
-    void revoke();
-  }
+  if (event.key !== "Escape" || !status.value) return;
+  event.preventDefault();
+  onExit();
 }
 
 function onExit() {
+  // A pending grant may complete after Escape, disconnect or a peer change.
+  grantRequest++;
   if (receiving.value) void revoke();
   stop();
 }
 
-onMounted(async () => {
+onMounted(() => {
   window.addEventListener("keydown", escape);
   window.addEventListener("autobackup-exit", onExit);
-  try { platform.value = await invoke<string>("screen_platform"); }
-  catch { showError("无法确定本机是否支持接收控制。"); }
 });
 onUnmounted(() => {
-  disposed = true;
   window.removeEventListener("keydown", escape);
   window.removeEventListener("autobackup-exit", onExit);
   onExit();
@@ -93,24 +91,17 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="input-panel" aria-label="键盘和鼠标">
-    <h3><Keyboard :size="18" aria-hidden="true" />键盘和鼠标 · {{ peer.name }}</h3>
-    <div v-if="receivingMouse" class="controls">
-      <small>「键鼠共享」正在接收此设备的鼠标。请在该共享中设置触控板手势。</small>
-      <button type="button" @click="emit('manageSwipes')">管理跨屏手势</button>
-    </div>
+  <div class="input-panel" role="group" aria-label="触控板遥控">
     <div v-if="receiving" class="error" role="status">
       <ShieldAlert :size="18" aria-hidden="true" />
       <strong>已允许 {{ peer.name }} 控制本机 · {{ scopes[scope] }} · 按 Esc 停止</strong>
       <button type="button" @click="revoke">停止授权</button>
     </div>
-    <InputEdge v-else-if="edge" :mac="platform === 'macos'" :peer="peer" @stop="stop" />
     <InputControl v-else-if="controlling" :peer="peer" @stop="stop" />
     <template v-else>
-      <small>控制前，请在对方设备选择本机并授权。请仅在可信网络上允许可信设备操作本机的鼠标和键盘。</small>
+      <small>遥控 {{ peer.name }} 前，请对方在「远程触控板」中授权。只向可信设备开放，离开互传页面后授权结束。</small>
       <div class="controls">
         <button type="button" :disabled="pending" @click="error = ''; controlling = true">控制对方</button>
-        <button v-if="['windows', 'macos', 'linux'].includes(platform)" type="button" :disabled="pending" @click="error = ''; edge = true">桌面穿屏</button>
       </div>
       <div v-if="platform && platform !== 'ios'" class="controls">
         <label>本机授权
@@ -123,16 +114,16 @@ onUnmounted(() => {
         <button type="button" :disabled="pending" @click="allow">允许对方控制本机</button>
         <button v-if="platform === 'android'" type="button" @click="invoke('input_settings').catch(showError)">无障碍设置</button>
       </div>
-      <small v-if="platform === 'windows'">使用「桌面穿屏」时，选择「鼠标和三指、四指手势」可切换虚拟桌面、打开任务视图和显示桌面，不允许键盘输入。「键盘和鼠标」也支持三指和四指手势。</small>
+      <small v-if="platform === 'windows'">「鼠标和三指、四指手势」允许切换桌面和打开任务视图，不允许键盘输入。</small>
       <small v-if="platform === 'android'">接收控制需开启「AutoBackup 局域网键鼠」无障碍服务，用于模拟触摸和编辑当前输入框。授权期间可点屏幕顶部的「停止键鼠控制」。</small>
       <small v-if="platform === 'ios'">iOS 仅支持控制其他设备。</small>
     </template>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-  </section>
+  </div>
 </template>
 
 <style scoped>
 .input-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-h3, .controls, .error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.controls, .error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 strong { margin-right: auto; }
 </style>

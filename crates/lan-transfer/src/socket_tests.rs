@@ -799,6 +799,25 @@ async fn approve_auto(
 }
 
 #[test]
+fn crossing_options_are_sender_only_and_legacy_settings_round_trip() {
+    use sharing::trust::InputPreference;
+    for saved in [
+        serde_json::json!({"mode":"send","keyboard":true,"clipboard":false}),
+        serde_json::json!({"mode":"send","keyboard":true,"clipboard":true,
+            "hold":"ctrl","swap":true,"reverse":true}),
+    ] {
+        let input: InputPreference = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), saved);
+    }
+    for invalid in [
+        serde_json::json!({"mode":"send","keyboard":false,"clipboard":false,"hold":"unknown"}),
+        serde_json::json!({"mode":"receive","keyboard":false,"clipboard":false,"swap":true}),
+    ] {
+        assert!(serde_json::from_value::<InputPreference>(invalid).is_err());
+    }
+}
+
+#[test]
 fn swipe_consent_is_explicit_and_limited_to_mouse_receivers() {
     use sharing::trust::InputPreference;
     let legacy = serde_json::json!({"mode":"receive","keyboard":true,"clipboard":false});

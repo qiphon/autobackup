@@ -3,8 +3,10 @@ import { invoke } from "./diagnostics";
 
 // Only links authenticated by a saved local pairing appear here. A null
 // value is a trusted device without a remembered input grant.
+export const modifierBits = {shift:1, ctrl:2, alt:4, meta:8};
+export type HoldKey = keyof typeof modifierBits;
 export type InputPreference =
-  | {mode:"send"; keyboard:boolean; clipboard:boolean}
+  | {mode:"send"; keyboard:boolean; clipboard:boolean; hold?:HoldKey; swap?:true; reverse?:true}
   | {mode:"receive"; keyboard:boolean; clipboard:boolean; swipes?:true}
   | {mode:"typing"; clipboard:boolean}
   | {mode:"clipboard"};
@@ -20,7 +22,7 @@ function changeClipWorker(change: () => Promise<void>) {
 }
 
 export function useSharedInput(selected: Ref<string>, platform: Ref<string>, stop: (msg:string)=>void,
-  canRestoreClips: () => boolean, onStroke?: () => void) {
+  canRestoreClips: () => boolean, onStroke?: () => void, swapKeys = () => false) {
   const keyboard = ref(false);
   const swipes = ref(false);
   // Persist the user's choice independently of the worker's current health.
@@ -29,7 +31,7 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
   const clipError = ref("");
   let timer: ReturnType<typeof setTimeout>;
   let generation = 0;
-  const strokes: { key: string; primary: boolean; shift: boolean; alt: boolean; ctrl: boolean; physical: boolean }[] = [];
+  const strokes: { key: string; primary: boolean; meta?: boolean; shift: boolean; alt: boolean; ctrl: boolean; physical: boolean }[] = [];
   function releaseClips() {
     changeClipWorker(async () => {
       await invoke("clip_lease", {stop:true}).catch(() => {});
@@ -103,8 +105,10 @@ export function useSharedInput(selected: Ref<string>, platform: Ref<string>, sto
     if (!keyboard.value) return;
     if (strokes.length >= 128) return stop("输入积压，已停止控制。");
     const mac = platform.value === "macos";
-    strokes.push({key, physical: !!e, primary: !!(mac ? e?.metaKey : e?.ctrlKey), ctrl: mac && !!e?.ctrlKey,
-      alt: !!e?.altKey, shift: !!e?.shiftKey});
+    const modifiers = e && swapKeys()
+      ? {primary:false, ctrl:e.metaKey, ...(e.ctrlKey ? {meta:true} : {})}
+      : {primary:!!(mac ? e?.metaKey : e?.ctrlKey), ctrl:mac && !!e?.ctrlKey};
+    strokes.push({key, physical: !!e, ...modifiers, alt: !!e?.altKey, shift: !!e?.shiftKey});
     onStroke?.();
   }
   function forwardKey(e: KeyboardEvent) {

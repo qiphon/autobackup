@@ -80,7 +80,7 @@ it("allows retry when local platform detection fails without re-pairing or grant
   expect(wrapper.get(panel).text()).toContain("重新检测");
   await wrapper.get(panel + " button").trigger("click");
   await flushPromises();
-  expect(wrapper.get(panel).text()).toContain("仅共享键盘");
+  expect(wrapper.get(panel).text()).toContain("仅键盘");
   expect(wrapper.get(panel).text()).toContain("开启跨屏");
   expect(invoke.mock.calls).toEqual([
     ["screen_platform"], ["screen_platform"], ["mouse_gesture_access", { request: false }],

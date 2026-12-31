@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import MacGestureAccess from "./MacGestureAccess.vue";
 import FeaturePanel from "./FeaturePanel.vue";
-import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard, Touchpad } from "@lucide/vue";
+import InlineDetails from "./InlineDetails.vue";
+import RemotePad from "./RemotePad.vue";
+import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard, Touchpad, SlidersHorizontal, LayoutGrid } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
 import { beginTrace, reasonFor, record, type Step } from "./operationLog";
 
 import { crossing, returnPoint, type Sample, type Display } from "./mouseEdge";
 
-import { useSharedInput, type InputPreference, type InputPreferences } from "./sharedInput";
+import { useSharedInput, modifierBits, type HoldKey, type InputPreference, type InputPreferences } from "./sharedInput";
 import WindowsAdmin from "./WindowsAdmin.vue";
 
 type Peer = { name: string; link: string };
-const props = withDefaults(defineProps<{ peers: Peer[]; activeLink?: string; visible?: boolean; keyboardRequest?: string | null; preferences?: InputPreferences }>(), {visible:true});
+const props = withDefaults(defineProps<{ peers: Peer[]; activeLink?: string; remoteLink?: string; visible?: boolean; keyboardRequest?: string | null; preferences?: InputPreferences }>(), {visible:true});
 const emit = defineEmits<{ pick: [link: string]; inputState:[status:string] }>();
 const panel = ref<HTMLElement>();
 const platform = ref("");
@@ -121,6 +123,15 @@ function cell(link:string) {
 }
 const mode = ref<"idle" | "receive" | "armed" | "checking" | "control" | "typing">("idle");
 const enterRequested = ref(false);
+const tool = ref<"cross" | "keys" | "pad">("cross");
+const pad = ref<InstanceType<typeof RemotePad>>();
+const padAvailable = computed(() => !!peer.value && selected.value === props.remoteLink);
+const hold = ref<HoldKey | "">("");
+const modifierNames = {shift:"Shift", ctrl:"Ctrl", alt:"Alt", meta:"⌘ / Win"};
+const reverse = ref(false);
+const swap = ref(false);
+const locked = ref(false);
+let overshoot = 0;
 const onlyKeys = ref(false);
 const connected = ref(false);
 const error = ref("");
@@ -172,8 +183,9 @@ function scroll(event: WheelEvent) {
     ? Math.max(-1, Math.min(1, delta / 40))
     : delta * (event.deltaMode === 1 ? 1 : 8);
   const limit = (n: number) => Math.max(-8, Math.min(8, n));
-  horizontal = limit(horizontal + lines(event.deltaX));
-  wheel = limit(wheel + lines(event.deltaY));
+  const direction = reverse.value ? -1 : 1;
+  horizontal = limit(horizontal + direction * lines(event.deltaX));
+  wheel = limit(wheel + direction * lines(event.deltaY));
 }
 
 let changes: number[] = [];
@@ -190,7 +202,7 @@ function canRestoreClips() {
 }
 
 const {keyboard, swipes, clips, clipStatus, clipError, strokes, setClips, reset, forwardKey, insertText, inputFallback, composed} =
-  useSharedInput(selected, platform, stop, canRestoreClips, () => flushKeys?.());
+  useSharedInput(selected, platform, stop, canRestoreClips, () => flushKeys?.(), () => mode.value === "control" && swap.value);
 
 const receiveSwipes = computed(() => platform.value === "windows" && mode.value === "receive" &&
   !onlyKeys.value && swipes.value);
@@ -218,12 +230,13 @@ const keyboardHint = "请在对方电脑上点「允许对方同时控制键盘�
 const keyboardRequested = computed(() => mode.value === "receive" && !keyboard.value &&
   !grantPending.value && props.keyboardRequest === selected.value);
 
-const inUse = computed(() => mode.value !== "idle" || clips.value);
-defineExpose({ panel, inUse, swipeReceiver });
+const inUse = computed(() => mode.value !== "idle" || clips.value || !!pad.value?.status);
+defineExpose({ panel, inUse });
 const summary = computed(() => {
   if (!inUse.value) return "";
   const parts = [];
-  if (grantPending.value) parts.push("正在确认授权");
+  if (pad.value?.status) parts.push(pad.value.status);
+  else if (grantPending.value) parts.push("正在确认授权");
   else if (keyboardRequested.value) parts.push("请求键盘授权");
   else if (mode.value === "receive") parts.push(onlyKeys.value ? "接收键盘" : keyboard.value ? "接收键鼠" : "接收鼠标");
   else if (mode.value !== "idle") parts.push(mode.value === "typing" ? "共享键盘" : "跨屏已开启");
@@ -246,7 +259,10 @@ function preference(): InputPreference | null {
   if (mode.value === "receive" && onlyKeys.value) return {mode:"typing", clipboard};
   if (mode.value === "receive")
     return {mode:"receive", keyboard:keyboard.value, clipboard, ...(receiveSwipes.value ? {swipes:true} : {})};
-  if (mode.value !== "idle" && mode.value !== "typing") return {mode:"send", keyboard:keyboard.value, clipboard};
+  if (mode.value !== "idle" && mode.value !== "typing") return {
+    mode:"send", keyboard:keyboard.value, clipboard, ...(hold.value ? {hold:hold.value} : {}),
+    ...(reverse.value ? {reverse:true} : {}), ...(swap.value ? {swap:true} : {}),
+  };
   return clipboard ? {mode:"clipboard"} : null;
 }
 function remember(enabled: boolean, link = selected.value) {
@@ -333,7 +349,12 @@ watch([selected, trusted, () => props.preferences], ([link, allowed], [previous]
   if (saved.mode === "receive" || saved.mode === "send") keyboard.value = saved.keyboard;
   swipes.value = platform.value === "windows" && saved.mode === "receive" && saved.swipes === true;
   if (saved.mode === "receive" || saved.mode === "typing") void allow(saved.mode === "typing");
-  else if (saved.mode === "send") arm();
+  else if (saved.mode === "send") {
+    hold.value = saved.hold ?? "";
+    reverse.value = !!saved.reverse;
+    swap.value = !!saved.swap;
+    arm();
+  }
   if (saved.mode === "clipboard" || saved.clipboard) setClips(true);
 }, {flush:"post"});
 
@@ -348,6 +369,8 @@ let padSession: number | undefined;
 type Swipe = {kind:"swipe"; action:"nextApp" | "previousApp" | "spaceLeft" | "spaceRight" | "overview" | "desktop"};
 type ControlSample = Sample & {
   background?: boolean;
+  edgeModifiers?: number;
+  locked?: boolean;
   session?: number;
   gestureTap?: boolean;
   capturedSwipe?: keyof typeof swipeLabels;
@@ -358,6 +381,7 @@ function releaseInput(session: number) {
   void invoke("mouse_position", { mode:"release", target:null, session }).catch(() => {});
 }
 function endCapture() {
+  locked.value = false;
   if (padSession !== undefined) releaseInput(padSession);
   padSession = undefined;
   if (nativeSession !== undefined) releaseInput(nativeSession);
@@ -409,6 +433,8 @@ function endTyping() {
   if (mode.value === "typing") stop("", canResume.value);
 }
 function escape(event: KeyboardEvent) {
+  // RemotePad owns Escape during temporary control, even with clipboard sync.
+  if (pad.value?.status) return;
   if (!props.visible && mode.value !== "control" && mode.value !== "checking" && !enterRequested.value) return;
   if (event.key === "Escape" && (mode.value !== "idle" || clips.value)) {
     event.preventDefault();
@@ -418,7 +444,17 @@ function escape(event: KeyboardEvent) {
   }
 }
 function captureKey(event: KeyboardEvent) {
-  if (mode.value !== "control" || background.value || !keyboardActive.value || document.hidden) return;
+  if (mode.value !== "control" || background.value || document.hidden) return;
+  if (event.code === "ScrollLock" || event.code === "F14") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) {
+      locked.value = !locked.value;
+      overshoot = 0;
+    }
+    return;
+  }
+  if (!keyboardActive.value) return;
   // A click or webview activation can leave focus on the document. Never
   // forward keys from other fields, dialogs or the local settings page.
   const target = event.target;
@@ -589,13 +625,14 @@ function arm() {
   error.value = "";
   let ready = false;
   let source: Display;
-  let overshoot = 0;
+  overshoot = 0;
   let lastSent = 0;
   let focusChecks = 0;
   let x = 0, y = 0, challenge = "";
   const position = (mode: string, target?: number[], delay?: number) =>
     invoke<ControlSample>("mouse_position", { mode, target: target ?? null,
       ...(delay ? { delay } : {}),
+      ...(mode === "edge" && hold.value ? {checkModifiers:true} : {}),
       ...(mode === "capture" || mode === "touchpad" ? { keyboard: keyboardActive.value } : {}),
       ...(nativeSession !== undefined ? { session: nativeSession } : {}),
       ...(mode === "move" && padSession !== undefined ? {session:padSession} : {}) });
@@ -628,6 +665,7 @@ function arm() {
     while (generation === id && nativeSession === session) {
       const current = await position("renew");
       if (current.session !== session || nativeSession !== session || generation !== id) return;
+      if (current.locked !== undefined) locked.value = current.locked;
       if (current.gestureTap !== undefined) gestureTapUnavailable.value = !current.gestureTap;
       capturedSwipe.value = current.capturedSwipe;
       swipeDelivered.value = current.swipeDelivered === true;
@@ -661,7 +699,8 @@ function arm() {
         // A shared local monitor seam is not an exposed edge. Use the same
         // serialized handshake for explicit entry without faking a crossing.
         const direct = enterRequested.value;
-        if (direct || (ready && edge?.hit)) {
+        const held = !hold.value || !!((sample.edgeModifiers ?? 0) & modifierBits[hold.value]);
+        if (direct || (ready && edge?.hit && held)) {
           edgeAttempt = !direct;
           crossingTrace = beginTrace("cross_screen", direct ? "direct" : "edge");
           source = edge?.display ?? sample.displays[0];
@@ -730,7 +769,8 @@ function arm() {
             const session = nativeSession;
             stage = "backgroundInput";
             const stream = invoke<boolean>("mouse_stream", {
-              session, link, challenge, route:{display:source, vertical, forward, x, y, keyboard:keyboardActive.value},
+              session, link, challenge, route:{display:source, vertical, forward, x, y, keyboard:keyboardActive.value,
+                ...(reverse.value ? {reverse:true} : {}), ...(swap.value ? {swap:true} : {})},
             });
             void renewPanel(session).catch(error => {
               if (nativeSession === session) fail(id, error);
@@ -760,7 +800,7 @@ function arm() {
         const outward = (vertical ? delta.y : delta.x) * (forward ? -1 : 1);
         // Only count motion beyond the edge. Keep ordinary drags remote,
         // but release the button on a deliberate long pull back.
-        if (!atExit || changes.length || outward < 0) overshoot = 0;
+        if (locked.value || !atExit || changes.length || outward < 0) overshoot = 0;
         else overshoot += Math.max(0, outward - remaining);
         const back = overshoot >= (buttons ? 64 : 6) * source[4];
         if (back) strokes.length = 0;
@@ -831,6 +871,8 @@ watch(() => props.activeLink, link => {
   selected.value = link;
 });
 watch(selected, (link, previous) => {
+  hold.value = "";
+  reverse.value = swap.value = false;
   if (link && link !== props.activeLink && props.peers.some(p => p.link === previous)) {
     emit("pick", link);
   }
@@ -862,37 +904,30 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <FeaturePanel v-if="platformError || ['macos','windows','linux'].includes(platform)" name="lan-input"
-    label="键鼠共享" :icon="Keyboard" :pinned="!!platformError || mode !== 'idle' || clips || !!error || !!clipError"
-    hint="多设备布局、跨屏控制与剪贴板">
+  <FeaturePanel v-if="platformError || canResume || (platform && padAvailable)" name="lan-input"
+    label="键鼠共享" :icon="Keyboard" :pinned="platformError || inUse || !!error || !!clipError"
+    :hint="canResume ? '跨屏、键盘、触控板与剪贴板' : '远程触控板'">
     <section v-if="platformError" ref="panel" tabindex="-1" aria-label="键鼠共享" data-lan-section="键鼠共享">
       <small role="status">暂时无法识别本机系统，请重试。</small>
       <button type="button" @click="detectPlatform">重新检测</button>
     </section>
     <section v-else ref="panel" tabindex="-1"
       aria-label="键鼠共享" data-lan-section="键鼠共享">
-      <h3>当前设备 <span class="current">{{ peer?.name }}</span></h3>
-      <WindowsAdmin v-if="platform === 'windows'" />
-      <div class="setting">
-        <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
-          <input type="checkbox" :checked="clips" :disabled="!peer" @change="changeClipboard" />
-        </label>
-        <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
+      <label v-if="peers.length > 1 && mode === 'idle' && !pad?.status" class="device-picker">当前设备
+        <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
+      </label>
+      <h3 v-else>当前设备 <span class="current">{{ peer?.name }}</span></h3>
+      <div v-if="canResume && mode === 'idle' && !pad?.status" class="tools" role="group" aria-label="共享方式">
+        <button type="button" :aria-pressed="tool === 'cross'" @click="tool = 'cross'"><MousePointer2 :size="16"/>鼠标跨屏</button>
+        <button type="button" :aria-pressed="tool === 'keys'" @click="tool = 'keys'"><Keyboard :size="16"/>仅键盘</button>
+        <button type="button" :aria-pressed="tool === 'pad'" @click="tool = 'pad'"><Touchpad :size="16"/>远程触控板</button>
       </div>
-      <p v-if="clipError" role="alert">{{ clipError }}</p>
-      <small v-if="trusted && !inUse && !sessionOnly.has(selected)">开启后将在此设备自动配对时恢复。可随时关闭自动恢复。</small>
-      <div v-if="trusted && (remembered || (inUse && mode !== 'typing'))" class="setting">
-        <label class="sharing-option">重启或升级后恢复当前共享
-          <input type="checkbox" :checked="remembered" @change="setRestore(!remembered)" />
-        </label>
-        <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。停止键鼠共享会保留已记住的剪贴板同步。</small>
-      </div>
-      <small v-if="canResume && !trusted && inUse && mode !== 'typing'">
-        如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
-      </small>
-      <p v-if="preferenceError" role="alert">{{ preferenceError }}</p>
-      <MacGestureAccess v-if="platform === 'macos' && (mode === 'idle' || mode === 'armed')" />
-      <template v-if="mode === 'idle'">
+      <MacGestureAccess v-if="platform === 'macos' && ((mode === 'idle' && tool === 'cross') || mode === 'armed')" />
+      <template v-if="mode === 'idle' && (!canResume || tool === 'pad')">
+        <RemotePad v-if="padAvailable && peer" ref="pad" :key="peer.link" :peer="peer" :platform="platform" />
+        <small v-else role="status">连接恢复后可重新开启远程触控板。</small>
+      </template>
+      <template v-else-if="mode === 'idle' && tool === 'keys'">
         <div class="directions">
           <div>
             <strong>本机 <ArrowRight :size="16"/> <span>{{ peer?.name }}</span></strong>
@@ -905,26 +940,12 @@ onUnmounted(() => {
             <button type="button" :disabled="!peer" @click="startSharing('typing')">仅允许键盘输入</button>
           </div>
         </div>
-        <h3><MousePointer2 :size="18"/>鼠标跨屏</h3>
-        <div class="layout">
-          <header><strong>多设备布局</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
-          <div class="scroll">
-            <div class="board" :style="{ '--n': columns }">
-              <div class="local" :class="side" :style="{gridColumn:radius+1,gridRow:radius+1}"><Laptop :size="24"/>本机</div>
-              <button v-for="p in peers" :key="p.link" class="device" :title="p.name"
-                :aria-pressed="selected === p.link" :style="cell(p.link)" @click="selected = p.link"
-                @pointerdown="begin($event,p.link)" @pointermove="track($event)" @pointerup="track($event,true)"
-                @lostpointercapture="drag = undefined" @keydown="nudge($event,p.link)"><span>{{ p.name }}</span></button>
-            </div>
-          </div>
-          <small>拖动设备或用方向键排列，重叠时交换位置。选中设备后开启跨屏。</small>
-        </div>
-        <label>已配对设备
-          <select v-model="selected"><option v-for="p in peers" :key="p.link" :value="p.link">{{ p.name }}</option></select>
-        </label>
+      </template>
+      <template v-else-if="mode === 'idle'">
+        <small>先在被控电脑上允许控制，再在控制端选择对方屏幕的位置并开启跨屏。仅向可信设备授权。</small>
         <div class="setting">
-          <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" v-model="keyboard" /></label>
-          <small>双方开启后可输入文字、使用快捷键和触控板手势。被控端先允许控制，控制端再开启跨屏，移入对方屏幕后点击输入位置。按 Esc 退出。</small>
+          <label class="sharing-option"><Keyboard :size="17"/>键盘跟随鼠标跨屏<input type="checkbox" aria-label="键盘跟随鼠标跨屏" v-model="keyboard" /></label>
+          <small>两端都打开后，移到对方屏幕即可输入文字和使用快捷键。按 Esc 停止。</small>
           <small v-if="platform === 'macos'">{{ macSwipeHint }}</small>
         </div>
         <div v-if="platform === 'windows'" class="setting">
@@ -933,16 +954,45 @@ onUnmounted(() => {
           <small v-if="keyboard">键鼠授权已包含三指和四指手势，对方仅共享鼠标时也能使用。</small>
           <small v-else>对方仅共享鼠标时也能使用。{{ swipeHint }}</small>
         </div>
-        <small>允许后，对方可以移动鼠标、点击、滚动和使用触控板手势。仅授权可信设备。</small>
-        <button :disabled="!peer" @click="startSharing('receive')">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
         <div class="row">
           <select :value="side" @change="place(($event.target as HTMLSelectElement).value)" aria-label="对方屏幕位置">
             <option value="left">对方在左侧</option><option value="right">对方在右侧</option>
             <option value="top">对方在上方</option><option value="bottom">对方在下方</option>
           </select>
-          <button :disabled="!peer" @click="startSharing('send')">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
+          <button type="button" class="primary" :disabled="!peer" @click="startSharing('send')">开启跨屏{{ keyboard ? "（鼠标和键盘）" : "（仅鼠标）" }}</button>
         </div>
-        <small>请先在对方电脑上允许控制。macOS 需要辅助功能权限，Linux 需要 X11。</small>
+        <button type="button" :disabled="!peer" @click="startSharing('receive')">允许对方控制本机鼠标{{ keyboard ? "和键盘" : "" }}</button>
+        <InlineDetails class="extra">
+          <template #title><LayoutGrid :size="16"/>多设备布局</template>
+          <div class="layout">
+            <header><strong>排列屏幕</strong><button @click="arrange(true)"><RotateCcw :size="14"/>重新排列</button></header>
+            <div class="scroll">
+              <div class="board" :style="{ '--n': columns }">
+                <div class="local" :class="side" :style="{gridColumn:radius+1,gridRow:radius+1}"><Laptop :size="24"/>本机</div>
+                <button v-for="p in peers" :key="p.link" class="device" :title="p.name"
+                  :aria-pressed="selected === p.link" :style="cell(p.link)" @click="selected = p.link"
+                  @pointerdown="begin($event,p.link)" @pointermove="track($event)" @pointerup="track($event,true)"
+                  @lostpointercapture="drag = undefined" @keydown="nudge($event,p.link)"><span>{{ p.name }}</span></button>
+              </div>
+            </div>
+            <small>拖动设备或用方向键排列，重叠时交换位置。选中设备后开启跨屏。</small>
+          </div>
+        </InlineDetails>
+        <InlineDetails class="extra">
+          <template #title><SlidersHorizontal :size="16"/>跨屏设置</template>
+          <div class="setting">
+            <label class="device-picker">触边时按住
+              <select v-model="hold" aria-label="跨屏修饰键">
+                <option value="">无需按键</option>
+                <option v-for="(name, key) in modifierNames" :key="key" :value="key">{{ name }}</option>
+              </select>
+            </label>
+            <label class="sharing-option">反向滚动<input v-model="reverse" type="checkbox" aria-label="跨屏反向滚动" /></label>
+            <label class="sharing-option">对调 Ctrl 和 ⌘ / Win<input v-model="swap" type="checkbox" aria-label="跨屏对调 Ctrl 和 Meta" /></label>
+            <small>进入对方屏幕后，按 Scroll Lock 或 F14 锁定或解锁指针。按 Esc 随时退出。</small>
+            <small v-if="platform === 'linux'">Linux 跨屏需要 X11。</small>
+          </div>
+        </InlineDetails>
       </template>
       <div v-else-if="mode === 'typing'" class="typing">
         <strong role="status">{{ connected ? '键盘已连接至 ' : '正在连接 ' }}{{ peer?.name }}</strong>
@@ -955,7 +1005,7 @@ onUnmounted(() => {
       </div>
       <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
       <template v-else-if="mode === 'control' && background">
-        <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · 移回{{ opposite[side] }}边缘返回</p>
+        <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · {{ locked ? "指针已锁定，按 Scroll Lock 或 F14 解锁" : "移回" + opposite[side] + "边缘返回" }}</p>
         <small v-if="keyboardDeferred" role="status">{{ keyboardHint }}</small>
         <small v-if="capturedSwipe" role="status">Mac 已识别{{ swipeLabels[capturedSwipe] }}，{{ swipeDelivered ? "对方已收到手势数据" : "正在等待对方确认" }}。<template v-if="!keyboardActive">若 Windows 未响应，请在 Windows「局域网互传 → 键鼠共享」中打开「允许三指和四指手势」。</template></small>
         <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请检查 Mac「隐私与安全性」中的「辅助功能」和「输入监控」，退出并重新打开 AutoBackup。</small>
@@ -968,7 +1018,7 @@ onUnmounted(() => {
           <textarea v-if="keyboardActive" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
             autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
           <div>
-            正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · " + clipStatus : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+            正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · " + clipStatus : "" }} · {{ locked ? "指针已锁定，按 Scroll Lock 或 F14 解锁" : "移回" + opposite[side] + "边缘返回" }}，按 Esc 停止
             <p v-if="keyboardDeferred">{{ keyboardHint }}</p>
           </div>
         </div>
@@ -982,7 +1032,7 @@ onUnmounted(() => {
         <p v-else role="status">
           <template v-if="enterRequested">正在连接 {{ peer?.name }}…</template>
           <template v-else-if="error">跨屏仍在待命。移开鼠标，再触碰{{ names[side] }}侧外边缘重试。</template>
-          <template v-else>跨屏待命。移到本机屏幕{{ names[side] }}侧外边缘时，将验证 {{ peer?.name }} 的控制授权。</template>
+          <template v-else>跨屏待命。{{ hold ? "按住 " + modifierNames[hold] + "，" : "" }}移到本机屏幕{{ names[side] }}侧外边缘时，将验证 {{ peer?.name }} 的控制授权。</template>
         </p>
         <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
           <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
@@ -1010,6 +1060,27 @@ onUnmounted(() => {
         <button @click="stopByUser">停止共享鼠标（Esc）</button>
       </template>
       <p v-if="error" ref="errorNotice" role="alert">{{ error }}</p>
+      <template v-if="canResume">
+        <div class="setting">
+          <label class="sharing-option"><Clipboard :size="17"/>双向同步文字剪贴板
+            <input type="checkbox" aria-label="双向同步文字剪贴板" :checked="clips" :disabled="!peer" @change="changeClipboard" />
+          </label>
+          <small>双方开启后，新复制的文字（最多 64 KiB，包括密码）会覆盖对方剪贴板。仅与可信设备共享。</small>
+        </div>
+        <p v-if="clipError" role="alert">{{ clipError }}</p>
+        <small v-if="trusted && !inUse && !sessionOnly.has(selected)">自动配对后可恢复跨屏和剪贴板同步，可随时关闭自动恢复。</small>
+        <div v-if="trusted && (remembered || clips || (mode !== 'idle' && mode !== 'typing'))" class="setting">
+          <label class="sharing-option">重启或升级后恢复当前共享
+            <input type="checkbox" :checked="remembered" @change="setRestore(!remembered)" />
+          </label>
+          <small>仅在 {{ peer?.name }} 通过自动配对后恢复当前键鼠或剪贴板授权。停止跨屏会保留已记住的剪贴板同步。远程触控板每次需重新授权。</small>
+        </div>
+        <small v-if="!trusted && (clips || (mode !== 'idle' && mode !== 'typing'))">
+          如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
+        </small>
+        <p v-if="preferenceError" role="alert">{{ preferenceError }}</p>
+        <WindowsAdmin v-if="platform === 'windows'" />
+      </template>
     </section>
   </FeaturePanel>
 </template>
@@ -1021,7 +1092,15 @@ onUnmounted(() => {
 .sharing-option input:checked { background:var(--primary); }
 .sharing-option input:checked::before { transform:translateX(15px); }
 .sharing-option input:disabled { opacity:.55; }
-.current { margin-left:auto; color:var(--primary); font-size:14px; }
+.tools { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; background:var(--muted); padding:4px; border-radius:14px; }
+.tools button { flex-wrap:wrap; border:0; box-shadow:none; padding:7px 4px; gap:5px; font-size:13px; }
+.tools button[aria-pressed=false] { background:transparent; color:var(--muted-foreground); }
+.tools button[aria-pressed=true] { background:var(--card); color:var(--primary); box-shadow:0 1px 4px #0001; }
+.device-picker { display:flex; align-items:center; justify-content:space-between; gap:10px; font-weight:600; }
+.device-picker select { max-width:65%; min-width:0; }
+.extra { border-top:1px solid var(--border); }
+.extra + .extra { margin-top:-10px; }
+.current { min-width:0; overflow-wrap:anywhere; margin-left:auto; color:var(--primary); font-size:14px; }
 .directions { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr)); }
 .setting, .directions > div, .typing { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; background:var(--muted); border-radius:14px; padding:14px; }
 .typing { background:var(--accent); }
@@ -1030,7 +1109,7 @@ onUnmounted(() => {
 .directions strong span { min-width:0; color:var(--primary); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 h3 svg, label svg { color:var(--primary); }
 .ime { position:absolute; width:1px; height:1px; min-height:0; opacity:0; pointer-events:none; }
-section[tabindex] { display: grid; gap: 10px; min-width: 0; }
+section[tabindex] { display: grid; grid-template-columns:minmax(0,1fr); gap: 10px; min-width: 0; }
 .row, h3 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 1 1 120px; }
 small { color: var(--muted-foreground); }
@@ -1050,4 +1129,8 @@ header { display:flex; align-items:center; justify-content:space-between; }
 .device[aria-pressed=true] { border:2px solid #428afa; background:color-mix(in srgb,#428afa 16%,var(--background)); color:var(--foreground); }
 .device:active { cursor:grabbing; z-index:2; }
 .device span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (max-width: 480px) {
+  .tools button { flex-direction:column; font-size:12px; padding-inline:1px; }
+  .row > * { flex-basis:100%; }
+}
 </style>

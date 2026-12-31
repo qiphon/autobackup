@@ -29,8 +29,6 @@ mod lan_library;
 mod input;
 #[cfg(desktop)]
 mod input_desktop;
-#[cfg(desktop)]
-mod input_edge;
 mod known_devices;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod mac_folder;
@@ -268,12 +266,6 @@ pub fn run() {
             lan_sharing::lan_messages,
             lan_sharing::lan_send_message,
             lan_sharing::lan_sharing_clipboard,
-            #[cfg(desktop)]
-            input_edge::edge_open,
-            #[cfg(desktop)]
-            input_edge::edge_cross,
-            #[cfg(desktop)]
-            input_edge::edge_close,
             input::input_allow,
             input::input_status,
             input::input_revoke,

@@ -192,10 +192,10 @@ function handlePointer(e: PointerEvent) {
     <label>对方位置
       <select v-model="side" aria-label="对方位置">
         <option value="">触控板 · 相对移动</option>
-        <option value="left">左侧穿屏</option>
-        <option value="right">右侧穿屏</option>
-        <option value="top">上方穿屏</option>
-        <option value="bottom">下方穿屏</option>
+        <option value="left">对方区域在左侧</option>
+        <option value="right">对方区域在右侧</option>
+        <option value="top">对方区域在上方</option>
+        <option value="bottom">对方区域在下方</option>
       </select>
     </label>
     <small v-if="side">在下方从本机移入对方区域即可控制，移回即释放。点按画面直接定位。</small>

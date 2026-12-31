@@ -10,7 +10,6 @@ import { manualEndpoint, parsePairCode } from "./lanPairing";
 import BrowserFiles from "./BrowserFiles.vue";
 import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
-import LanInput from "./LanInput.vue";
 import MouseShare from "./MouseShare.vue";
 import type { InputPreferences } from "./sharedInput";
 import LanChat from "./LanChat.vue";
@@ -598,12 +597,11 @@ onUnmounted(() => clearInterval(timer));
       </FeaturePanel>
       <!-- Re-pairing can replace the session link between polls, clearing the
            chat selection even though there are still connected devices. -->
-      <LanInput v-if="peer && visible && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)"
-        :key="peer.link" :peer="peer" class="card" :receiving-mouse="inputSharing?.swipeReceiver === peer.link"
-        @manage-swipes="openInputSharing(peer.link)" />
       <MouseShare v-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
         :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
         :keyboard-request="snapshot.keyboard_request"
+        :remote-link="peer && visible && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)
+          ? peer.link : undefined"
         @input-state="emit('inputState', $event)" @pick="selectPeer" />
       <ScreenCast v-if="visible && snapshot.connections.length" :peers="snapshot.connections" />
       <FeaturePanel v-if="snapshot.clipboard !== null" name="lan-clipboard" data-lan-section="剪贴板"

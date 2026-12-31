@@ -12,8 +12,9 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
-    NSEventType as Kind, NSFloatingWindowLevel, NSPanel, NSScreen, NSTextInputClient, NSTextView,
-    NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
+    NSEventType as Kind, NSF14FunctionKey, NSFloatingWindowLevel, NSPanel, NSScreen,
+    NSScrollLockFunctionKey, NSTextInputClient, NSTextView, NSWindowCollectionBehavior as Behavior,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGError, CGWarpMouseCursorPosition,
@@ -35,6 +36,17 @@ struct State {
     overflow: Cell<bool>,
     events: RefCell<Events>,
     swipes: RefCell<super::mac_swipe::Swipes>,
+}
+
+fn return_lock_key(event: &NSEvent) -> bool {
+    // PC Scroll Lock typically arrives as the Mac F14 key (kVK_F14).
+    event.keyCode() == 107
+        || (event.modifierFlags().contains(Flags::Function)
+            && event.charactersIgnoringModifiers().is_some_and(|text| {
+                text.length() == 1
+                    && [NSF14FunctionKey, NSScrollLockFunctionKey]
+                        .contains(&u32::from(text.characterAtIndex(0)))
+            }))
 }
 
 define_class!(
@@ -77,6 +89,14 @@ define_class!(
                     Kind::MouseMoved | Kind::LeftMouseDragged | Kind::RightMouseDragged |
                     Kind::OtherMouseDragged => {
                         self.sample(true);
+                        return;
+                    }
+                    Kind::KeyDown | Kind::KeyUp if return_lock_key(event) => {
+                        if kind == Kind::KeyDown && !event.isARepeat()
+                            && let Some(output) = state.output.get()
+                        {
+                            output.toggle_return_lock();
+                        }
                         return;
                     }
                     Kind::KeyDown => {
@@ -192,6 +212,7 @@ impl State {
                 shift: physical && flags.contains(Flags::Shift),
                 alt: physical && flags.contains(Flags::Option),
                 ctrl: physical && flags.contains(Flags::Control),
+                meta: false,
             });
         };
         let marked = field.hasMarkedText();
@@ -529,7 +550,7 @@ impl Session {
 
 // Only the owner in the webview may renew the session. The native input
 // loop must never keep its own authorization alive after a crash or reload.
-pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool)> {
+pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool, bool)> {
     ACTIVE.with_borrow_mut(|slot| {
         let s = slot.as_mut().filter(|s| s.id == id)?;
         if s.renewed.elapsed() > super::LEASE {
@@ -542,11 +563,10 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool)> {
             return None;
         }
         let now = Instant::now();
-        if let Some(sampler) = &s.sampler
-            && !sampler.output.renew(now)
-        {
-            return None;
-        }
+        let locked = match &s.sampler {
+            Some(sampler) => sampler.output.renew(now)?,
+            None => false,
+        };
         s.renewed = now;
         let captured = s
             .last_swipe
@@ -557,7 +577,12 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool)> {
                 .is_some_and(|sampler| sampler.output.feed.confirmed(action, at))
         });
         let available = quartz::Tap::refresh(&mut s.taps);
-        Some((available, captured.map(|(action, _)| action), delivered))
+        Some((
+            available,
+            captured.map(|(action, _)| action),
+            delivered,
+            locked,
+        ))
     })
 }
 

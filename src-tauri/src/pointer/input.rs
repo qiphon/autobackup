@@ -10,6 +10,9 @@ pub(super) struct Stroke {
     pub(super) shift: bool,
     pub(super) alt: bool,
     pub(super) ctrl: bool,
+    // Explicit remapping must preserve Win/Command even on non-Mac peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) meta: bool,
 }
 
 fn named(s: &str) -> Option<Key> {
@@ -62,7 +65,7 @@ pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> InputResult<()> {
                 || ch.is_ascii_uppercase() && s.shift
                 || ch.is_ascii_digit() && !s.shift
                 || ch == ' ');
-        if !physical && !s.primary && !s.alt && !s.ctrl {
+        if !physical && !s.primary && !s.alt && !s.ctrl && !s.meta {
             return kb.text(&s.key);
         }
         if ch == ' ' {
@@ -75,7 +78,7 @@ pub(super) fn type_key(kb: &mut impl Keyboard, s: &Stroke) -> InputResult<()> {
     let mut held = Vec::new();
     let mut result = (|| {
         for (enabled, modifier) in [
-            (s.primary && mac, Key::Meta),
+            (s.meta || (s.primary && mac), Key::Meta),
             (s.ctrl || (s.primary && !mac), Key::Control),
             (s.alt, Key::Alt),
             (s.shift, Key::Shift),
@@ -153,6 +156,24 @@ mod tests {
         );
     }
     #[test]
+    fn explicit_meta_is_not_translated_to_control_on_windows() {
+        let mut kb = Device::default();
+        let stroke: Stroke = serde_json::from_str(
+            r#"{"key":"a","physical":true,"meta":true,"primary":false,"shift":false,"ctrl":false,"alt":false}"#,
+        )
+        .unwrap();
+        type_key(&mut kb, &stroke).unwrap();
+        assert_eq!(
+            kb.0,
+            [
+                (Key::Meta, Direction::Press),
+                (Key::Unicode('a'), Direction::Click),
+                (Key::Meta, Direction::Release),
+            ]
+        );
+    }
+
+    #[test]
     fn failed_shortcut_releases_all_modifiers() {
         let mut kb = Device::default();
         kb.2 = true;
@@ -162,6 +183,7 @@ mod tests {
             primary: true,
             shift: true,
             ctrl: false,
+            meta: false,
             alt: false,
         };
         assert!(type_key(&mut kb, &s).is_err());

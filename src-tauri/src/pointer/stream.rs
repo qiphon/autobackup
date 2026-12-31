@@ -214,6 +214,10 @@ pub struct Route {
     x: u16,
     y: u16,
     pub(super) keyboard: bool,
+    #[serde(default)]
+    reverse: bool,
+    #[serde(default)]
+    swap: bool,
 }
 
 #[derive(Default)]
@@ -255,6 +259,7 @@ impl Events {
 pub(super) struct Stream {
     route: Route,
     overshoot: f64,
+    pub(super) return_locked: bool,
     returning: bool,
     buttons: u8,
     changes: VecDeque<(u8, bool)>,
@@ -273,6 +278,7 @@ impl Stream {
         Ok(Self {
             route,
             overshoot: 0.,
+            return_locked: false,
             returning: false,
             buttons: 0,
             changes: VecDeque::new(),
@@ -285,6 +291,11 @@ impl Stream {
 
     pub fn drag_due(&self, elapsed: Duration) -> bool {
         self.buttons != 0 && elapsed >= Duration::from_millis(200)
+    }
+
+    pub fn toggle_return_lock(&mut self) {
+        self.return_locked = !self.return_locked;
+        self.overshoot = 0.;
     }
 
     // Match mouseEdge.ts on mixed-scale displays, including negative origins.
@@ -339,7 +350,7 @@ impl Stream {
         &mut self,
         dx: f64,
         dy: f64,
-        events: Events,
+        mut events: Events,
         elapsed: Duration,
     ) -> Result<Option<Packet>, String> {
         if self.changes.len() + events.changes.len() > 32
@@ -352,7 +363,21 @@ impl Stream {
             queue_gesture(&mut self.gestures, gesture);
         }
         if self.route.keyboard {
+            if self.route.swap {
+                for stroke in &mut events.strokes {
+                    if stroke.physical {
+                        // Explicit mapping overrides the automatic Command/Ctrl
+                        // translation performed by the receiving platform.
+                        (stroke.ctrl, stroke.meta, stroke.primary) =
+                            (stroke.primary, stroke.ctrl, false);
+                    }
+                }
+            }
             self.strokes.extend(events.strokes);
+        }
+        if self.route.reverse {
+            events.wheel = -events.wheel;
+            events.horizontal = -events.horizontal;
         }
         self.wheel = (self.wheel + events.wheel).clamp(-8., 8.);
         self.horizontal = (self.horizontal + events.horizontal).clamp(-8., 8.);
@@ -377,7 +402,8 @@ impl Stream {
         route.x = (f64::from(route.x) + dx * 65535. / w).round() as u16;
         route.y = (f64::from(route.y) + dy * 65535. / h).round() as u16;
         let axis = if route.vertical { route.y } else { route.x };
-        if axis != (if route.forward { 0 } else { u16::MAX })
+        if self.return_locked
+            || axis != (if route.forward { 0 } else { u16::MAX })
             || !self.changes.is_empty()
             || outward < 0.
         {
@@ -451,6 +477,8 @@ mod tests {
             x: 512,
             y: 30368,
             keyboard: true,
+            reverse: false,
+            swap: false,
         }
     }
 
@@ -460,8 +488,54 @@ mod tests {
             physical: true,
             primary: false,
             ctrl: false,
+            meta: false,
             alt: false,
             shift: false,
+        }
+    }
+
+    #[test]
+    fn crossing_options_reverse_both_scroll_axes_and_swap_only_physical_shortcuts() {
+        let mut stream = Stream::new(Route {
+            reverse: true,
+            swap: true,
+            ..route()
+        })
+        .unwrap();
+        let events = Events {
+            wheel: 1.25,
+            horizontal: -2.5,
+            precise: true,
+            strokes: vec![
+                Stroke {
+                    ctrl: true,
+                    ..stroke()
+                },
+                Stroke {
+                    primary: true,
+                    ..stroke()
+                },
+                Stroke {
+                    primary: true,
+                    physical: false,
+                    ..stroke()
+                },
+            ],
+            ..Events::default()
+        };
+        let first = stream.update(0., 0., events, PERIOD).unwrap().unwrap();
+        assert_eq!((first.horizontal, first.wheel), (2, -1));
+        assert_eq!(first.pixels, Some([100, -50]));
+        let first = first.stroke.unwrap();
+        assert!(first.meta && !first.primary && !first.ctrl);
+        for (ctrl, primary) in [(true, false), (false, true)] {
+            let next = stream
+                .update(0., 0., Events::default(), PERIOD)
+                .unwrap()
+                .unwrap()
+                .stroke
+                .unwrap();
+            assert_eq!((next.ctrl, next.primary, next.meta), (ctrl, primary, false));
         }
     }
 

@@ -58,7 +58,7 @@ it("keeps drafts and incoming badges separate and updates the keyboard destinati
   await view.findAll(".contact")[1].trigger("click");
   await flushPromises();
   expect(view.find(".badge").exists()).toBe(false);
-  expect(view.get(".current").text()).toBe("PC");
+  expect(view.get(".device-picker select").element.value).toBe("b");
   expect(view.get("#share-text").element.value).toBe("");
   expect(draft().element.value).toBe("");
   await view.findAll(".device")[0].trigger("click");
@@ -121,6 +121,7 @@ it("sends keyboard-only chords and IME in order, stopping when focus leaves the 
   invoke.mockImplementation(async cmd => cmd === "screen_platform" ? "macos" : "nonce");
   view = mount(MouseShare,{attachTo:document.body,props:{peers, activeLink:"b"}});
   await flushPromises();
+  await click("仅键盘");
   await click("仅共享键盘");
   const field = view.get(".typing textarea");
   expect(document.activeElement).toBe(field.element);
@@ -145,6 +146,7 @@ it("revokes keyboard-only consent on device change and never falls back on hands
   });
   view = mount(MouseShare, {attachTo:document.body,props:{peers,activeLink:"a"}});
   await flushPromises();
+  await click("仅键盘");
   await click("仅允许键盘输入");
   expect(calls("mouse_allow")).toEqual([{link:"a",keyboard:true,typing:true}]);
   await view.setProps({activeLink:"b"});

@@ -83,7 +83,7 @@ it.each(["macos", "windows"])("keeps input and its navigation item on %s when a 
   await vi.advanceTimersByTimeAsync(1800);
   await flushPromises();
   expect(labels().filter(name => name === "键鼠共享")).toHaveLength(1);
-  expect(input().text()).toContain("仅共享键盘");
+  expect(input().text()).toContain("仅键盘");
   expect(input().text()).toContain("开启跨屏");
   expect(invoke).toHaveBeenCalledWith("mouse_lease",{stop:true});
   expect(invoke.mock.calls.filter(([cmd])=>cmd === "mouse_allow")).toHaveLength(1);
@@ -112,6 +112,7 @@ it("opens input for the chosen connection even after the previous chat target le
   expect(document.activeElement).toBe(panel.element);
   expect(panel.get("select:not([aria-label])").element.value).toBe(third.link);
   expect(invoke.mock.calls.some(([cmd])=>cmd==="mouse_allow" || cmd==="mouse_send")).toBe(false);
+  await panel.findAll("button").find(b => b.text() === "仅键盘").trigger("click");
   await panel.findAll("button").find(b => b.text() === "仅允许键盘输入").trigger("click");
   expect(invoke).toHaveBeenCalledWith("mouse_allow",{link:third.link, keyboard:true,typing:true});
 });
@@ -125,6 +126,10 @@ it.each(["macos", "windows", "linux"])("shows input for a name/link-only connect
 
 it.each(["android", "ios"])("does not advertise unavailable desktop commands on %s", async platform => {
   await render(true,platform);
-  expect(labels()).not.toContain("键鼠共享");
-  expect(view.get(".contacts").text()).not.toContain("键鼠共享");
+  expect(labels().filter(name => name === "键鼠共享")).toHaveLength(1);
+  const panel = view.get('[data-lan-section="键鼠共享"]');
+  expect(panel.text()).toContain("控制对方");
+  expect(panel.text()).not.toContain("开启跨屏");
+  expect(panel.text()).not.toContain("仅共享键盘");
+  expect(panel.text()).not.toContain("双向同步文字剪贴板");
 });

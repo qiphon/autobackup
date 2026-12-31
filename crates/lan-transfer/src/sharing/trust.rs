@@ -22,7 +22,16 @@ pub(super) struct Trusted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", tag = "mode", deny_unknown_fields)]
 pub enum InputPreference {
-    Send { keyboard: bool, clipboard: bool },
+    Send {
+        keyboard: bool,
+        clipboard: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold: Option<Modifier>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        swap: bool,
+    },
     Receive {
         keyboard: bool,
         clipboard: bool,
@@ -31,6 +40,15 @@ pub enum InputPreference {
     },
     Typing { clipboard: bool },
     Clipboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Shift,
+    Ctrl,
+    Alt,
+    Meta,
 }
 
 impl Trusted {

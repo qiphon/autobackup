@@ -23,7 +23,7 @@ async function click(label, container = view) {
 }
 const tab = label => click(label, view.get(".app-navigation"));
 const panel = () => view.getComponent(MouseShare);
-const clipboard = () => panel().get('input[type="checkbox"]');
+const clipboard = () => panel().get('[aria-label="双向同步文字剪贴板"]');
 const swipeOption = () => panel().findAll("label").find(l => l.text().includes("允许三指和四指手势"))?.get("input");
 
 describe.each(["windows", "macos", "linux"])("%s persistent LAN sharing", platform => {
@@ -72,7 +72,9 @@ if (platform === "windows") it("can change a restored mouse grant live and see w
   expect(panel().text()).toContain("已收到手势");
   const section = panel().get('[data-lan-section="键鼠共享"]').element;
   section.scrollIntoView = vi.fn();
-  await click("管理跨屏手势");
+  expect(view.text()).not.toContain("管理跨屏手势");
+  await view.get('[aria-label="电脑 键鼠共享"]').trigger("click");
+  await flushPromises();
   expect(document.activeElement).toBe(section);
   expect(section.scrollIntoView).toHaveBeenCalledOnce();
   await swipeOption().setValue(true);
@@ -152,14 +154,16 @@ if (platform === "windows") it("does not transfer a pending swipe choice to anot
   await launch();
   await tab("局域网互传");
   await swipeOption().setValue(true);
-  await panel().get(".layout + label select").setValue("second");
+  await panel().get(".device-picker select").setValue("second");
   await flushPromises();
   expect(swipeOption().element.checked).toBe(false);
   await swipeOption().setValue(true);
+  await click("仅键盘", panel());
   await click("仅允许键盘输入", panel());
   expect(calls("mouse_allow")).toEqual([{link:"second",typing:true,keyboard:true}]);
   expect(calls("remember_lan_input").at(-1)).toEqual({link:"second",input:{mode:"typing",clipboard:false}});
   await click("停止接收键盘", panel());
+  await click("鼠标跨屏", panel());
   await swipeOption().setValue(true);
   await click("开启跨屏", panel());
   expect(calls("remember_lan_input").at(-1)).toEqual({link:"second",input:{mode:"send",keyboard:false,clipboard:false}});
@@ -206,7 +210,7 @@ it("keeps receiver and clipboard leases across all tabs, stops on explicit shutd
   await launch();
   await tab("局域网互传");
   const original = panel().element;
-  const [clips,keyboard] = panel().findAll('input[type="checkbox"]');
+  const [clips,keyboard] = [clipboard(),panel().get('[aria-label="键盘跟随鼠标跨屏"]')];
   await keyboard.setValue(true);
   await clips.setValue(true);
   await flushPromises();
@@ -256,7 +260,7 @@ it("routes a crossing over the drive tab and returns to the same tab", async () 
 it("saves an explicit grant and reopens it with fresh credentials after an upgrade, before visiting LAN", async () => {
   await launch();
   await tab("局域网互传");
-  const [clips, keyboard] = panel().findAll('input[type="checkbox"]');
+  const [clips, keyboard] = [clipboard(),panel().get('[aria-label="键盘跟随鼠标跨屏"]')];
   await keyboard.setValue(true);
   await clips.setValue(true);
   await flushPromises();
@@ -410,7 +414,7 @@ it("does not undo a manual clipboard stop when the authenticated preferences arr
 it("persists crossing with clipboard on a trusted device by default, with an explicit opt out", async () => {
   await launch();
   await tab("局域网互传");
-  const [clips, keyboard] = panel().findAll('input[type="checkbox"]');
+  const [clips, keyboard] = [clipboard(),panel().get('[aria-label="键盘跟随鼠标跨屏"]')];
   await keyboard.setValue(true);
   await click("开启跨屏",panel());
   await clips.setValue(true);
@@ -503,7 +507,7 @@ it("restores only the selected scope and removes the saved choice when clipboard
   expect(calls("mouse_allow")).toEqual([]);
   expect(calls("mouse_position")).toEqual([]);
   await tab("局域网互传");
-  await panel().get('input[type="checkbox"]').setValue(false);
+  await panel().get('[aria-label="双向同步文字剪贴板"]').setValue(false);
   await flushPromises();
   expect(calls("remember_lan_input")).toEqual([{link:peer.link,input:null}]);
   await tick(2500);
@@ -515,6 +519,7 @@ it("ends focused keyboard forwarding without stopping clipboard sync when leavin
   snapshot.input_preferences = {[peer.link]:{mode:"clipboard"}};
   await launch();
   await tab("局域网互传");
+  await click("仅键盘", panel());
   await click("仅共享键盘", panel());
   expect(calls("mouse_send")).toHaveLength(1);
   await tab("网盘");
@@ -534,7 +539,7 @@ it("does not transfer a clipboard grant when picking another device from the lay
   snapshot.connections = [peer,{name:"另一台",link:"second"}];
   await launch();
   await tab("局域网互传");
-  await panel().get(".layout + label select").setValue("second");
+  await panel().get(".device-picker select").setValue("second");
   await flushPromises();
   await tick(2000);
   expect(calls("remember_lan_input")).toEqual([]);

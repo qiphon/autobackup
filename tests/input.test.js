@@ -44,7 +44,9 @@ async function select() {
   await contacts[1].trigger("click");
   await contacts[0].trigger("click");
   await flushPromises();
-  expect(view.get('[aria-label="键盘和鼠标"]').text()).toContain(peer.name);
+  const panel = view.get('[data-lan-section="键鼠共享"]');
+  expect(panel.text()).toContain(peer.name);
+  if (button(panel, "远程触控板")) await click(panel, "远程触控板");
   return view;
 }
 async function control() {
@@ -399,16 +401,16 @@ it.each([["mouse","仅鼠标"],["keyboard","仅键盘"]])("接收授权可限制
   await view.get('[aria-label="允许控制的输入设备"]').setValue(scope);
   await click(view, "允许对方控制本机");
   expect(calls("input_allow")).toEqual([{link,scope}]);
-  expect(view.get('[aria-label="键盘和鼠标"] [role="status"]').text()).toContain(label);
+  expect(view.get('[aria-label="触控板遥控"] [role="status"]').text()).toContain(label);
 });
 
-it("Windows 桌面穿屏单独授权三指和四指手势，不扩大仅鼠标授权", async () => {
+it("Windows 临时遥控可单独授权三指和四指手势，不扩大仅鼠标授权", async () => {
   replies.screen_platform = "windows";
   const view = await select();
-  const panel = view.get('[aria-label="键盘和鼠标"]');
+  const panel = view.get('[aria-label="触控板遥控"]');
   const scope = () => panel.get('[aria-label="允许控制的输入设备"]');
   expect(scope().element.value).toBe("all");
-  expect(panel.text()).toContain("键盘和鼠标」也支持三指和四指手势");
+  expect(panel.text()).toContain("允许切换桌面和打开任务视图");
   await scope().setValue("mouse");
   await click(panel, "允许对方控制本机");
   expect(calls("input_allow")).toEqual([{link,scope:"mouse"}]);
@@ -430,4 +432,62 @@ it.each(["macos","linux","android"])("%s 不提供 Windows 的手势接收权限
   replies.screen_platform = platform;
   const view = await select();
   expect(view.find('[aria-label="允许控制的输入设备"] option[value="mouseSwipes"]').exists()).toBe(false);
+});
+
+
+it.each(["windows", "macos", "linux"])("%s has one crossing and never grants the temporary controller alongside it", async platform => {
+  replies.screen_platform = platform;
+  replies.mouse_lease = true;
+  const view = mount(LanSharing);
+  await flushPromises();
+  expect(view.findAll('[data-panel="lan-input"]')).toHaveLength(1);
+  expect(view.find('section[aria-label="键盘和鼠标"]').exists()).toBe(false);
+  expect(view.text()).not.toContain("桌面穿屏");
+  const panel = view.get('[data-lan-section="键鼠共享"]');
+  expect(panel.findAll("button").filter(b=>b.text().startsWith("开启跨屏"))).toHaveLength(1);
+  expect(button(panel,"控制对方")).toBeUndefined();
+  await click(panel,"允许对方控制本机鼠标");
+  expect(calls("mouse_allow")).toEqual([{link}]);
+  expect(calls("input_allow")).toEqual([]);
+  expect(button(panel,"远程触控板")).toBeUndefined();
+  await click(panel,"停止共享鼠标（Esc）");
+  expect(calls("mouse_lease").at(-1)).toEqual({stop:true});
+  await click(panel,"远程触控板");
+  expect(panel.text()).not.toContain("开启跨屏");
+  await click(panel,"允许对方控制本机");
+  expect(calls("input_allow")).toEqual([{link}]);
+  expect(button(panel,"鼠标跨屏")).toBeUndefined();
+  expect(calls("mouse_allow")).toHaveLength(1);
+  await click(panel,"停止授权");
+  await click(panel,"鼠标跨屏");
+  expect(calls("input_revoke")).toEqual([{link}]);
+  expect(panel.text()).toContain("开启跨屏");
+});
+
+it("Esc 优先结束触控板授权，保留同一设备的剪贴板同步",async()=>{
+  replies.clip_lease=true;
+  const view=await select();
+  await view.get('[aria-label="双向同步文字剪贴板"]').setValue(true);
+  await flushPromises();
+  await click(view,"允许对方控制本机");
+  window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+  await flushPromises();
+  expect(calls("input_revoke")).toEqual([{link}]);
+  expect(calls("clip_lease").some(a=>a.stop)).toBe(false);
+  expect(view.get('[aria-label="双向同步文字剪贴板"]').element.checked).toBe(true);
+  expect(calls("mouse_allow")).toEqual([]);
+});
+
+it("按 Esc 后迟到的临时授权会被撤销，且不启动续期", async () => {
+  const grant = Promise.withResolvers();
+  replies.input_allow = () => grant.promise;
+  const view = await select();
+  await click(view, "允许对方控制本机");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key:"Escape" }));
+  grant.resolve();
+  await flushPromises();
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(calls("input_revoke")).toEqual([{ link }]);
+  expect(calls("input_status")).toEqual([]);
+  expect(view.text()).not.toContain("停止授权");
 });
