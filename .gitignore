@@ -29,3 +29,6 @@ target/
 .env.*
 *.jks
 *.keystore
+*.p12
+*.pfx
+.autobackup-signing/

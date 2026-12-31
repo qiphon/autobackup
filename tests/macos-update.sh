@@ -27,7 +27,12 @@ case "${0##*/}" in
     if [[ "$2" = *Executable ]]; then echo autobackup
     elif [[ "$3" = *update.* ]]; then echo "${IDENTITY:-com.qiphon.autobackup}"
     else echo com.qiphon.autobackup; fi ;;
-  codesign) if [[ "$1" = --verify ]]; then exit "${BAD_SIGNATURE:-0}"; fi ;;
+  codesign)
+    case "$1" in
+      --verify) exit "${BAD_SIGNATURE:-0}" ;;
+      -dv) printf 'Signature=adhoc\nTeamIdentifier=not set\n' >&2 ;;
+      *) exit 1 ;;
+    esac ;;
   open)
     [[ $# = 2 && "$1" = -n && "$2" = "$root/Apps With Spaces/AutoBackup.app" ]] || exit 1
     if [[ "${REJECT_NEW:-0}" = 1 ]] && grep -q new "$2/Contents/MacOS/autobackup"; then exit 1; fi

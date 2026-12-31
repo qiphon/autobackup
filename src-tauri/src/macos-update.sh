@@ -35,12 +35,35 @@ for bundle in "$app" "$new"; do
 done
 binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$new/Contents/Info.plist")
 [ "$binary" = "${exe##*/}" ] && [ -x "$new/Contents/MacOS/$binary" ] || fail "新版应用程序不完整。"
-team() { codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
-current=$(team "$app")
-if [ -n "$current" ] && [ "$current" != 'not set' ]; then
-  [ "$(team "$new")" = "$current" ] || fail "新版签名团队不匹配。"
-fi
 codesign --verify --deep --strict --all-architectures "$new" || fail "新版应用签名校验失败。"
+
+leaf_certificate() {
+  codesign --display --extract-certificates="$2" "$1" 2>/dev/null && [ -s "${2}0" ] ||
+    fail "无法读取应用签名证书，已取消升级。"
+}
+
+# Only an explicitly unsigned or ad-hoc installation may adopt a new signer.
+if ! current=$(LC_ALL=C codesign -dv --verbose=4 "$app" 2>&1); then
+  [ "$current" = "$app: code object is not signed at all" ] || fail "无法读取当前应用签名，已取消升级。"
+elif ! grep -Fxq 'Signature=adhoc' <<< "$current"; then
+  team=$(sed -n 's/^TeamIdentifier=//p' <<< "$current")
+  if [ -n "$team" ] && [ "$team" != 'not set' ]; then
+    # Developer ID certificates may be renewed by the same team.
+    candidate=$(codesign -dv --verbose=4 "$new" 2>&1) || fail "无法读取新版应用签名。"
+    [ "$(sed -n 's/^TeamIdentifier=//p' <<< "$candidate")" = "$team" ] || fail "新版签名团队不匹配。"
+  else
+    # A self-signed identity has no Apple Team ID. Pin the leaf certificate.
+    leaf_certificate "$app" "$work/current-cert"
+    leaf_certificate "$new" "$work/new-cert"
+    cmp -s "$work/current-cert0" "$work/new-cert0" || fail "新版签名证书与当前应用不一致，已取消升级。"
+  fi
+
+  # Test the installed app's designated requirement against every new slice.
+  requirements=$(codesign -d -r- "$app" 2>&1) || fail "无法读取当前应用的签名要求。"
+  dr=$(sed -En 's/^(# )?designated => (.+)$/\2/p' <<< "$requirements")
+  [[ -n "$dr" && "$dr" != *$'\n'* ]] || fail "无法确定当前应用的签名要求。"
+  codesign --verify --strict --all-architectures -R="$dr" "$new" || fail "新版不符合当前应用的签名要求，已取消升级。"
+fi
 mv "$app" "$old" || fail "无法替换当前应用，请检查应用程序目录权限。"
 mv "$new" "$app" || fail "安装失败，正在恢复旧版。"
 # Return to Tauri before waiting for its graceful exit. Launch by path, not bundle ID.

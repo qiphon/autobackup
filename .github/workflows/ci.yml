@@ -206,38 +206,26 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          set -eo pipefail
-          build=(npm run tauri build -- --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES")
+          set -euo pipefail
           if [[ "$RUNNER_OS" == macOS ]]; then
-            # Tauri signs the .app before copying it into the DMG. Use ad-hoc
-            # signing for previews only when no signing identity is configured.
-            if [[ -z ${APPLE_SIGNING_IDENTITY+x} && -z ${APPLE_CERTIFICATE+x} ]]; then
-              identity=$(node -p 'require("./src-tauri/tauri.conf.json").bundle?.macOS?.signingIdentity ?? ""')
-              if [[ -z "$identity" ]]; then
-                export APPLE_SIGNING_IDENTITY=-
-              fi
-            fi
+            npm run tauri build -- --target "$TAURI_BUILD_TARGET" --no-bundle
           else
-            build+=(--no-sign)
+            npm run tauri build -- --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES" --no-sign
           fi
-          if [[ "$RUNNER_OS" != macOS || ",$TAURI_BUILD_BUNDLES," != *,dmg,* ]]; then
-            exec "${build[@]}"
-          fi
-          log=$(mktemp "$RUNNER_TEMP/dmg-build.XXXXXX")
-          trap 'rm -f "$log"' EXIT
-          for attempt in 1 2 3; do
-            if "${build[@]}" 2>&1 | tee "$log"; then
-              exit 0
-            else
-              result=$?
-            fi
-            if [[ "$attempt" == 3 ]] || ! grep -Fq 'hdiutil: create failed - Resource busy' "$log"; then
-              exit "$result"
-            fi
-            echo "::warning::DMG device busy, retrying after $((attempt * 10)) seconds"
-            sleep "$((attempt * 10))"
-          done
         shell: bash
+      - name: Test macOS signing across two versions
+        if: runner.os == 'macOS'
+        run: bash tests/macos-signing.sh
+      - name: Sign and bundle macOS packages
+        id: macos_bundle
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGNING_CERT_SHA256: ${{ env.MACOS_RELEASE == 'true' && vars.MACOS_SIGNING_CERT_SHA256 || '' }}
+          MACOS_SIGNING_P12: ${{ env.MACOS_RELEASE == 'true' && secrets.MACOS_SIGNING_P12 || '' }}
+          MACOS_SIGNING_PASSWORD: ${{ env.MACOS_RELEASE == 'true' && secrets.MACOS_SIGNING_PASSWORD || '' }}
+        run: |
+          bash .github/scripts/bundle-macos.sh
+          echo "release=$MACOS_RELEASE" >> "$GITHUB_OUTPUT"
       - name: Test native desktop input and administrator startup
         if: runner.os == 'macOS' || runner.os == 'Windows'
         shell: bash
@@ -367,6 +355,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 40
     env:
+      MACOS_RELEASE: >-
+        ${{ github.repository == 'qiphon/autobackup' &&
+            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+            (startsWith(github.ref, 'refs/heads/release-') || startsWith(github.ref, 'refs/tags/v')) }}
       PLATFORM: macos-universal
       RUST_TARGETS: aarch64-apple-darwin,x86_64-apple-darwin
       TAURI_BUILD_TARGET: universal-apple-darwin
@@ -374,6 +366,8 @@ jobs:
       ARTIFACT_PATHS: |
         src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
         src-tauri/target/universal-apple-darwin/release/bundle/AutoBackup.app.zip
+    outputs:
+      release: ${{ steps.macos_bundle.outputs.release }}
     steps: *desktop-steps
 
   publish-android:
@@ -416,7 +410,7 @@ jobs:
 
   publish-macos:
     needs: [protocol, macos]
-    if: *publish-event
+    if: needs.macos.outputs.release == 'true'
     permissions:
       contents: write
     uses: ./.github/workflows/publish.yml
