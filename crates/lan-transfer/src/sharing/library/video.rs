@@ -5,6 +5,7 @@ use axum::{
     body::Body,
     http::{HeaderMap, Method, Response},
     routing::get,
+    serve::ListenerExt,
 };
 use std::{collections::VecDeque, sync::Weak};
 use tokio::sync::watch;
@@ -133,6 +134,10 @@ impl Sharing {
             "http://{}{path}",
             listener.local_addr().map_err(|_| FAILED)?
         );
+        // A small final range may follow separately flushed HTTP headers.
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let (active, closed) = watch::channel(());
         let source = Arc::new(Source {
             closed,

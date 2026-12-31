@@ -17,6 +17,8 @@ use tokio::{
 pub use video::Video;
 
 const BLOCK: usize = 1024 * 1024;
+// Reserve the authentication tag and nonce in the original read allocation.
+const OVERHEAD: usize = 16 + 12;
 const LIMIT: usize = 512;
 const CLOSED: &str = "连接或共享已关闭。";
 const MISSING: &str = "文件已移除或对方已停止同步。";
@@ -349,16 +351,18 @@ impl Info {
     }
 }
 
+fn mac(secret: &[u8; 32]) -> ring::hmac::Context {
+    ring::hmac::Context::with_key(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret))
+}
+
 // Separate keys per grant and direction. Bind each answer to the exact
 // authenticated request, including its random nonce and byte offset.
 fn key(secret: &[u8; 32], grant: &str, reply: bool) -> LessSafeKey {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("session key");
+    let mut mac = mac(secret);
     mac.update(b"autobackup/library/v1");
     mac.update(&[u8::from(reply)]);
     mac.update(grant.as_bytes());
-    LessSafeKey::new(
-        UnboundKey::new(&CHACHA20_POLY1305, &mac.finalize().into_bytes()).expect("32 bytes"),
-    )
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, mac.sign().as_ref()).expect("32 bytes"))
 }
 
 fn seal(key: LessSafeKey, aad: &[u8], mut body: Vec<u8>) -> Option<Vec<u8>> {
@@ -591,12 +595,12 @@ impl Sharing {
             _ => return Err(FAILED.into()),
         }
         let capacity = response.content_length().unwrap_or(0);
-        if capacity > (BLOCK + 28) as u64 {
+        if capacity > (BLOCK + OVERHEAD) as u64 {
             return Err(FAILED.into());
         }
         let mut bytes = Vec::with_capacity(capacity as usize);
         while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-            if bytes.len() + chunk.len() > BLOCK + 28 {
+            if bytes.len() + chunk.len() > BLOCK + OVERHEAD {
                 return Err(FAILED.into());
             }
             bytes.extend_from_slice(&chunk);

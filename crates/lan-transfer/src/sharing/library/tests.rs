@@ -110,3 +110,77 @@ async fn legacy_video_uses_offset_only_and_busy_retries_are_bounded() {
     assert_eq!(reads.load(SeqCst), 6);
     server.abort();
 }
+
+#[test]
+fn optimized_keys_interoperate_with_v1_in_both_directions() {
+    let secret = [7; 32];
+    for reply in [false, true] {
+        let grant = "a-library-grant";
+        let mut original = Hmac::<Sha256>::new_from_slice(&secret).unwrap();
+        original.update(b"autobackup/library/v1");
+        original.update(&[u8::from(reply)]);
+        original.update(grant.as_bytes());
+        let original = LessSafeKey::new(
+            UnboundKey::new(&CHACHA20_POLY1305, &original.finalize().into_bytes()).unwrap(),
+        );
+        let wire = seal(key(&secret, grant, reply), b"query", b"bytes".to_vec()).unwrap();
+        assert_eq!(open(original, b"query", wire).unwrap(), b"bytes");
+    }
+}
+
+#[tokio::test]
+async fn live_reads_use_exact_offsets_and_reserve_the_wire_trailer() {
+    use futures_util::future::BoxFuture;
+    struct Local(std::path::PathBuf);
+    impl Provider for Local {
+        fn list(&self, _: Root, _: String, _: u32) -> BoxFuture<'_, Result<Listing, String>> {
+            unreachable!()
+        }
+        fn open(&self, _: Root, _: String) -> BoxFuture<'_, Result<File, String>> {
+            Box::pin(async move { File::open(&self.0).await.map_err(|e| e.to_string()) })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.mp4");
+    let data: Vec<_> = (0..BLOCK + 2).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let source = read::Source::Live {
+        root: Root {
+            kind: Kind::Files,
+            name: "root".into(),
+            key: "root".into(),
+        },
+        key: "video".into(),
+        provider: Arc::new(Local(path.clone())),
+        handles: Default::default(),
+    };
+    let item = Item {
+        id: random_token(),
+        name: "test.mp4".into(),
+        bytes: data.len() as u64,
+        folder: false,
+        video: true,
+        thumbnail: false,
+    };
+    let secret = [7; 32];
+    let version = source.version(&item, &secret).await.unwrap();
+    for (offset, count) in [(0, BLOCK), (BLOCK, 2)] {
+        let block = source
+            .read(&item, &secret, Some(version), offset as u64, count)
+            .await
+            .unwrap();
+        assert_eq!(block, data[offset..offset + count]);
+        assert!(block.capacity() >= count + OVERHEAD);
+        let ptr = block.as_ptr();
+        let sealed = seal(key(&secret, "grant", true), b"query", block).unwrap();
+        assert_eq!(sealed.len(), count + OVERHEAD);
+        assert_eq!(sealed.as_ptr(), ptr);
+    }
+    std::fs::write(&path, b"shortened").unwrap();
+    assert!(
+        source
+            .read(&item, &secret, Some(version), 0, 2)
+            .await
+            .is_none()
+    );
+}

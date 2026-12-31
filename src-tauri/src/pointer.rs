@@ -29,8 +29,10 @@ mod touchpad;
 mod windows;
 #[cfg(any(windows, test))]
 mod windows_swipe;
+#[cfg(test)]
+use crate::cast::open;
 use crate::{
-    cast::{cipher, open, seal},
+    cast::{cipher, open_packet, seal},
     lan_sharing::session_files,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
@@ -271,6 +273,8 @@ pub async fn mouse_allow(
         #[cfg(windows)]
         let mut timing = crate::log_event::MouseTiming::default();
         let mut playback = receiver::Playback::new(cfg!(windows));
+        // The HTTP routes and ordered stream share the same packet bound.
+        let mut scratch = [0u8; autobackup_lan::sharing::pointer_stream::LIMIT];
         loop {
             // On Windows an interrupted drag releases only the pressed buttons,
             // leaving the grant in force until the owner stops renewing it.
@@ -301,10 +305,14 @@ pub async fn mouse_allow(
             let Some(frame) = item else { break };
             #[cfg(windows)]
             timing.receive_queue.observe(frame.admitted_at.elapsed());
-            let Ok(data) = open(&key, &mut frame.body.to_vec()) else {
+            let Some(body) = scratch.get_mut(..frame.body.len()) else {
                 break;
             };
-            let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data) else {
+            body.copy_from_slice(&frame.body);
+            let Ok(data) = open_packet(&key, body) else {
+                break;
+            };
+            let Ok((nonce, packet)) = serde_json::from_slice::<(&str, Packet)>(data) else {
                 break;
             };
             if nonce != frame.challenge
@@ -444,16 +452,20 @@ impl PointerSender {
         })
     }
 
+    fn prepare(&self, packet: &mut Packet) -> Option<gesture::Swipe> {
+        if let Some(sharing) = self.sharing.upgrade() {
+            sharing.note_input();
+        }
+        packet.prepare_gesture(self.endpoint == "keyboard");
+        packet.desktop_action()
+    }
+
     fn encode(
         &self,
         challenge: &str,
         mut packet: Packet,
     ) -> Result<(Vec<u8>, Option<gesture::Swipe>), String> {
-        if let Some(sharing) = self.sharing.upgrade() {
-            sharing.note_input();
-        }
-        packet.prepare_gesture(self.endpoint == "keyboard");
-        let swipe = packet.desktop_action();
+        let swipe = self.prepare(&mut packet);
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
         Ok((seal(&self.key, json)?, swipe))
     }

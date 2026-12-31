@@ -18,7 +18,15 @@ pub const CHALLENGE: &str = "x-autobackup-challenge";
 pub const LIMIT: usize = 512;
 
 pub fn challenge(id: &str, keyboard: bool, seq: u64) -> String {
-    format!("stream/{id}/{}/{seq}", u8::from(keyboard))
+    let mut out = String::with_capacity(id.len() + 31);
+    challenge_into(&mut out, id, keyboard, seq);
+    out
+}
+
+pub fn challenge_into(out: &mut String, id: &str, keyboard: bool, seq: u64) {
+    use std::fmt::Write;
+    out.clear();
+    write!(out, "stream/{id}/{}/{seq}", u8::from(keyboard)).expect("writing to a String");
 }
 
 pub(crate) async fn pointer(
@@ -106,7 +114,10 @@ async fn handle(
     tokio::spawn(async move {
         let mut stop = receiver.stop.clone();
         let read = async {
-            let mut socket = TokioIo::new(upgraded.await.ok()?);
+            // The sender writes the prefix and body together. Read both with
+            // one syscall when available, still handling split TCP frames.
+            let io = TokioIo::new(upgraded.await.ok()?);
+            let mut socket = tokio::io::BufReader::with_capacity(LIMIT + 2, io);
             for seq in 0..u64::MAX {
                 let size = usize::from(socket.read_u16().await.ok()?);
                 if !(29..=LIMIT).contains(&size) {
@@ -126,7 +137,7 @@ async fn handle(
                 )
                 .await
                 .ok()?;
-                socket.write_u64(seq).await.ok()?;
+                socket.get_mut().write_u64(seq).await.ok()?;
             }
             Some(())
         };
@@ -148,6 +159,17 @@ mod tests {
     use crate::sharing::tests::input_pair;
     use std::time::Duration;
     use tokio::sync::watch;
+
+    #[test]
+    fn reused_challenge_matches_wire_format_even_after_a_shorter_id() {
+        let mut buf = String::new();
+        challenge_into(&mut buf, "session", true, u64::MAX);
+        assert_eq!(buf, "stream/session/1/18446744073709551615");
+        let capacity = buf.capacity();
+        challenge_into(&mut buf, "new", false, 0);
+        assert_eq!(buf, "stream/new/0/0");
+        assert_eq!(capacity, buf.capacity());
+    }
 
     #[tokio::test]
     async fn upgrade_preserves_permissions_and_revocation_including_an_idle_connection() {

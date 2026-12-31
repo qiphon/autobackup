@@ -886,6 +886,8 @@ pub struct InputFrame {
 }
 
 struct Pointer {
+    // Parsed once for this immutable link. The peer grant remains revocable.
+    source_ip: Option<IpAddr>,
     stream: Option<tokio::sync::oneshot::Sender<()>>,
     requested_keyboard: Option<Instant>,
     channel: Channel,
@@ -980,7 +982,12 @@ impl Sharing {
         swipes: bool,
     ) -> tokio::sync::mpsc::Receiver<InputFrame> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let source_ip = invite_url(&link).and_then(|url| match url.host()? {
+            url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+            _ => None,
+        });
         *slot.lock().await = Some(Pointer {
+            source_ip,
             stream: None,
             requested_keyboard: None,
             channel,
@@ -1031,22 +1038,32 @@ async fn admit(
 ) -> Result<String, HttpError> {
     use tokio::sync::mpsc::error::TrySendError;
 
-    crate::authorize_data(receiver, token).await?;
     let denied = (StatusCode::FORBIDDEN, "未允许鼠标共享");
     let sharing = receiver.sharing.as_ref().ok_or(denied)?;
-    let link = sharing.granted_link(token).await?;
+    authorized(receiver, &receiver.token)?;
     let subscription = match channel {
         Channel::Clipboard => &sharing.clips,
         _ => &sharing.pointer,
     };
     let mut slot = subscription.lock().await;
     let session = slot.as_mut().ok_or(denied)?;
-    if session.link != link
-        || session.tx.is_closed()
-        || !matches!(invite_url(&link).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
-    {
+    if session.tx.is_closed() || session.source_ip != Some(source.ip()) {
         return Err(denied);
     }
+    // Take the same subscription → peers lock order as update_mouse.
+    // One indexed lookup per packet. Never cache permission across packets.
+    let mut peers = sharing.peers.lock().await;
+    let check = |peers: &HashMap<String, Peer>, link: &str| {
+        if peers.get(link).is_some_and(|peer| peer.grant == token) {
+            Ok(())
+        } else if peers.values().any(|peer| peer.grant == token) {
+            Err(denied)
+        } else {
+            Err((StatusCode::GONE, "连接已失效"))
+        }
+    };
+    check(&peers, &session.link)?;
+    authorized(receiver, &receiver.token)?;
     // An empty probe can notify the receiver, never extend a grant. Typing
     // alone and clipboard sync are independent of cross-screen control.
     if channel == Channel::Keyboard && session.channel == Channel::Mouse && body.is_empty() {
@@ -1062,23 +1079,26 @@ async fn admit(
         return Err(denied);
     }
     let tx = session.tx.clone();
-    let challenge = session.challenge.clone();
+    let challenge = match stream {
+        Some((id, _)) => std::borrow::Cow::Borrowed(id),
+        None => std::borrow::Cow::Owned(session.challenge.clone()),
+    };
     let swipes = session.swipes;
     let permit = match tx.try_reserve() {
         Ok(permit) => permit,
         Err(TrySendError::Full(_)) if matches!(channel, Channel::Mouse | Channel::Keyboard) => {
             // Backpressure stays within the sender's 450 ms deadline. Never
             // block a new grant or skip an action while waiting for space.
+            drop(peers);
             drop(slot);
             let permit = tokio::time::timeout(Duration::from_millis(120), tx.reserve())
                 .await
                 .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "接收端输入繁忙"))?
                 .map_err(|_| denied)?;
             slot = subscription.lock().await;
-            if sharing.granted_link(token).await? != link {
-                return Err(denied);
-            }
-            authorized(receiver, &receiver.token)?;
+            peers = sharing.peers.lock().await;
+            let current = slot.as_ref().filter(|s| s.tx.same_channel(&tx)).ok_or(denied)?;
+            check(&peers, &current.link)?;
             permit
         }
         Err(_) => return Err(denied),
@@ -1094,7 +1114,7 @@ async fn admit(
         admitted_at: Instant::now(),
         challenge: match stream {
             Some((id, seq)) => pointer_stream::challenge(id, channel == Channel::Keyboard, seq),
-            None => challenge,
+            None => challenge.into_owned(),
         },
         body,
         keyboard: matches!(channel, Channel::Keyboard | Channel::Typing),
@@ -1102,6 +1122,7 @@ async fn admit(
         // available and cannot inherit a grant made while it was waiting.
         swipes: swipes && session.swipes,
     });
+    drop(peers);
     if stream.is_some() {
         return Ok(String::new());
     }

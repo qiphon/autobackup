@@ -68,13 +68,27 @@ pub(crate) fn seal(key: &LessSafeKey, frame: String) -> Result<Vec<u8>, String> 
 }
 
 fn encrypt(key: &LessSafeKey, mut data: Vec<u8>, aad: &[u8]) -> Result<Vec<u8>, String> {
-    if data.is_empty() || data.len() > MAX { return Err("投屏画面大小异常。".into()); }
+    encrypt_after(key, &mut data, 0, aad)?;
+    Ok(data)
+}
+
+// Stream framing reserves two bytes before the encrypted payload. The
+// existing nonce, tag and AAD format is identical to the HTTP payload.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn seal_framed(key: &LessSafeKey, data: &mut Vec<u8>) -> Result<(), String> {
+    encrypt_after(key, data, 2, &[])
+}
+
+fn encrypt_after(key: &LessSafeKey, data: &mut Vec<u8>, prefix: usize, aad: &[u8]) -> Result<(), String> {
+    let plain = data.get_mut(prefix..).filter(|p| !p.is_empty() && p.len() <= MAX)
+        .ok_or("投屏画面大小异常。")?;
     let mut nonce = [0u8; 12];
     ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| "无法创建投屏会话。")?;
-    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut data)
+    let tag = key.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), plain)
         .map_err(|_| "投屏加密失败。")?;
+    data.extend_from_slice(tag.as_ref());
     data.extend_from_slice(&nonce);
-    Ok(data)
+    Ok(())
 }
 
 fn decrypt<'a>(key: &LessSafeKey, data: &'a mut [u8], aad: &[u8]) -> Result<&'a [u8], String> {
@@ -85,8 +99,12 @@ fn decrypt<'a>(key: &LessSafeKey, data: &'a mut [u8], aad: &[u8]) -> Result<&'a 
     Ok(plain)
 }
 
+pub(crate) fn open_packet<'a>(key: &LessSafeKey, data: &'a mut [u8]) -> Result<&'a [u8], String> {
+    decrypt(key, data, &[])
+}
+
 pub(crate) fn open(key: &LessSafeKey, data: &mut [u8]) -> Result<String, String> {
-    String::from_utf8(decrypt(key, data, &[])?.to_vec()).map_err(|_| "投屏数据无效。".into())
+    String::from_utf8(open_packet(key, data)?.to_vec()).map_err(|_| "投屏数据无效。".into())
 }
 
 fn label(seq: u64) -> String { format!("autobackup/jpeg-v1/{seq}") }

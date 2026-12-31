@@ -10,9 +10,9 @@ use serde::Deserialize;
 use std::{
     collections::VecDeque,
     sync::Mutex,
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
 
 pub(super) const PERIOD: Duration = Duration::from_millis(8);
 const MAX_PENDING: usize = 32;
@@ -22,11 +22,11 @@ const MAX_PENDING: usize = 32;
 #[derive(Default)]
 pub(super) struct Feed {
     pending: Mutex<Pending>,
-    ready: Notify,
 }
 
 #[derive(Default)]
 struct Pending {
+    waiter: Option<Waker>,
     actions: VecDeque<Queued>,
     motion: Option<(Packet, Instant)>,
     merged_motion: u64,
@@ -173,8 +173,11 @@ impl Feed {
             q.motion = Some((packet, Instant::now()));
         }
         let running = q.ended.is_none() && q.target.is_none();
+        let waiter = q.waiter.take();
         drop(q);
-        self.ready.notify_one();
+        if let Some(waker) = waiter {
+            waker.wake();
+        }
         running
     }
 
@@ -183,8 +186,11 @@ impl Feed {
         q.ended.get_or_insert(result);
         q.actions.clear();
         q.motion = None;
+        let waiter = q.waiter.take();
         drop(q);
-        self.ready.notify_one();
+        if let Some(waker) = waiter {
+            waker.wake();
+        }
     }
 
     #[cfg(test)]
@@ -199,31 +205,32 @@ impl Feed {
         &self,
         timing: &Timing,
     ) -> Result<Option<(Packet, Option<[f64; 2]>, Instant)>, String> {
-        loop {
-            {
-                let mut q = self.pending.lock().map_err(|_| "鼠标服务不可用")?;
-                if let Some(end) = &q.ended {
-                    return end.clone().map(|()| None);
-                }
-                let next = if let Some(Queued {
-                    packet, queued_at, ..
-                }) = q.actions.pop_front()
-                {
-                    Some((packet, queued_at))
-                } else {
-                    q.motion.take()
-                };
-                if let Some((packet, queued_at)) = next {
-                    let target = q.target;
-                    let merged = std::mem::take(&mut q.merged_motion);
-                    drop(q);
-                    timing.queued(queued_at.elapsed(), merged);
-                    return Ok(Some((packet, target, queued_at)));
-                }
+        // The crossing has one consumer. Register its waker while checking
+        // the queue under the same lock. ACKs can cancel the select branch,
+        // but cannot lose a queued input or leave an extra wake permit.
+        std::future::poll_fn(|cx| {
+            let mut q = self.pending.lock().map_err(|_| "鼠标服务不可用")?;
+            if let Some(end) = &q.ended {
+                return Poll::Ready(end.clone().map(|()| None));
             }
-            // notify_one retains a permit if the producer wins this race.
-            self.ready.notified().await;
-        }
+            let next = q
+                .actions
+                .pop_front()
+                .map(|item| (item.packet, item.queued_at))
+                .or_else(|| q.motion.take());
+            let Some((packet, queued_at)) = next else {
+                if !q.waiter.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    q.waiter = Some(cx.waker().clone());
+                }
+                return Poll::Pending;
+            };
+            let target = q.target;
+            let merged = std::mem::take(&mut q.merged_motion);
+            drop(q);
+            timing.queued(queued_at.elapsed(), merged);
+            Poll::Ready(Ok(Some((packet, target, queued_at))))
+        })
+        .await
     }
 }
 
@@ -647,6 +654,61 @@ mod tests {
         assert_eq!((back.x, back.y), (route().x, route().y));
         assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
         assert!(super::super::motion::quartz_delta([f64::NAN, 0.], 2.).is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_and_coalesced_motion_wake_only_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::{Context, Wake};
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let feed = Feed::default();
+        let old = Arc::new(Wakes::default());
+        let active = Arc::new(Wakes::default());
+        let waker = Waker::from(active.clone());
+        // A select branch lost to a reply. Only the new waiter should wake.
+        let stale = Waker::from(old.clone());
+        assert!(
+            std::pin::pin!(feed.next())
+                .poll(&mut Context::from_waker(&stale))
+                .is_pending()
+        );
+        let mut next = std::pin::pin!(feed.next());
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut state = Stream::new(route()).unwrap();
+        for _ in 0..8 {
+            let p = state
+                .update(5., 0., Events::default(), PERIOD)
+                .unwrap()
+                .unwrap();
+            assert!(feed.push(p, None));
+        }
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert_eq!(active.0.load(Ordering::Relaxed), 1);
+        assert!(next.await.unwrap().is_some());
+        let mut final_wait = std::pin::pin!(feed.next());
+        assert!(
+            final_wait
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        feed.close(Ok(()));
+        assert_eq!(active.0.load(Ordering::Relaxed), 2);
+        assert!(final_wait.await.unwrap().is_none());
     }
 
     #[tokio::test]

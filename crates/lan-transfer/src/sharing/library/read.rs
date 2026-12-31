@@ -4,7 +4,7 @@ use super::*;
 use std::fs::Metadata;
 
 pub(super) type Version = [u8; 16];
-type Handle = Arc<Mutex<File>>;
+type Handle = Arc<Mutex<std::fs::File>>;
 pub(super) type Handles = Arc<Mutex<Option<Lease>>>;
 const IDLE: Duration = Duration::from_secs(2);
 
@@ -38,7 +38,7 @@ fn revision(meta: &Metadata, bytes: u64, secret: &[u8; 32], id: &str) -> Option<
     if !meta.is_file() || meta.len() != bytes {
         return None;
     }
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("session key");
+    let mut mac = mac(secret);
     mac.update(b"autobackup/library/revision/v1");
     mac.update(id.as_bytes());
     mac.update(&bytes.to_be_bytes());
@@ -60,11 +60,11 @@ fn revision(meta: &Metadata, bytes: u64, secret: &[u8; 32], id: &str) -> Option<
         use std::os::windows::fs::MetadataExt;
         mac.update(&meta.creation_time().to_be_bytes());
     }
-    Some(mac.finalize().into_bytes()[..16].try_into().unwrap())
+    Some(mac.sign().as_ref()[..16].try_into().unwrap())
 }
 
 pub(super) enum Source {
-    Staged(Handle),
+    Staged(Arc<Mutex<File>>),
     Live {
         root: Root,
         key: String,
@@ -134,10 +134,7 @@ impl Source {
             handles,
         } = self
         else {
-            let Self::Staged(file) = self else {
-                unreachable!()
-            };
-            return (version.is_none() || version == Some([0; 16])).then(|| file.clone());
+            return None;
         };
         if let Some(expected) = version
             && let Some(stat) = provider.metadata(root.clone(), key.clone())
@@ -155,7 +152,12 @@ impl Source {
                 return Some(lease.file.clone());
             }
             let file = Arc::new(Mutex::new(
-                provider.open(root.clone(), key.clone()).await.ok()?,
+                provider
+                    .open(root.clone(), key.clone())
+                    .await
+                    .ok()?
+                    .into_std()
+                    .await,
             ));
             if slot.is_none() {
                 tokio::spawn(expire(Arc::downgrade(handles)));
@@ -169,7 +171,12 @@ impl Source {
             Some(file)
         } else {
             Some(Arc::new(Mutex::new(
-                provider.open(root.clone(), key.clone()).await.ok()?,
+                provider
+                    .open(root.clone(), key.clone())
+                    .await
+                    .ok()?
+                    .into_std()
+                    .await,
             )))
         }
     }
@@ -182,24 +189,54 @@ impl Source {
         offset: u64,
         count: usize,
     ) -> Option<Vec<u8>> {
-        let file = self.handle(item, secret, version).await?;
-        let mut file = file.lock().await;
-        let check = |meta: &Metadata| {
-            let actual = revision(meta, item.bytes, secret, &item.id)?;
-            (version.is_none() || version == Some(actual)).then_some(actual)
-        };
-        let live = matches!(self, Self::Live { .. });
-        let before = if live {
-            Some(check(&file.metadata().await.ok()?)?)
-        } else {
-            None
-        };
-        let mut bytes = vec![0; count];
-        file.seek(SeekFrom::Start(offset)).await.ok()?;
-        file.read_exact(&mut bytes).await.ok()?;
-        if live && Some(check(&file.metadata().await.ok()?)?) != before {
-            return None;
+        if let Self::Staged(file) = self {
+            if version.is_some_and(|v| v != [0; 16]) {
+                return None;
+            }
+            let mut file = file.lock().await;
+            let mut bytes = buffer(count);
+            file.seek(SeekFrom::Start(offset)).await.ok()?;
+            file.read_exact(&mut bytes).await.ok()?;
+            return Some(bytes);
         }
-        Some(bytes)
+        // Tokio dispatches metadata, seek and each disk read separately and
+        // copies data via an internal buffer. Dispatch one bounded operation
+        // directly into the buffer that is encrypted and sent to the peer.
+        let file = self.handle(item, secret, version).await?;
+        let file = file.lock_owned().await;
+        let id = item.id.clone();
+        let size = item.bytes;
+        let secret = *secret;
+        tokio::task::spawn_blocking(move || {
+            let before = revision(&file.metadata().ok()?, size, &secret, &id)?;
+            if version.is_some_and(|v| v != before) {
+                return None;
+            }
+            let mut bytes = buffer(count);
+            read_at(&file, offset, &mut bytes).ok()?;
+            let after = revision(&file.metadata().ok()?, size, &secret, &id)?;
+            (before == after).then_some(bytes)
+        })
+        .await
+        .ok()?
     }
+}
+
+fn buffer(count: usize) -> Vec<u8> {
+    let mut bytes = vec![0; count + OVERHEAD];
+    bytes.truncate(count);
+    bytes
+}
+
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(bytes, offset)
+}
+
+#[cfg(not(unix))]
+fn read_at(mut file: &std::fs::File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+    use std::io::{Read, Seek};
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(bytes)
 }

@@ -87,6 +87,34 @@ async fn a_full_window_preserves_clicks_and_holds_return_until_the_final_ack() {
 }
 
 #[tokio::test]
+async fn a_split_ack_can_span_clicks_and_finish_in_a_batch() {
+    let (output, sender, server) = tests::crossing();
+    let (_link, connection) = watch::channel(());
+    let mut result = start(output.clone(), sender, "stream:ticket".into(), connection).unwrap();
+    let mut input = accept(server);
+    let id = switch(&mut input, "ticket");
+    let replies: Vec<_> = (0..3u64).flat_map(u64::to_be_bytes).collect();
+    for seq in 0..2 {
+        assert!(output.button(1, seq == 0));
+        let click = packet(&mut input, &wire::challenge(&id, true, seq), true);
+        assert_eq!(click.buttons, u8::from(seq == 0));
+        if seq == 0 {
+            input.get_mut().write_all(&replies[..3]).unwrap();
+        }
+    }
+    assert!(output.movement([-120., 0.]));
+    assert_eq!(
+        packet(&mut input, &wire::challenge(&id, true, 2), true).x,
+        0
+    );
+    // Complete the first two replies and leave just one byte outstanding.
+    input.get_mut().write_all(&replies[3..23]).unwrap();
+    assert!(result.try_recv().is_err());
+    input.get_mut().write_all(&replies[23..]).unwrap();
+    assert!(result.await.unwrap().unwrap().is_some());
+}
+
+#[tokio::test]
 async fn a_bad_ack_or_disconnect_never_retries_a_click() {
     for disconnect in [false, true] {
         let (output, sender, server) = tests::crossing();
@@ -111,12 +139,23 @@ async fn a_bad_ack_or_disconnect_never_retries_a_click() {
 }
 
 // Run with cargo test --lib pointer::transmit::loopback::latency -- --ignored --nocapture
+// AUTOBACKUP_POINTER_CASE=stream/8 runs one 8 ms sample. Alternate the
+// same case between builds so that host scheduling affects both versions.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "two minutes for three interleaved A/B rounds"]
 async fn latency() {
+    let case = std::env::var("AUTOBACKUP_POINTER_CASE").ok();
+    let mut tested = false;
     for round in 1..=3 {
         for delay in [1, 8, 20, 40, 999] {
             for upgraded in [round % 2 == 0, round % 2 != 0] {
+                let protocol = if upgraded { "stream" } else { "http" };
+                if let Some(case) = &case
+                    && (round != 1 || case != &format!("{protocol}/{delay}"))
+                {
+                    continue;
+                }
+                tested = true;
                 let (output, sender, server) = tests::crossing();
                 let (_link, connection) = watch::channel(());
                 let mut nonce = Uuid::new_v4().to_string();
@@ -139,7 +178,7 @@ async fn latency() {
                     if upgraded {
                         nonce = switch(&mut input, &nonce);
                     }
-                    let mut arrivals = vec![];
+                    let mut arrivals = Vec::with_capacity(500);
                     for n in 0.. {
                         let expected = if upgraded {
                             wire::challenge(&nonce, true, n)
@@ -166,12 +205,13 @@ async fn latency() {
                         if p.x == 0 {
                             break;
                         }
-                        arrivals.push(at);
+                        arrivals.push((at, p.x));
                     }
                     drop(tx);
                     writer.join().unwrap();
                     arrivals
                 });
+                let mut generated = Vec::with_capacity(500);
                 let t0 = Instant::now();
                 for n in 0..500 {
                     thread::sleep(
@@ -181,6 +221,7 @@ async fn latency() {
                     if n % 50 == 0 {
                         output.renew(Instant::now()).unwrap();
                     }
+                    generated.push(Instant::now());
                     assert!(output.movement([2., 0.]));
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -189,22 +230,68 @@ async fn latency() {
                 let arrivals = worker.join().unwrap();
                 let mut gaps = arrivals
                     .windows(2)
-                    .map(|pair| (pair[1] - pair[0]).as_micros())
+                    .map(|pair| (pair[1].0 - pair[0].0).as_micros())
                     .collect::<Vec<_>>();
+                // Match each absolute X to the newest synthetic sample it
+                // represents, including coalesced motion. This fixture starts
+                // at 512 and scales 2 units by 2 on a 1920-wide display.
+                // Once X saturates only the arrival gap is still observable.
+                let step = (2.0_f64 * 2. * 65535. / 1920.).round() as usize;
+                let mut ages = Vec::new();
+                let mut slow = 0;
+                let mut source_slow = 0;
+                let mut last = None;
+                for (i, &(at, x)) in arrivals.iter().enumerate() {
+                    if x == u16::MAX {
+                        break;
+                    }
+                    let delta = usize::from(x) - 512;
+                    assert_eq!(delta % step, 0);
+                    let sample = delta / step - 1;
+                    ages.push(
+                        at.checked_duration_since(generated[sample])
+                            .unwrap()
+                            .as_micros(),
+                    );
+                    if let Some(prior) = last {
+                        assert!(sample > prior);
+                        if gaps[i - 1] > 16_000 {
+                            slow += 1;
+                            if generated[prior..=sample]
+                                .windows(2)
+                                .any(|p| p[1] - p[0] > Duration::from_millis(16))
+                            {
+                                source_slow += 1;
+                            }
+                        }
+                    }
+                    last = Some(sample);
+                }
+                let mut producer = generated
+                    .windows(2)
+                    .map(|p| (p[1] - p[0]).as_micros())
+                    .collect::<Vec<_>>();
+                producer.sort_unstable();
+                ages.sort_unstable();
                 gaps.sort_unstable();
                 let stats = output.timing.finish().unwrap();
                 println!(
-                    "round={round} stream={upgraded} delay_ms={delay} arrivals={} merged={} rate={} median_us={} p95_us={} p99_us={} max_us={}",
+                    "round={round} stream={upgraded} delay_ms={delay} arrivals={} merged={} rate={} median_us={} p95_us={} p99_us={} max_us={} producer_p99_us={} age_p50_us={} age_p99_us={} matched={} slow={slow} source_slow={source_slow}",
                     arrivals.len(),
                     stats.merged_motion,
                     arrivals.len() as f64 / 4.,
                     gaps[gaps.len() / 2],
                     gaps[gaps.len() * 95 / 100],
                     gaps[gaps.len() * 99 / 100],
-                    gaps.last().unwrap()
+                    gaps.last().unwrap(),
+                    producer[producer.len() * 99 / 100],
+                    ages[ages.len() / 2],
+                    ages[ages.len() * 99 / 100],
+                    ages.len()
                 );
                 assert_eq!(arrivals.len() as u64 + stats.merged_motion, 500);
             }
         }
     }
+    assert!(tested, "unknown AUTOBACKUP_POINTER_CASE");
 }
