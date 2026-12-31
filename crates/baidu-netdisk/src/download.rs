@@ -264,7 +264,9 @@ impl BaiduClient {
                 .timeout(timeout)
                 .header("User-Agent", "pan.baidu.com");
             let response = send(if let Some((start, end)) = range {
-                request.header("Range", format!("bytes={start}-{end}"))
+                request
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", format!("bytes={start}-{end}"))
             } else {
                 request
             })?;
@@ -367,47 +369,99 @@ impl BaiduClient {
         output: &mut impl Write,
     ) -> Result<String, Error> {
         let source = self.drive_source(token, directory, id)?;
-        let (link, response) = self.open_source(&source, None, Duration::from_secs(3600))?;
-        let entry = source.entry;
-        let tag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| v.starts_with('"') && v.ends_with('"'));
-        let checksum = entry
+        self.download_source(&source, output)?;
+        Ok(source.entry.path)
+    }
+
+    fn download_source(&self, source: &DriveSource, output: &mut impl Write) -> Result<(), Error> {
+        use std::io::Read;
+        let size = source.size();
+        let checksum = source
+            .entry
             .md5
             .as_deref()
             .filter(|v| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit()));
-        if tag.is_some() || checksum.is_some() {
-            let mut hash = md5::Context::new();
-            if crate::parallel_download(
-                || {
-                    self.http
-                        .get(link.clone())
-                        .timeout(std::time::Duration::from_secs(3600))
-                        .header("User-Agent", "pan.baidu.com")
-                },
-                entry.size,
-                tag,
-                output,
-                |bytes| hash.consume(bytes),
-            )? {
-                if let Some(sum) = checksum
-                    && !sum.eq_ignore_ascii_case(&format!("{:x}", hash.finalize()))
-                {
-                    return Err(Error::Protocol("download checksum"));
+        let mut hash = checksum.map(|_| md5::Context::new());
+        let mut record = |bytes: &[u8]| {
+            if let Some(hash) = &mut hash {
+                hash.consume(bytes);
+            }
+        };
+
+        // A one-byte probe resolves the signed CDN URL and validates range
+        // support without parking an unused full GET alongside the workers.
+        // If a redirector ignores Range, consume its 200 response directly.
+        // The probe can become the full body. RequestBuilder::timeout
+        // covers the entire response, so cap only confirmed 1 MiB ranges.
+        let timeout = Duration::from_secs(3600);
+        let mut full = None;
+        let mut complete = false;
+        if size >= crate::ranges::MIN_PARALLEL {
+            match self.open_source(source, Some((0, 0)), timeout) {
+                Ok((_, response)) if response.status() == 200 => full = Some(response),
+                Ok((link, response)) if response.status() == 206 => {
+                    let tag = response
+                        .headers()
+                        .get("etag")
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|v| crate::ranges::strong_tag(v))
+                        .map(str::to_owned);
+                    let valid = crate::ranges::valid_range(&response, 0, 0, size)
+                        && response.take(2).read_to_end(&mut Vec::new()).ok() == Some(1);
+                    if valid && (tag.is_some() || checksum.is_some()) {
+                        complete = crate::parallel_download(
+                            || {
+                                self.http
+                                    .get(link.clone())
+                                    .timeout(Duration::from_secs(60))
+                                    .header("User-Agent", "pan.baidu.com")
+                            },
+                            size,
+                            tag.as_deref(),
+                            output,
+                            &mut record,
+                        )?;
+                    }
                 }
-                return Ok(entry.path);
+                // Some redirectors explicitly reject Range. Follow the
+                // original authenticated redirect chain again without it.
+                Err(Error::Http(400 | 403 | 405 | 416 | 501)) => {}
+                Err(e) => return Err(e),
+                _ => return Err(Error::Protocol("download response")),
             }
         }
-        let size = std::io::copy(
-            &mut std::io::Read::take(response, entry.size.saturating_add(1)),
-            output,
-        )?;
-        if size != entry.size {
-            return Err(Error::Protocol("download file size"));
+
+        if !complete {
+            let mut response = match full {
+                Some(response) => response,
+                None => self.open_source(source, None, timeout)?.1,
+            };
+            if !crate::ranges::valid_full(&response, size) {
+                return Err(Error::Protocol("download file size"));
+            }
+            let mut buf = vec![0; 128 * 1024];
+            let mut remaining = size;
+            loop {
+                let n = response.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                remaining = remaining
+                    .checked_sub(n as u64)
+                    .ok_or(Error::Protocol("download file size"))?;
+                output.write_all(&buf[..n])?;
+                record(&buf[..n]);
+            }
+            if remaining != 0 {
+                return Err(Error::Protocol("download file size"));
+            }
         }
-        Ok(entry.path)
+        if let (Some(expected), Some(hash)) = (checksum, hash)
+            && !expected.eq_ignore_ascii_case(&format!("{:x}", hash.finalize()))
+        {
+            return Err(Error::Protocol("download checksum"));
+        }
+        Ok(())
     }
 }
 
@@ -580,6 +634,149 @@ mod tests {
             post.assert();
             meta.remove();
             post.remove();
+        }
+    }
+
+    fn source(server: &mockito::Server, size: usize, md5: Option<String>) -> DriveSource {
+        DriveSource {
+            entry: Metadata {
+                fs_id: 1,
+                path: "/data.bin".into(),
+                size: size as u64,
+                dlink: String::new(),
+                md5,
+            },
+            link: Url::parse(&format!("{}/file", server.url())).unwrap(),
+        }
+    }
+
+    #[test]
+    fn download_probes_once_and_verifies_digest_without_a_strong_etag() {
+        let mut server = mockito::Server::new();
+        let data: Vec<_> = (0..crate::ranges::MIN_PARALLEL)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let size = data.len();
+        let client = BaiduClient::new().unwrap();
+        let probe = server
+            .mock("GET", "/file")
+            .match_header("range", "bytes=0-0")
+            .with_status(206)
+            .with_header("content-range", &format!("bytes 0-0/{size}"))
+            .with_header("etag", "W/\"weak\"")
+            .with_body(&data[..1])
+            .create();
+        let mut ranges = Vec::new();
+        for from in [0, size / 2] {
+            let end = from + size / 2;
+            let range = format!("{from}-{}", end - 1);
+            ranges.push(
+                server
+                    .mock("GET", "/file")
+                    .match_header("range", format!("bytes={range}").as_str())
+                    .match_header("if-range", mockito::Matcher::Missing)
+                    .with_status(206)
+                    .with_header("content-range", &format!("bytes {range}/{size}"))
+                    .with_body(&data[from..end])
+                    .create(),
+            );
+        }
+        let item = source(&server, size, Some(format!("{:x}", md5::compute(&data))));
+        let mut out = Vec::new();
+        client.download_source(&item, &mut out).unwrap();
+        assert_eq!(out, data);
+        probe.assert();
+        for part in ranges {
+            part.assert();
+        }
+    }
+
+    #[test]
+    fn download_handles_ignored_or_rejected_probes_and_missing_validators() {
+        let mut server = mockito::Server::new();
+        let data = vec![b'a'; crate::ranges::MIN_PARALLEL as usize];
+        let size = data.len();
+        let client = BaiduClient::new().unwrap();
+        let item = source(&server, size, None);
+        for status in [200, 206, 403, 416] {
+            let probe = server
+                .mock("GET", "/file")
+                .match_header("range", "bytes=0-0")
+                .with_status(status);
+            let probe = if status == 200 {
+                probe.with_body(&data[..])
+            } else {
+                probe
+                    .with_header("content-range", &format!("bytes 0-0/{size}"))
+                    .with_body(&data[..1])
+            }
+            .create();
+            let full = server
+                .mock("GET", "/file")
+                .match_header("range", mockito::Matcher::Missing)
+                .with_body(&data[..])
+                .expect(usize::from(status != 200))
+                .create();
+            let mut out = Vec::new();
+            client.download_source(&item, &mut out).unwrap();
+            assert_eq!(out, data);
+            probe.assert();
+            full.assert();
+            server.reset();
+        }
+    }
+
+    #[test]
+    fn ignored_probe_requires_a_valid_whole_body() {
+        let mut server = mockito::Server::new();
+        let data = vec![b'a'; crate::ranges::MIN_PARALLEL as usize];
+        let client = BaiduClient::new().unwrap();
+        let item = source(&server, data.len(), None);
+        for (header, value) in [
+            ("content-range", "bytes 0-0/1048576"),
+            ("content-encoding", "gzip"),
+        ] {
+            let response = server
+                .mock("GET", "/file")
+                .match_header("range", "bytes=0-0")
+                .with_header(header, value)
+                .with_body(&data[..])
+                .create();
+            let mut out = Vec::new();
+            assert!(client.download_source(&item, &mut out).is_err());
+            assert!(out.is_empty());
+            response.assert();
+            server.reset();
+        }
+    }
+
+    #[test]
+    fn small_download_skips_ranges_and_checks_length_and_digest() {
+        let mut server = mockito::Server::new();
+        let client = BaiduClient::new().unwrap();
+        for (body, expected, valid) in [
+            ("", "", true),
+            ("abc", "abc", true),
+            ("ab", "abc", false),
+            ("abd", "abc", false),
+        ] {
+            let file = server
+                .mock("GET", "/file")
+                .match_header("range", mockito::Matcher::Missing)
+                .with_body(body)
+                .create();
+            let item = source(
+                &server,
+                expected.len(),
+                Some(format!("{:x}", md5::compute(expected))),
+            );
+            let mut out = Vec::new();
+            assert_eq!(client.download_source(&item, &mut out).is_ok(), valid);
+            if valid {
+                assert_eq!(out, expected.as_bytes());
+            }
+            file.assert();
+            server.reset();
         }
     }
 

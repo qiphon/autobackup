@@ -1,9 +1,6 @@
 use reqwest::{
     Client, Response,
-    header::{
-        ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE, RANGE,
-        USER_AGENT,
-    },
+    header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, COOKIE, ETAG, USER_AGENT},
 };
 use std::{
     fs::File,
@@ -15,53 +12,7 @@ use url::Url;
 
 type Report<'a> = dyn Fn(u64, Option<u64>) + Sync + 'a;
 
-fn copy_counted(
-    mut input: impl Read,
-    output: &mut impl Write,
-    length: Option<u64>,
-    report: &Report<'_>,
-    signal: &tokio::sync::watch::Receiver<bool>,
-) -> io::Result<u64> {
-    let mut buffer = vec![0; 64 * 1024];
-    let mut written = 0;
-    loop {
-        if *signal.borrow() {
-            return Err(io::Error::other("下载已中断"));
-        }
-        let bytes = match input.read(&mut buffer) {
-            Ok(0) => return Ok(written),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        output.write_all(&buffer[..bytes])?;
-        written += bytes as u64;
-        report(bytes as u64, length);
-    }
-}
-
-#[test]
-fn progress_counts_written_bytes_across_parts() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let sum = AtomicU64::new(0);
-    for part in [65537, 100] {
-        copy_counted(
-            &vec![0; part][..],
-            &mut io::sink(),
-            Some(65637),
-            &|n, total| {
-                assert_eq!(total, Some(65637));
-                sum.fetch_add(n, Ordering::Relaxed);
-            },
-            &tokio::sync::watch::channel(false).1,
-        )
-        .unwrap();
-    }
-    assert_eq!(sum.load(Ordering::Relaxed), 65637);
-}
-
-const WORKERS: u64 = 4;
-const RANGE_THRESHOLD: u64 = 2;
+mod parallel;
 
 pub(crate) fn action_archive(url: &Url) -> bool {
     if url.scheme() != "https" || url.port().is_some() || !allowed_url(url) {
@@ -208,22 +159,15 @@ pub(crate) fn filename(name: &str) -> String {
     }
 }
 
-fn ranges(length: u64) -> Vec<(u64, u64)> {
-    let part_size = length.div_ceil(WORKERS).max(1);
-    (0..length)
-        .step_by(part_size.try_into().unwrap_or(usize::MAX))
-        .map(|start| (start, start.saturating_add(part_size - 1).min(length - 1)))
-        .collect()
-}
-
 fn strong_etag(response: &Response) -> Option<String> {
-    response
-        .headers()
-        .get(ETAG)?
-        .to_str()
-        .ok()
-        .filter(|value| value.starts_with('"') && value.ends_with('"'))
-        .map(str::to_owned)
+    let mut tags = response.headers().get_all(ETAG).iter();
+    let tag = tags.next()?.to_str().ok()?;
+    let inner = tag.strip_prefix('"')?.strip_suffix('"')?;
+    (tags.next().is_none()
+        && inner
+            .bytes()
+            .all(|b| b == b'!' || (b'#'..=b'~').contains(&b)))
+    .then(|| tag.to_owned())
 }
 
 struct Transfer {
@@ -236,7 +180,7 @@ struct Transfer {
 }
 
 impl Transfer {
-    // Workers run on blocking threads. Dropping the losing HTTP future also
+    // Poll network I/O from the blocking task. Dropping the losing future
     // interrupts stalled requests, without waiting for another data chunk.
     fn wait<T>(&self, operation: impl std::future::Future<Output = T>) -> Option<T> {
         let mut signal = self.signal.clone();
@@ -294,65 +238,6 @@ impl Transfer {
             request = request.header(USER_AGENT, user_agent);
         }
         request
-    }
-
-    fn parallel(
-        &self,
-        source: &Url,
-        length: u64,
-        etag: &str,
-        target: &mut File,
-        directory: &Path,
-        report: &Report<'_>,
-    ) -> Option<()> {
-        let parts = std::thread::scope(|scope| {
-            let workers: Vec<_> = ranges(length)
-                .into_iter()
-                .map(|(start, end)| {
-                    scope.spawn(move || {
-                        let request = self
-                            .get(source)
-                            .header(RANGE, format!("bytes={start}-{end}"))
-                            .header(IF_RANGE, etag);
-                        // send() creates Tokio timers immediately. These scoped OS
-                        // threads only have a reactor inside wait's block_on.
-                        let response = self.wait(async { request.send().await })?.ok()?;
-                        let expected = format!("bytes {start}-{end}/{length}");
-                        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                            || response.headers().get(CONTENT_RANGE)?.to_str().ok()? != expected
-                            || strong_etag(&response).as_deref() != Some(etag)
-                        {
-                            return None;
-                        }
-                        let part_size = end - start + 1;
-                        let mut part = tempfile::tempfile_in(directory).ok()?;
-                        let size = self
-                            .copy_response(
-                                response,
-                                &mut part,
-                                Some(length),
-                                Some(part_size),
-                                report,
-                            )
-                            .ok()??;
-                        if size != part_size {
-                            return None;
-                        }
-                        part.rewind().ok()?;
-                        Some(part)
-                    })
-                })
-                .collect();
-            let joined = workers
-                .into_iter()
-                .map(|worker| worker.join().ok().flatten())
-                .collect::<Vec<_>>();
-            joined.into_iter().collect::<Option<Vec<_>>>()
-        })?;
-        for mut part in parts {
-            copy_counted(&mut part, target, None, &|_, _| {}, &self.signal).ok()?;
-        }
-        Some(())
     }
 }
 
@@ -526,46 +411,14 @@ fn save_response(
         tempfile::NamedTempFile::new_in(directory).map_err(|_| "无法创建下载临时文件。")?;
     let length = response.content_length();
     report(0, length);
-    let response = if allow_parallel
-        && let (Some(length), Some(etag)) = (
-            length.filter(|length| *length >= RANGE_THRESHOLD),
-            strong_etag(&response),
-        ) {
-        let asset = github_asset(response.url()) || action_archive(&transfer.url);
-        let source = if asset {
-            response.url().clone()
-        } else {
-            transfer.url.clone()
-        };
-        // Don't keep a fifth idle CDN stream open while the workers are busy.
-        let original = if asset {
-            drop(response);
-            None
-        } else {
-            Some(response)
-        };
-        if transfer
-            .parallel(
-                &source,
-                length,
-                &etag,
-                file.as_file_mut(),
-                directory,
-                report,
-            )
-            .is_some()
-        {
-            return Ok(Some((file, filename(&name))));
+    let response = if allow_parallel {
+        match parallel::start(transfer, response, file.as_file(), report)? {
+            parallel::Outcome::Complete => return Ok(Some((file, filename(&name)))),
+            parallel::Outcome::Single(original) => original,
+            // Discard this entire temporary file, including any out-of-order
+            // writes. The next attempt reopens the durable URL in single mode.
+            parallel::Outcome::Restart => return Ok(None),
         }
-        report(0, Some(length)); // Discard partial ranges before restarting.
-        file.as_file_mut()
-            .set_len(0)
-            .and_then(|_| file.rewind())
-            .map_err(|_| "无法重置下载文件。")?;
-        let Some(response) = original else {
-            return Ok(None);
-        };
-        response
     } else {
         response
     };
@@ -707,76 +560,6 @@ mod tests {
     }
 
     #[test]
-    fn scoped_workers_send_ranges_inside_runtime_and_merge_in_order() {
-        use std::io::{BufRead, BufReader};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = Url::parse(&format!(
-            "http://{}/asset.apk",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
-        let server = std::thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let headers = BufReader::new(&stream)
-                    .lines()
-                    .map(Result::unwrap)
-                    .take_while(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .to_ascii_lowercase();
-                assert!(headers.contains("if-range: \"v1\""));
-                let range = headers
-                    .lines()
-                    .find_map(|h| h.strip_prefix("range: bytes="))
-                    .unwrap();
-                let body = match range {
-                    "0-1" => "ab",
-                    "2-3" => "cd",
-                    "4-5" => "ef",
-                    "6-7" => "gh",
-                    _ => panic!("unexpected range"),
-                };
-                write!(stream, "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {range}/8\r\nETag: \"v1\"\r\nContent-Length: 2\r\n\r\n{body}").unwrap();
-            }
-        });
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (_sender, signal) = tokio::sync::watch::channel(false);
-        let transfer = Transfer {
-            client: fresh_client().unwrap(),
-            url,
-            cookie: None,
-            user_agent: None,
-            runtime: runtime.handle().clone(),
-            signal,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let mut output = tempfile::tempfile_in(dir.path()).unwrap();
-        transfer
-            .parallel(
-                &transfer.url,
-                8,
-                "\"v1\"",
-                &mut output,
-                dir.path(),
-                &|_, _| {},
-            )
-            .unwrap();
-        server.join().unwrap();
-        output.rewind().unwrap();
-        let mut bytes = Vec::new();
-        output.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"abcdefgh");
-    }
-
-    #[test]
-    fn range_boundaries_cover_the_file_once() {
-        assert_eq!(ranges(11), vec![(0, 2), (3, 5), (6, 8), (9, 10)]);
-        assert_eq!(ranges(1), vec![(0, 0)]);
-        assert!(ranges(0).is_empty());
-    }
-
-    #[test]
     fn filenames_stay_inside_download_directory() {
         assert_eq!(filename("../../evil.txt"), "_.._evil.txt");
         assert_eq!(filename("CON.txt"), "_CON.txt");
@@ -807,10 +590,5 @@ mod navigation_tests {
     }
 }
 
-#[test]
-fn cancelled_merge_does_not_write_partial_output() {
-    let (_, signal) = tokio::sync::watch::channel(true);
-    let mut output = Vec::new();
-    assert!(copy_counted(&b"part"[..], &mut output, None, &|_, _| {}, &signal).is_err());
-    assert!(output.is_empty());
-}
+#[cfg(test)]
+mod transfer_tests;

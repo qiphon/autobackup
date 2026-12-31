@@ -478,7 +478,9 @@ fn fetch(
     let mut hash = Sha256::new();
     let mut total = 0u64;
     let parallel = baidu_netdisk::parallel_download(
-        || http.get(&url),
+        // A range is at most 1 MiB and may be retried independently. Do not
+        // let a single stalled request hold every worker for an hour.
+        || http.get(&url).timeout(Duration::from_secs(60)),
         update.size,
         None,
         &mut temp,
