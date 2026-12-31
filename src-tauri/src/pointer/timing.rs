@@ -57,6 +57,48 @@ impl Timing {
         });
     }
 
+    pub(super) fn delivery(&self, timestamp_ns: u64, now_ns: u64) {
+        if timestamp_ns == 0 || timestamp_ns > now_ns {
+            return;
+        }
+        let elapsed = Duration::from_nanos(now_ns - timestamp_ns);
+        self.update(|session| {
+            let totals = &mut session.totals;
+            totals.deliveries += 1;
+            totals.slow_delivery += u64::from(elapsed > FRAME);
+            totals.longest_delivery = totals.longest_delivery.max(elapsed);
+        });
+    }
+
+    pub(super) fn activation(&self, active: bool) {
+        self.update(|session| {
+            session.totals.foreground |= active;
+            session.totals.background |= !active;
+        });
+    }
+
+    pub(super) fn qos_failed(&self) {
+        self.update(|session| session.totals.qos_failures += 1);
+    }
+
+    pub(super) fn tap_timeout(&self) {
+        self.update(|session| session.totals.tap_timeouts += 1);
+    }
+
+    pub(super) fn tap_disabled(&self) {
+        self.update(|session| session.totals.tap_disabled += 1);
+    }
+
+    pub(super) fn queued(&self, elapsed: Duration, merged_motion: u64) {
+        self.update(|session| {
+            let totals = &mut session.totals;
+            totals.dequeued += 1;
+            totals.slow_queue += u64::from(elapsed > FRAME);
+            totals.longest_queue = totals.longest_queue.max(elapsed);
+            totals.merged_motion += merged_motion;
+        });
+    }
+
     pub(super) fn reply(&self, elapsed: Duration) {
         self.update(|session| {
             let totals = &mut session.totals;
@@ -71,15 +113,17 @@ impl Timing {
         self.update(|session| session.totals.warps += 1);
     }
 
-    fn finish(&self) -> Option<MouseTiming> {
+    pub(super) fn finish(&self) -> Option<MouseTiming> {
         Some(self.0.lock().ok()?.take()?.totals)
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn report(&self, app: &tauri::AppHandle) {
-        if let Some(totals) = self.finish() {
+        if let Some(mut totals) = self.finish() {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                // Keep TCC queries off the input and application threads.
+                totals.permissions = Some(super::quartz::permissions());
                 if let Ok(dir) = crate::system_log::directory(&app) {
                     totals.record(&dir);
                 }
@@ -104,6 +148,39 @@ mod tests {
         let stats = timing.finish().unwrap();
         assert_eq!((stats.native, stats.panel, stats.warps), (6, 1, 1));
         assert_eq!((stats.intervals, stats.slow_intervals), (4, 2));
+    }
+
+    #[test]
+    fn quartz_delivery_ignores_invalid_timestamps_and_includes_long_stalls() {
+        let timing = Timing::default();
+        for ns in [0, 400_000_001, 384_000_000, 1_000_000] {
+            timing.delivery(ns, 400_000_000);
+        }
+        let totals = timing.finish().unwrap();
+        assert_eq!((totals.deliveries, totals.slow_delivery), (2, 1));
+        assert_eq!(totals.longest_delivery, Duration::from_millis(399));
+    }
+
+    #[test]
+    fn tap_interruptions_and_queue_waits_are_independent_of_motion_and_replies() {
+        let timing = Timing::default();
+        timing.activation(false);
+        timing.activation(true);
+        timing.qos_failed();
+        timing.tap_timeout();
+        timing.tap_timeout();
+        timing.tap_disabled();
+        for (ms, merged) in [(16, 0), (90, 8), (17, 2)] {
+            timing.queued(Duration::from_millis(ms), merged);
+        }
+        let stats = timing.finish().unwrap();
+        assert!(stats.foreground && stats.background);
+        assert_eq!(stats.qos_failures, 1);
+        assert_eq!((stats.tap_timeouts, stats.tap_disabled), (2, 1));
+        assert_eq!((stats.dequeued, stats.slow_queue), (3, 2));
+        assert_eq!(stats.longest_queue, Duration::from_millis(90));
+        assert_eq!(stats.merged_motion, 10);
+        assert_eq!((stats.intervals, stats.requests), (0, 0));
     }
 
     #[test]

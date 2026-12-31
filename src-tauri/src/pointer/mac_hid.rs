@@ -1,17 +1,68 @@
 //! A private run loop keeps motion and button transitions in HID order even
 //! while AppKit is coalescing events for a background window.
-use super::{capture::Output, quartz};
+use super::{
+    capture::{Mode, Output},
+    quartz,
+    timing::Timing,
+};
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField as Field, CGEventTapLocation, CGEventTapProxy, CGEventType as Kind,
 };
-use objc2_foundation::{NSQualityOfService, NSThread};
-use std::{cell::OnceCell, ffi::c_void, ptr::NonNull, sync::Arc, thread};
+use std::{
+    cell::{Cell, OnceCell},
+    ffi::c_void,
+    ptr::NonNull,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 // Each worker serves one crossing. Its tap never outlives this thread, and
 // neither an AppKit object nor an unretained context crosses threads.
 thread_local! {
     static OUTPUT: OnceCell<Arc<Output>> = const { OnceCell::new() };
+    static DISABLED: Cell<Option<Kind>> = const { Cell::new(None) };
+}
+
+// Permit isolated WindowServer timeouts throughout a long crossing, but
+// fall back to AppKit if the same tap keeps timing out in quick succession.
+#[derive(Default)]
+struct Recovery {
+    last: Option<Instant>,
+    attempts: u8,
+}
+
+impl Recovery {
+    fn retry(&mut self, reason: Kind, mode: Option<Mode>, now: Instant) -> bool {
+        if reason != Kind::TapDisabledByTimeout || !matches!(mode, Some(Mode::Native { .. })) {
+            return false;
+        }
+        if self
+            .last
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
+        {
+            self.attempts = 0;
+        }
+        if self.attempts >= 2 {
+            return false;
+        }
+        self.last = Some(now);
+        self.attempts += 1;
+        true
+    }
+}
+
+// NSThread.qualityOfService is read-only once a thread has started.
+// Only change the two dedicated threads, never the application's shared pool.
+pub(super) fn interactive(timing: &Timing) {
+    // SAFETY: Sets the current thread's QoS with a valid class and zero offset.
+    let result = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+    };
+    if result != 0 {
+        timing.qos_failed();
+    }
 }
 
 pub(super) fn start(output: Arc<Output>) {
@@ -19,9 +70,7 @@ pub(super) fn start(output: Arc<Output>) {
     let _ = thread::Builder::new()
         .name("mouse-hid".into())
         .spawn(move || {
-            objc2::rc::autoreleasepool(|_| {
-                NSThread::currentThread().setQualityOfService(NSQualityOfService::UserInteractive);
-            });
+            interactive(&output.timing);
             OUTPUT.with(|slot| run(slot.get_or_init(|| output)));
         });
 }
@@ -49,13 +98,25 @@ fn run(output: &Output) {
     if !output.enable_native() {
         return;
     }
+    let mut recovery = Recovery::default();
     // Dispatch continuously inside each slice. Check revocation even when
     // idle, without querying WindowServer for every high-rate mouse sample.
-    while output.tick() && tap.enabled() {
-        if matches!(
-            CFRunLoop::run_in_mode(mode, 0.050, false),
-            CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped
-        ) {
+    while output.tick() {
+        let result = CFRunLoop::run_in_mode(mode, 0.050, false);
+        if result == CFRunLoopRunResult::Finished {
+            break;
+        }
+        if let Some(reason) = DISABLED.take() {
+            // Recheck the lease after the callback. Keep a single producer
+            // and the same port so the panel never counts a second delta.
+            if !recovery.retry(reason, output.mode(), Instant::now()) {
+                break;
+            }
+            tap.enable();
+        } else if result == CFRunLoopRunResult::Stopped {
+            break;
+        }
+        if !tap.enabled() {
             break;
         }
     }
@@ -103,6 +164,20 @@ fn classify(kind: Kind, button: i64) -> Option<Input> {
     }
 }
 
+fn interrupted(kind: Kind, timing: &Timing) {
+    // A user disable wins even when multiple notifications arrive before
+    // the run loop returns. Count each notification exactly once.
+    if kind == Kind::TapDisabledByTimeout {
+        timing.tap_timeout();
+        if DISABLED.get().is_some() {
+            return;
+        }
+    } else {
+        timing.tap_disabled();
+    }
+    DISABLED.set(Some(kind));
+}
+
 unsafe extern "C-unwind" fn filter(
     _: CGEventTapProxy,
     kind: Kind,
@@ -113,10 +188,18 @@ unsafe extern "C-unwind" fn filter(
         kind,
         Kind::TapDisabledByTimeout | Kind::TapDisabledByUserInput
     ) {
-        // Return to panel sampling instead of repeatedly enabling a refused tap.
+        OUTPUT.with(|slot| {
+            if let Some(output) = slot.get() {
+                interrupted(kind, &output.timing);
+            }
+        });
         if let Some(run_loop) = CFRunLoop::current() {
             run_loop.stop();
         }
+        return event.as_ptr();
+    }
+    // Don't consume any queued local clicks while the tap is suspended.
+    if DISABLED.get().is_some() {
         return event.as_ptr();
     }
     // SAFETY: Quartz lends the event only for the duration of this callback.
@@ -130,10 +213,25 @@ unsafe extern "C-unwind" fn filter(
             return false;
         };
         match classify(kind, int(Field::MouseEventButtonNumber)) {
-            Some(Input::Movement) => output.movement([
-                CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaX),
-                CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaY),
-            ]),
+            Some(Input::Movement) => {
+                // Quartz timestamps and CLOCK_UPTIME_RAW use time since boot
+                // excluding sleep. Measure delivery, not time between gestures.
+                let mut now = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: now is a writable timespec on the callback stack.
+                if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) } == 0 {
+                    let ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+                    output
+                        .timing
+                        .delivery(CGEvent::timestamp(Some(borrowed)), ns);
+                }
+                output.movement([
+                    CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaX),
+                    CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaY),
+                ])
+            }
             Some(Input::Button(bit, down)) => output.button(bit, down),
             None => false,
         }
@@ -148,6 +246,50 @@ unsafe extern "C-unwind" fn filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeouts_cannot_override_user_disable_while_stopping() {
+        let timing = Timing::default();
+        interrupted(Kind::TapDisabledByTimeout, &timing);
+        assert_eq!(DISABLED.take(), Some(Kind::TapDisabledByTimeout));
+        interrupted(Kind::TapDisabledByTimeout, &timing);
+        interrupted(Kind::TapDisabledByUserInput, &timing);
+        interrupted(Kind::TapDisabledByTimeout, &timing);
+        assert_eq!(DISABLED.take(), Some(Kind::TapDisabledByUserInput));
+        let totals = timing.finish().unwrap();
+        assert_eq!((totals.tap_timeouts, totals.tap_disabled), (3, 1));
+    }
+
+    #[test]
+    fn retries_isolated_timeouts_but_bounds_a_burst() {
+        let mut recovery = Recovery::default();
+        let start = Instant::now();
+        let mut timeout = |ms| {
+            recovery.retry(
+                Kind::TapDisabledByTimeout,
+                Some(Mode::Native { idle: false }),
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert!(timeout(0));
+        assert!(timeout(80));
+        assert!(timeout(2080));
+        assert!(timeout(2160));
+        assert!(!timeout(2240));
+    }
+
+    #[test]
+    fn never_reenables_after_user_disable_revocation_or_panel_fallback() {
+        let mut recovery = Recovery::default();
+        let now = Instant::now();
+        assert!(!recovery.retry(
+            Kind::TapDisabledByUserInput,
+            Some(Mode::Native { idle: true }),
+            now
+        ));
+        assert!(!recovery.retry(Kind::TapDisabledByTimeout, None, now));
+        assert!(!recovery.retry(Kind::TapDisabledByTimeout, Some(Mode::Panel), now));
+    }
 
     #[test]
     fn forwards_motion_and_three_buttons_only() {

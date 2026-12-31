@@ -73,6 +73,47 @@ it("limits recurring monitor errors even with alternating successes, then report
   expect(logs().map(x => x.state)).toEqual(["error","recovered","error"]);
 });
 
+it("distinguishes rejected remote input from a stalled Mac stream without logging raw input", async () => {
+  const failures = {
+    input_send: "请确认对方已升级并允许本机控制键鼠。",
+    mouse_stream: "输入积压，已停止控制。",
+  };
+  native.mockImplementation(async command => {
+    if (failures[command]) throw failures[command];
+  });
+  await expect(invoke("input_send", {events:[{type:"text", text:"private"}]})).rejects.toBe(failures.input_send);
+  await expect(invoke("mouse_stream", {link:"http://private", challenge:"private"})).rejects.toBe(failures.mouse_stream);
+  expect(logs().filter(e => e.state === "error").map(e => [e.event, e.details.reason])).toEqual([
+    ["input_send", "remoteControl"], ["mouse_stream", "busy"],
+  ]);
+  const entries = JSON.stringify(logs());
+  for (const value of ["private", ...Object.values(failures)]) expect(entries).not.toContain(value);
+});
+
+it.each([
+  ["请先开启共享。", "offline"],
+  ["请先连接设备。", "offline"],
+  ["请重新进入跨屏控制", "offline"],
+  ["跨屏控制会话已结束。", "offline"],
+  ["跨屏控制会话已结束或正在使用。", "busy"],
+  ["跨屏发送线程已退出。", "offline"],
+  ["无法启动跨屏发送线程。", "busy"],
+  ["无法启动后台跨屏控制。", "busy"],
+  ["无法启动跨屏网络服务。", "network"],
+  ["键鼠连接中断，请重新连接。", "network"],
+  ["键鼠数据过大。", "invalid"],
+  ["没有主屏幕", "display"],
+  ["缺少返回位置", "display"],
+  ["仅主窗口可操作鼠标", "denied"],
+  ["跨屏控制会话已超时。", "timeout"],
+  ["跨屏控制已失去焦点。", "focus"],
+  ["跨屏授权已失效。", "auth"],
+  ["对方设备处理输入超时，请稍后重试。", "timeout"],
+  ["未识别的跨屏错误", "unknown"],
+])("classifies native input failure %s as %s", (message, reason) => {
+  expect(reasonFor(new Error(message))).toBe(reason);
+});
+
 it("reports permission, partial backup and cancellation separately from successful IPC", async () => {
   native.mockImplementation(async (cmd, args) => {
     if (cmd === "media_backup") return {message:"文件夹权限已失效，请重新选择文件夹。"};

@@ -29,6 +29,14 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+pub(super) fn permissions() -> (bool, bool) {
+    // SAFETY: Both functions only query the current process, without prompting.
+    (
+        unsafe { AXIsProcessTrusted() },
+        objc2_core_graphics::CGPreflightListenEventAccess(),
+    )
+}
+
 // Checking access must not prompt on app launch or a remembered connection.
 pub(super) fn access(request: bool) -> Result<&'static str, String> {
     use objc2_core_graphics::{
@@ -164,7 +172,9 @@ impl Tap {
     }
 
     pub fn enable(&self) {
-        CGEvent::tap_enable(&self.port, true);
+        if self.port.is_valid() {
+            CGEvent::tap_enable(&self.port, true);
+        }
     }
 }
 

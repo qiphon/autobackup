@@ -43,7 +43,7 @@ mod windows_admin;
 #[tauri::command]
 fn windows_admin_status() -> Option<bool> {
     #[cfg(windows)]
-    return Some(windows_admin::is_admin());
+    return windows_admin::status();
     #[cfg(not(windows))]
     None
 }
@@ -122,6 +122,14 @@ pub fn run() {
         context
     };
     let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.setup(|app| {
+        use tauri::Manager;
+        if let Some(main) = app.get_webview_window("main") {
+            windows_admin::main_window_ready(main.hwnd()?.0);
+        }
+        Ok(())
+    });
     #[cfg(desktop)]
     let builder = builder.manage(cast::Viewer::default()).manage(pointer::Receiver::default()).manage(pointer::CursorAnchor::default()).manage(clip_sync::Session::default());
     #[cfg(mobile)]

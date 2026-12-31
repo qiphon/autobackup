@@ -226,6 +226,14 @@ jobs:
             sleep "$((attempt * 10))"
           done
         shell: bash
+      - name: Test native desktop input and administrator startup
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --release --target "$host" -- \
+            pointer::mac_hid::tests pointer::transmit::tests windows_admin::tests
       - name: Check Windows installer launch choices
         if: runner.os == 'Windows'
         shell: pwsh
@@ -253,18 +261,21 @@ jobs:
             $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "Admin launch $([guid]::NewGuid())")
             $exe = Join-Path $folder.FullName 'autobackup.exe'
             Copy-Item "src-tauri\target\$env:TAURI_BUILD_TARGET\release\autobackup.exe" $exe
+            $ready = [System.Threading.EventWaitHandle]::new($false, 'ManualReset', "Local\AutoBackup.Setup.$PID")
             try {
-              # -Wait would also wait for the GUI. Only the launcher must exit.
-              $launcher = Start-Process -FilePath $exe -ArgumentList '--setup-admin' -PassThru
-              if (!$launcher.WaitForExit(20000) -or $launcher.ExitCode -ne 0) {
-                throw "Setup launcher did not confirm the elevated process"
+              # Match the NSIS shell verb and require the actual Tauri window to acknowledge it.
+              $application = Start-Process -FilePath $exe -Verb RunAs -ArgumentList "--require-admin --setup=$PID" -PassThru
+              if (!$ready.WaitOne(15000) -or $application.HasExited) {
+                throw "Administrator window did not acknowledge setup"
               }
               $children = @(Get-CimInstance Win32_Process -Filter "Name='autobackup.exe'" |
                 Where-Object { $_.ExecutablePath -eq $exe })
-              if ($children.Count -ne 1 -or $children[0].CommandLine -notmatch ' --require-admin$') {
+              if ($children.Count -ne 1 -or $children[0].ProcessId -ne $application.Id -or
+                  $children[0].CommandLine -notmatch " --require-admin --setup=$PID$") {
                 throw "Expected exactly one administrator instance of AutoBackup"
               }
             } finally {
+              $ready.Dispose()
               Get-Process -Name autobackup -ErrorAction SilentlyContinue |
                 Where-Object { $_.Path -eq $exe } | Stop-Process -Force
             }

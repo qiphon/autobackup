@@ -55,6 +55,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Devic
 keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
 keyring = { version = "3.6.3", features = ["apple-native"] }
 objc2 = "0.6.5"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDate", "CFMachPort", "CFRunLoop"] }

@@ -32,11 +32,11 @@ onUnmounted(() => {
 <template>
   <div v-if="missing" class="gesture-access">
     <template v-if="missing === 'tap'">
-      <small role="status">Mac 已授权，但 AutoBackup 无法拦截系统手势。请在「隐私与安全性」中重新勾选当前版本的辅助功能和输入监控，退出并重启应用。</small>
+      <small role="status">Mac 已授权，但 AutoBackup 无法拦截系统手势，后台跨屏鼠标可能卡顿。请在「隐私与安全性」中重新勾选当前版本的辅助功能和输入监控，退出并重启应用。</small>
       <button type="button" @click="check">重新检查</button>
     </template>
     <template v-else>
-      <small role="status">三指、四指手势可能仍在本机执行。请在 Mac「隐私与安全性」中允许 AutoBackup 使用{{ missing === "accessibility" ? "辅助功能" : "输入监控" }}，按系统提示重启应用后重新跨屏。</small>
+      <small role="status">后台跨屏鼠标可能卡顿，三指、四指手势可能仍在本机执行。请在 Mac「隐私与安全性」中允许 AutoBackup 使用{{ missing === "accessibility" ? "辅助功能" : "输入监控" }}，按系统提示重启应用后重新跨屏。</small>
       <button type="button" @click="refresh(true)">
         {{ missing === "accessibility" ? "打开辅助功能" : "打开输入监控" }}<ArrowRight :size="16" aria-hidden="true" />
       </button>

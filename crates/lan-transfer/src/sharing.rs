@@ -231,12 +231,18 @@ impl Sharing {
         if let Some(client) = self.http.get() {
             return Ok(client.clone());
         }
+        let http = self.dedicated_client()?;
+        Ok(self.http.get_or_init(|| http).clone())
+    }
+
+    /// A separate connection pool for I/O running on an independent runtime.
+    /// Keep the same local interface, proxy and redirect restrictions.
+    pub fn dedicated_client(&self) -> Result<reqwest::Client, String> {
         let ip = Url::parse(&self.own.link)
             .ok()
             .and_then(|url| url.host_str()?.parse::<Ipv4Addr>().ok())
             .ok_or("本机共享地址无效，请重新开启共享。")?;
-        let http = client(Some(IpAddr::V4(ip)))?;
-        Ok(self.http.get_or_init(|| http).clone())
+        client(Some(IpAddr::V4(ip)))
     }
 
     pub async fn invitation(&self) -> Option<Invitation> {

@@ -5,6 +5,8 @@ Unicode true
 Name "AutoBackup"
 RequestExecutionLevel user
 OutFile "${OUTPUT}"
+; Exercise the exact shell arguments and handshake without an interactive UAC.
+!define AUTOBACKUP_ADMIN_VERB "open"
 !include MUI2.nsh
 !include FileFunc.nsh
 !include "..\src-tauri\nsis\installer-hooks.nsh"
@@ -33,10 +35,14 @@ Function .onInit
   ${GetParameters} $scenario
   ${If} $EXEFILE == "${MAINBINARYNAME}.exe"
     ; Record what actually reached the installed process, without invoking UAC.
+    ${GetOptions} $scenario "--setup=" $4
+    System::Call 'kernel32::OpenEventW(i 2, i 0, w "Local\AutoBackup.Setup.$4") p.r5'
     FileOpen $0 "$EXEDIR\args.txt" a
     FileSeek $0 0 END
     FileWrite $0 "args=$scenario"
     FileClose $0
+    System::Call 'kernel32::SetEvent(p r5)'
+    System::Call 'kernel32::CloseHandle(p r5)'
     SetErrorLevel 0
     Quit
   ${EndIf}
@@ -55,6 +61,11 @@ FunctionEnd
   ${NSD_GetState} $RunAsAdmin $1
   ${NSD_GetState} $SkipLaunch $3
   ${NSD_GetState} $mui.FinishPage.ShowReadme $2
+  ${If} ${admin} == 1
+  ${AndIf} $LaunchChoice != $RunAsAdmin
+    SetErrorLevel ${__LINE__}
+    Quit
+  ${EndIf}
   ${If} "$0$1$3$2" != "${normal}${admin}${skip}${shortcut}"
     SetErrorLevel ${__LINE__}
     Quit
@@ -110,11 +121,12 @@ Function .onInstSuccess
     Sleep 500
     IfFileExists "$INSTDIR\args.txt" failed passed
   verifyAdmin:
-    ; ExecWait must finish the short launcher, never wait for the UI process.
+    ; Only the process receiving the matching setup ID can acknowledge launch.
+    System::Call 'kernel32::GetCurrentProcessId() i.r4'
     FileOpen $0 "$INSTDIR\args.txt" r
     FileRead $0 $2
     FileClose $0
-    StrCmp $2 "args=--setup-admin" passed failed
+    StrCmp $2 "args=--require-admin --setup=$4" passed failed
   failed:
     SetErrorLevel 2
     Return

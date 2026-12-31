@@ -331,6 +331,7 @@ dependencies = [
  "jni",
  "keycode",
  "keyring",
+ "libc",
  "librqbit",
  "objc2",
  "objc2-app-kit",

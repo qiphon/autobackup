@@ -22,23 +22,26 @@ export function reasonFor(error: unknown): Reason {
     if (/焦点|失焦|focus/i.test(text)) return "focus";
     if (/限流|频率|rate limit/i.test(text)) return "rate";
     if (/签名|校验|checksum|digest/i.test(text)) return "verify";
-    if (/请在对方电脑上|仅允许键盘输入|请先(允许|开启)键盘共享/.test(text)) return "remoteControl";
+    if (/请在对方电脑上|请确认对方已升级并允许本机控制键鼠|仅允许键盘输入|请先(允许|开启)键盘共享/.test(text)) return "remoteControl";
+    // Native input can stop locally before a request reaches the peer.
+    if (/输入积压，已停止控制|跨屏控制会话已结束或正在使用|无法启动(后台跨屏控制|跨屏发送线程)/.test(text)) return "busy";
+    if (/跨屏控制会话已结束|跨屏发送线程已退出|请重新进入跨屏控制|请先开启共享|请先连接设备/.test(text)) return "offline";
     if (/请先停止当前|同时最多|服务不可用/.test(text)) return "busy";
     if (/需要 X11/.test(text)) return "unsupported";
     if (/对方拒绝|对端拒绝|被拒绝配对/.test(text)) return "refused";
     if (/配对码|尚未配对|先配对|重新配对/.test(text)) return "pair";
     if (/空间不足|磁盘已满|ENOSPC|QuotaExceeded/i.test(text)) return "space";
-    if (/权限|辅助功能|录屏授权|NotAllowedError|permission|EACCES/i.test(text)) return "denied";
+    if (/权限|辅助功能|录屏授权|仅主窗口可操作鼠标|NotAllowedError|permission|EACCES/i.test(text)) return "denied";
     if (/令牌|授权|登录|过期|认证/.test(text)) return "auth";
     if (/不支持|NotSupported/i.test(text)) return "unsupported";
     if (/共享已关闭|共享未开启|断开|断线|离线|disconnected/i.test(text)) return "offline";
     if (/网络|连接|附近设备发现|重连|中断|network|fetch|ECONN/i.test(text)) return "network";
-    if (/屏幕尺寸|光标|指针|移入控制窗口/.test(text)) return "display";
+    if (/屏幕尺寸|没有主屏幕|缺少返回位置|光标|指针|移入控制窗口/.test(text)) return "display";
     if (/找不到|未找到|不存在|ENOENT|NotFound/i.test(text)) return "missing";
     if (/解码|codec|decode/i.test(text)) return "decode";
     if (/无法保存|无法写入|无法读取文件|磁盘|存储|目录|empty read/.test(text)) return "storage";
     if (/繁忙|正在进行|并发|busy/i.test(text)) return "busy";
-    if (/无效|格式|invalid|SyntaxError/i.test(text)) return "invalid";
+    if (/无效|格式|键鼠数据过大|invalid|SyntaxError/i.test(text)) return "invalid";
   } catch { /* An exception may have throwing getters. */ }
   return "unknown";
 }

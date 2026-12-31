@@ -11,7 +11,7 @@ use super::{
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
+    NSApplication, NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
     NSEventType as Kind, NSF14FunctionKey, NSFloatingWindowLevel, NSPanel, NSScreen,
     NSScrollLockFunctionKey, NSTextInputClient, NSTextView, NSWindowCollectionBehavior as Behavior,
     NSWindowStyleMask,
@@ -240,6 +240,7 @@ impl State {
 }
 
 struct Sampler {
+    coalescing: bool,
     timer: Retained<NSTimer>,
     activity: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     output: Arc<Output>,
@@ -248,6 +249,7 @@ struct Sampler {
 impl Drop for Sampler {
     fn drop(&mut self) {
         self.timer.invalidate();
+        NSEvent::setMouseCoalescingEnabled(self.coalescing);
         self.output.stop(Ok(()));
         // SAFETY: This is the original activity token and its only end call.
         unsafe { NSProcessInfo::processInfo().endActivity(&self.activity) };
@@ -267,6 +269,9 @@ pub(super) fn attach(id: u32, stream: Stream) -> Result<Arc<Output>, String> {
             return Err("跨屏控制会话已结束。".into());
         }
         let output = Arc::new(Output::new(stream, s.scale, s.renewed));
+        output
+            .timing
+            .activation(NSApplication::sharedApplication(s.panel.mtm()).isActive());
         let _ = s.panel.ivars().output.set(output.clone());
         // SAFETY: InputPanel implements samplePointer: with a single NSTimer
         // argument. Creation, callback and invalidation all run on AppKit.
@@ -287,7 +292,12 @@ pub(super) fn attach(id: u32, stream: Stream) -> Result<Arc<Output>, String> {
         );
         // SAFETY: Install on the current (main) run loop, including tracking modes.
         unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        // In panel fallback mode, request each movement while this session
+        // is active. Restore the process setting on every exit path.
+        let coalescing = NSEvent::isMouseCoalescingEnabled();
+        NSEvent::setMouseCoalescingEnabled(false);
         s.sampler = Some(Sampler {
+            coalescing,
             timer,
             activity,
             output: output.clone(),
@@ -564,7 +574,13 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool, bool)> {
         }
         let now = Instant::now();
         let locked = match &s.sampler {
-            Some(sampler) => sampler.output.renew(now)?,
+            Some(sampler) => {
+                sampler
+                    .output
+                    .timing
+                    .activation(NSApplication::sharedApplication(s.panel.mtm()).isActive());
+                sampler.output.renew(now)?
+            }
             None => false,
         };
         s.renewed = now;

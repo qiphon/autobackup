@@ -19,6 +19,8 @@ mod receiver;
 mod stream;
 #[cfg(any(target_os = "macos", test))]
 mod timing;
+#[cfg(any(target_os = "macos", test))]
+mod transmit;
 #[cfg(any(windows, test))]
 mod touchpad;
 #[cfg(windows)]
@@ -360,6 +362,7 @@ pub async fn mouse_send(
     let sharing = shared(window.app_handle()).await?;
     let sender = PointerSender::new(
         &sharing,
+        sharing.client()?,
         &link,
         keyboard.unwrap_or(false),
         typing.unwrap_or(false),
@@ -380,6 +383,7 @@ struct PointerSender {
 impl PointerSender {
     async fn new(
         sharing: &autobackup_lan::sharing::Sharing,
+        client: reqwest::Client,
         link: &str,
         keyboard: bool,
         typing: bool,
@@ -392,7 +396,7 @@ impl PointerSender {
             (false, false) => "pointer",
         };
         Ok(Self {
-            client: sharing.client()?,
+            client,
             endpoint,
             url: format!("{link}/{endpoint}"),
             key,
@@ -629,17 +633,18 @@ async fn drive_panel(
     window: &WebviewWindow,
     id: u32,
     link: String,
-    mut challenge: String,
+    challenge: String,
     route: stream::Route,
 ) -> Result<Option<[f64; 2]>, String> {
     let keyboard = route.keyboard;
     let state = stream::Stream::new(route)?;
     let sharing = shared(window.app_handle()).await?;
-    let (_, mut connection) = sharing
+    let (_, connection) = sharing
         .watch_connection(&link)
         .await
         .ok_or("设备已断开。")?;
-    let sender = PointerSender::new(&sharing, &link, keyboard, false).await?;
+    let sender = PointerSender::new(&sharing, sharing.dedicated_client()?, &link, keyboard, false)
+        .await?;
     drop(sharing);
     // Stop accepting local input before any wait for the main run loop,
     // including on lost connections, cancellation and transport errors.
@@ -657,34 +662,9 @@ async fn drive_panel(
         app: window.app_handle(),
         output: on_main(window, move |_| mac::attach(id, state)).await??,
     };
-    let feed = &controller.output.feed;
-    loop {
-        // No main-window dispatch per frame. Only one authenticated request
-        // may be in flight, even if newer movement is already available.
-        let next = tokio::select! {
-            biased;
-            _ = connection.changed() => return Err("设备已断开。".into()),
-            next = feed.next() => next?,
-        };
-        let Some((packet, target)) = next else {
-            return Ok(None);
-        };
-        let start = Instant::now();
-        let response = tokio::select! {
-            biased;
-            _ = connection.changed() => return Err("设备已断开。".into()),
-            result = sender.send(challenge, Some(packet)) => result,
-        };
-        controller.output.timing.reply(start.elapsed());
-        let (reply, swipe) = response?;
-        challenge = reply.ok_or("跨屏授权已失效。")?;
-        if let Some(action) = swipe {
-            feed.confirm(action);
-        }
-        if target.is_some() {
-            return Ok(target);
-        }
-    }
+    transmit::start(controller.output.clone(), sender, challenge, connection)?
+        .await
+        .map_err(|_| "跨屏发送线程已退出。")?
 }
 
 #[tauri::command]

@@ -1015,6 +1015,7 @@ it("warns before a Mac crossing when system gestures will stay local and opens s
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
   expect(view.text()).toContain("三指、四指");
+  expect(view.text()).toContain("后台跨屏鼠标可能卡顿");
   expect(calls("mouse_gesture_access")).toEqual([{request:false}]);
   await click("打开辅助功能");
   expect(calls("mouse_gesture_access").at(-1)).toEqual({request:true});
@@ -1026,6 +1027,7 @@ it("warns before a Mac crossing when system gestures will stay local and opens s
   window.dispatchEvent(new Event("focus"));
   await flushPromises();
   expect(view.text()).toContain("无法拦截系统手势");
+  expect(view.text()).toContain("后台跨屏鼠标可能卡顿");
   expect(calls("mouse_gesture_access").at(-1)).toEqual({request:false});
   await click("重新检查");
   expect(calls("mouse_gesture_access").at(-1)).toEqual({request:false});
@@ -1034,5 +1036,6 @@ it("warns before a Mac crossing when system gestures will stay local and opens s
   await flushPromises();
   expect(view.text()).not.toContain("打开输入监控");
   expect(view.text()).not.toContain("无法拦截系统手势");
+  expect(view.text()).not.toContain("后台跨屏鼠标可能卡顿");
   expect(calls("mouse_send")).toHaveLength(0);
 });

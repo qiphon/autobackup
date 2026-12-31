@@ -4,6 +4,7 @@ use super::{
     Packet,
     gesture::{Gesture, Phase, Swipe},
     input::Stroke,
+    timing::Timing,
 };
 use serde::Deserialize;
 use std::{
@@ -27,7 +28,8 @@ pub(super) struct Feed {
 #[derive(Default)]
 struct Pending {
     actions: VecDeque<Queued>,
-    motion: Option<Packet>,
+    motion: Option<(Packet, Instant)>,
+    merged_motion: u64,
     buttons: u8,
     target: Option<[f64; 2]>,
     ended: Option<Result<(), String>>,
@@ -136,7 +138,7 @@ impl Feed {
             // input after the user has pulled back across the boundary.
             q.actions.clear();
             q.target = target;
-            q.motion = Some(packet);
+            q.motion = Some((packet, Instant::now()));
         } else if action {
             q.motion = None;
             let merged = !discrete
@@ -164,8 +166,13 @@ impl Feed {
                     q.ended = Some(Err("输入积压，已停止控制。".into()));
                 }
             }
+        } else if let Some((latest, _)) = &mut q.motion {
+            // Keep the first enqueue time. Replacing it with each sample
+            // would hide a stalled sender during continuous movement.
+            *latest = packet;
+            q.merged_motion += 1;
         } else {
-            q.motion = Some(packet);
+            q.motion = Some((packet, Instant::now()));
         }
         let running = q.ended.is_none() && q.target.is_none();
         drop(q);
@@ -182,22 +189,36 @@ impl Feed {
         self.ready.notify_one();
     }
 
+    #[cfg(test)]
     pub async fn next(&self) -> Result<Option<(Packet, Option<[f64; 2]>)>, String> {
+        self.next_timed(&Timing::default()).await
+    }
+
+    pub async fn next_timed(
+        &self,
+        timing: &Timing,
+    ) -> Result<Option<(Packet, Option<[f64; 2]>)>, String> {
         loop {
             {
                 let mut q = self.pending.lock().map_err(|_| "鼠标服务不可用")?;
                 if let Some(end) = &q.ended {
                     return end.clone().map(|()| None);
                 }
-                if let Some(Queued {
+                let next = if let Some(Queued {
                     packet, queued_at, ..
                 }) = q.actions.pop_front()
                 {
                     q.sending = Some(queued_at);
-                    return Ok(Some((packet, None)));
-                }
-                if let Some(packet) = q.motion.take() {
-                    return Ok(Some((packet, q.target)));
+                    Some((packet, queued_at))
+                } else {
+                    q.motion.take()
+                };
+                if let Some((packet, queued_at)) = next {
+                    let target = q.target;
+                    let merged = std::mem::take(&mut q.merged_motion);
+                    drop(q);
+                    timing.queued(queued_at.elapsed(), merged);
+                    return Ok(Some((packet, target)));
                 }
             }
             // notify_one retains a permit if the producer wins this race.
@@ -632,29 +653,42 @@ mod tests {
         assert_eq!(PERIOD, Duration::from_millis(8));
         let mut state = Stream::new(route()).unwrap();
         let feed = Feed::default();
+        let timing = Timing::default();
         let first = state
             .update(5., 0., Events::default(), PERIOD)
             .unwrap()
             .unwrap();
         assert!(feed.push(first, None));
-        let (sent, _) = feed.next().await.unwrap().unwrap();
+        let (sent, _) = feed.next_timed(&timing).await.unwrap().unwrap();
         // Simulate a delayed ACK while 64 more AppKit samples arrive.
-        for _ in 0..64 {
+        let delay = Duration::from_millis(512);
+        for i in 0..64 {
             let p = state
                 .update(3., 1., Events::default(), PERIOD)
                 .unwrap()
                 .unwrap();
             assert!(feed.push(p, None));
+            if i == 0 {
+                feed.pending.lock().unwrap().motion.as_mut().unwrap().1 -= delay;
+            }
         }
-        let (latest, _) = feed.next().await.unwrap().unwrap();
+        let (latest, _) = feed.next_timed(&timing).await.unwrap().unwrap();
         assert_eq!((latest.x, latest.y), (sent.x + 64 * 102, sent.y + 64 * 61));
-        assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
+        assert!(
+            tokio::time::timeout(PERIOD, feed.next_timed(&timing))
+                .await
+                .is_err()
+        );
+        let stats = timing.finish().unwrap();
+        assert_eq!((stats.dequeued, stats.merged_motion), (2, 63));
+        assert!(stats.longest_queue >= delay);
     }
 
     #[tokio::test]
     async fn scroll_burst_keeps_sub_line_pixels_and_never_fills_the_click_queue() {
         let mut state = Stream::new(route()).unwrap();
         let feed = Feed::default();
+        let timing = Timing::default();
         // More than 32 precise samples arrive during one delayed reply.
         for i in 0..128 {
             let events = Events {
@@ -670,12 +704,14 @@ mod tests {
         }
         let mut lines = [0, 0];
         for (buttons, pixels) in [(0, [-128, 64]), (1, [-2, 1]), (1, [-126, 63])] {
-            let (p, _) = feed.next().await.unwrap().unwrap();
+            let (p, _) = feed.next_timed(&timing).await.unwrap().unwrap();
             assert_eq!((p.buttons, p.pixels), (buttons, Some(pixels)));
             lines[0] += p.horizontal;
             lines[1] += p.wheel;
         }
         assert_eq!(lines, [-6, 3]); // fallback for older and non-Mac peers
+        let stats = timing.finish().unwrap();
+        assert_eq!((stats.dequeued, stats.merged_motion), (3, 0));
         assert!(tokio::time::timeout(PERIOD, feed.next()).await.is_err());
     }
 

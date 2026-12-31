@@ -32,11 +32,24 @@ pub(crate) struct Details {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 pub(crate) struct MouseTiming {
+    pub foreground: bool,
+    pub background: bool,
+    pub qos_failures: u64,
+    pub permissions: Option<(bool, bool)>,
     pub native: u64,
     pub panel: u64,
     pub warps: u64,
+    pub tap_timeouts: u64,
+    pub tap_disabled: u64,
+    pub deliveries: u64,
+    pub slow_delivery: u64,
+    pub longest_delivery: std::time::Duration,
     pub intervals: u64,
     pub slow_intervals: u64,
+    pub dequeued: u64,
+    pub slow_queue: u64,
+    pub longest_queue: std::time::Duration,
+    pub merged_motion: u64,
     pub requests: u64,
     pub slow_requests: u64,
     pub total: std::time::Duration,
@@ -95,19 +108,62 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
         #[cfg(any(target_os = "macos", test))]
         {
             let s = details.timing.as_ref()?;
+            match (s.foreground, s.background) {
+                (true, true) => parts.push("前后台切换".into()),
+                (true, false) => parts.push("前台".into()),
+                (false, true) => parts.push("后台".into()),
+                _ => {}
+            }
+            if let Some((accessibility, monitoring)) = s.permissions {
+                let grant = |ok| if ok { "已授权" } else { "未授权" };
+                parts.push(format!(
+                    "辅助功能{}，输入监控{}",
+                    grant(accessibility),
+                    grant(monitoring)
+                ));
+            }
+            if s.qos_failures > 0 {
+                parts.push(format!("交互优先级设置失败 {} 次", s.qos_failures));
+            }
             parts.push(format!(
                 "原生位移 {}，面板位移 {}，回中 {}",
                 s.native, s.panel, s.warps
             ));
+            if s.native == 0 && s.panel > 0 {
+                parts.push("仅面板采集，请检查 Mac 的辅助功能和输入监控权限".into());
+            }
+            if s.tap_timeouts > 0 || s.tap_disabled > 0 {
+                parts.push(format!(
+                    "原生事件监听超时 {} 次，停用 {} 次",
+                    s.tap_timeouts, s.tap_disabled
+                ));
+            }
+            if s.deliveries > 0 {
+                parts.push(format!(
+                    "系统事件投递超过 16 ms {}/{}，最长 {} ms",
+                    s.slow_delivery,
+                    s.deliveries,
+                    s.longest_delivery.as_millis()
+                ));
+            }
             if s.intervals > 0 {
                 parts.push(format!(
-                    "连续位移间隔超过 16 ms {}/{}",
+                    "连续位移采集间隔超过 16 ms {}/{}",
                     s.slow_intervals, s.intervals
+                ));
+            }
+            if s.dequeued > 0 {
+                parts.push(format!(
+                    "等待发送超过 16 ms {}/{}，最长 {} ms，合并纯移动 {} 次",
+                    s.slow_queue,
+                    s.dequeued,
+                    s.longest_queue.as_millis(),
+                    s.merged_motion
                 ));
             }
             if s.requests > 0 {
                 parts.push(format!(
-                    "请求超过 16 ms {}/{}，平均 {:.1} ms，最长 {} ms",
+                    "请求往返超过 16 ms {}/{}，平均 {:.1} ms，最长 {} ms",
                     s.slow_requests,
                     s.requests,
                     s.total.as_secs_f64() * 1000.0 / s.requests as f64,
@@ -134,9 +190,13 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH
         ));
-        if let Some(build) = option_env!("GITHUB_RUN_NUMBER").and_then(|n| n.parse::<u64>().ok()) {
-            parts.push(format!("构建 {build}"));
-        }
+        #[cfg(windows)]
+        parts.push(crate::windows_admin::launch_description());
+    }
+    if matches!(event, "startup" | "mouse_timing")
+        && let Some(build) = option_env!("GITHUB_RUN_NUMBER").and_then(|n| n.parse::<u64>().ok())
+    {
+        parts.push(format!("构建 {build}"));
     }
     // event has already been matched against an exact key above.
     Some(format!("{} [{}]", parts.join(" · "), event))
@@ -280,10 +340,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ab-log-motion-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         MouseTiming {
+            background: true,
+            permissions: Some((true, false)),
+            qos_failures: 1,
             native: 42,
             panel: 1,
+            tap_timeouts: 2,
+            tap_disabled: 1,
+            deliveries: 42,
+            slow_delivery: 1,
+            longest_delivery: std::time::Duration::from_millis(123),
             intervals: 40,
             slow_intervals: 2,
+            dequeued: 3,
+            slow_queue: 2,
+            longest_queue: std::time::Duration::from_millis(38),
+            merged_motion: 6,
             requests: 3,
             slow_requests: 1,
             total: std::time::Duration::from_millis(39),
@@ -294,9 +366,37 @@ mod tests {
         let lines = log_store::page(&dir, 0).unwrap().0;
         assert_eq!(lines.lines().count(), 1);
         assert!(lines.contains("原生位移 42，面板位移 1"));
-        assert!(lines.contains("2/40"));
-        assert!(lines.contains("1/3，平均 13.0 ms，最长 24 ms [mouse_timing]"));
+        assert!(lines.contains("后台 · 辅助功能已授权，输入监控未授权 · 交互优先级设置失败 1 次"));
+        assert!(lines.contains("原生事件监听超时 2 次，停用 1 次"));
+        assert!(lines.contains("系统事件投递超过 16 ms 1/42，最长 123 ms"));
+        assert!(lines.contains("采集间隔超过 16 ms 2/40"));
+        assert!(lines.contains("等待发送超过 16 ms 2/3，最长 38 ms，合并纯移动 6 次"));
+        assert!(lines.contains("请求往返超过 16 ms 1/3，平均 13.0 ms，最长 24 ms"));
+        let startup = format_entry("startup", "ok", &Details::default()).unwrap();
+        if let Some((_, build)) = startup.split_once("构建 ") {
+            let number = build.split_whitespace().next().unwrap();
+            assert!(lines.contains(&format!("构建 {number} [mouse_timing]")));
+        } else {
+            assert!(lines.contains("最长 24 ms [mouse_timing]"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_panel_motion_without_native_samples_suggests_checking_permissions() {
+        for (native, panel, hint) in [(0, 0, false), (1, 0, false), (0, 1, true), (1, 1, false)] {
+            let details = Details {
+                timing: Some(Box::new(MouseTiming {
+                    native,
+                    panel,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let line = format_entry("mouse_timing", "stop", &details).unwrap();
+            assert_eq!(line.contains("辅助功能和输入监控权限"), hint);
+            assert!(!line.contains("16 ms"));
+        }
     }
 
     #[test]
