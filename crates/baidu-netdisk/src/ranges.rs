@@ -15,9 +15,31 @@ use std::{
     time::Duration,
 };
 
-pub(super) const MIN_PARALLEL: u64 = 1024 * 1024;
-const MAX_PART: u64 = 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+pub(super) const MIN_PARALLEL: u64 = MIB;
 const MAX_LANES: u64 = 8;
+
+// Larger desktop files amortize HTTP round trips and worker handoffs.
+// Keep smaller jobs responsive to a single slow connection. Mobile stays
+// within its existing 16 MiB payload budget, even on a multi-GiB download.
+fn max_part(size: u64) -> u64 {
+    if cfg!(any(target_os = "android", target_os = "ios")) || size < 64 * MIB {
+        MIB
+    } else if size < 128 * MIB {
+        2 * MIB
+    } else {
+        4 * MIB
+    }
+}
+
+/// Per-request deadline for one range, scaled to the chosen part size.
+pub fn part_timeout(size: u64) -> Duration {
+    Duration::from_secs(60 * (max_part(size) / MIB))
+}
+
+fn buffer_count(lanes: u64, part: u64) -> u64 {
+    (2 * lanes).min(40 * MIB / part)
+}
 
 pub(super) fn strong_tag(value: &str) -> bool {
     value
@@ -128,12 +150,31 @@ pub fn parallel_download(
     out: &mut impl Write,
     written: impl FnMut(&[u8]),
 ) -> io::Result<bool> {
+    download_ranges(request, size, etag, None, out, written)
+}
+
+pub(super) fn download_ranges(
+    request: impl Fn() -> RequestBuilder + Sync,
+    size: u64,
+    etag: Option<&str>,
+    probe: Option<u8>,
+    out: &mut impl Write,
+    written: impl FnMut(&[u8]),
+) -> io::Result<bool> {
     if size < MIN_PARALLEL || etag.is_some_and(|v| !strong_tag(v)) {
         return Ok(false);
     }
     let lanes = size.div_ceil(512 * 1024).min(MAX_LANES);
-    let part = size.div_ceil(lanes).min(MAX_PART);
+    let part = size.div_ceil(lanes).min(max_part(size));
     ordered(size, lanes, part, out, written, |offset, buf, stopped| {
+        // Hold the probe in the first buffer until the initial ranges
+        // validate. Failed negotiation can still fall back to a clean GET.
+        if offset == 0
+            && let Some(byte) = probe
+        {
+            buf[0] = byte;
+            return read_part(&request, 1, size, etag, &mut buf[1..], stopped);
+        }
         read_part(&request, offset, size, etag, buf, stopped)
     })
 }
@@ -185,15 +226,15 @@ fn ordered(
         }
         drop(ready);
         // Each buffer is a token. A fast worker can claim another range as
-        // soon as it finishes, but a stalled first range can never leave more
-        // than 2 * 8 * 1 MiB outstanding across both queues and all workers.
+        // soon as it finishes. Even a stalled first range cannot grow the
+        // total payload beyond the buffer budget across queues and workers.
         let mut offsets = (0..size.div_ceil(part)).map(|i| i * part);
         let mut schedule = |buffer| {
             if let Some(offset) = offsets.next() {
                 dispatch.send((offset, buffer)).unwrap();
             }
         };
-        for _ in 0..2 * lanes {
+        for _ in 0..buffer_count(lanes, part) {
             schedule(Vec::new());
         }
 
@@ -236,6 +277,23 @@ fn ordered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_files_reduce_round_trips_without_unbounded_prefetch() {
+        let mobile = cfg!(any(target_os = "android", target_os = "ios"));
+        for (mib, desktop_part) in [(32, 1), (63, 1), (64, 2), (127, 2), (128, 4), (2048, 4)] {
+            let size = mib * MIB;
+            let part = max_part(size);
+            assert_eq!(part, if mobile { MIB } else { desktop_part * MIB });
+            assert_eq!(part_timeout(size).as_secs(), 60 * (part / MIB));
+            let slots = buffer_count(MAX_LANES, part);
+            assert!(slots > MAX_LANES);
+            assert!(slots * part <= if mobile { 16 * MIB } else { 40 * MIB });
+            if mib == 128 && !mobile {
+                assert_eq!(size.div_ceil(part), 32);
+            }
+        }
+    }
 
     #[test]
     fn orders_ranges_and_rejects_ignored_requests() {

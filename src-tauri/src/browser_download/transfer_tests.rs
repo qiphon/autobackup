@@ -13,6 +13,15 @@ const MIB: usize = 1024 * 1024;
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Parallel,
+    SmallUntagged,
+    SmallCancel,
+    SmallOverflow,
+    BadPrefix,
+    Mislabeled,
+    DuplicateRange,
+    Refused,
+    PartialNoTag,
+    PrefixInterrupted,
     Interrupted,
     Changed,
     Ignored,
@@ -20,7 +29,7 @@ enum Case {
     Cancel,
 }
 
-fn headers(socket: &TcpStream) -> Option<(usize, usize)> {
+fn headers(socket: &TcpStream, index: usize) -> Option<(usize, usize)> {
     let lines = BufReader::new(socket)
         .lines()
         .map(Result::unwrap)
@@ -32,7 +41,11 @@ fn headers(socket: &TcpStream) -> Option<(usize, usize)> {
     let range = lines
         .lines()
         .find_map(|h| h.strip_prefix("range: bytes="))?;
-    assert!(lines.contains("if-range: \"v1\""));
+    if index == 0 {
+        assert!(!lines.contains("if-range:"));
+    } else {
+        assert!(lines.contains("if-range: \"v1\""));
+    }
     let (start, end) = range.split_once('-').unwrap();
     Some((start.parse().unwrap(), end.parse::<usize>().unwrap() + 1))
 }
@@ -49,6 +62,11 @@ impl Drop for Stop<'_> {
 fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
     let size = if case == Case::Parallel {
         4 * MIB
+    } else if matches!(
+        case,
+        Case::SmallUntagged | Case::SmallCancel | Case::SmallOverflow
+    ) {
+        128 * 1024
     } else {
         2 * MIB
     };
@@ -61,6 +79,7 @@ fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
     let dir = tempfile::tempdir().unwrap();
     let (sender, signal) = tokio::sync::watch::channel(false);
     let total = AtomicU64::new(0);
+    let reports = AtomicU64::new(0);
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         let peer = scope.spawn(|| {
@@ -70,15 +89,25 @@ fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
                 if done.load(Ordering::Acquire) {
                     break;
                 }
-                let range = headers(&s);
                 let index = requests.len();
+                let range = headers(&s, index);
                 requests.push(range);
                 let data = &data;
                 let sender = &sender;
                 scope.spawn(move || {
-                    if case == Case::Cancel && range.is_some() {
-                        sender.send_replace(true);
-                        // Cancellation must interrupt a stalled headers read.
+                    if case == Case::SmallOverflow && index == 0 {
+                        write!(s, "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-{}/{size}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",size-1,size+1).unwrap();
+                        let _ = s.write_all(&vec![0;size+1]);
+                        let _ = s.write_all(b"\r\n0\r\n\r\n");
+                        return;
+                    }
+                    if case == Case::SmallCancel || (case == Case::Cancel && index == 1) {
+                        if case == Case::SmallCancel {
+                            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").unwrap();
+                        } else {
+                            sender.send_replace(true);
+                        }
+                        // Cancellation must interrupt stalled headers and bodies.
                         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                         match s.read(&mut [0]) {
                             Ok(0) => (),
@@ -87,24 +116,37 @@ fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
                         }
                         return;
                     }
+                    if case == Case::Refused && range.is_some() {
+                        write!(s, "HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                        return;
+                    }
                     let (start, end) = range.unwrap_or((0, size));
+                    let end = end.min(size);
                     let tag = match case {
                         Case::Weak => "W/\"v1\"",
                         Case::Changed if index > 0 => "\"v2\"",
                         _ => "\"v1\"",
                     };
-                    let advertised = if case == Case::Ignored { "" } else { "Accept-Ranges: bytes\r\n" };
+                    let etag = if matches!(case, Case::SmallUntagged | Case::PartialNoTag) {
+                        String::new()
+                    } else {
+                        format!("ETag: {tag}\r\n")
+                    };
                     let (status, extra, bytes) = if range.is_some() && case != Case::Ignored {
-                        ("206 Partial Content", format!("Content-Range: bytes {}-{}/{size}\r\n",start,end-1), &data[start..end])
+                        let first = if case == Case::BadPrefix { 1 } else { start };
+                        let header = format!("Content-Range: bytes {first}-{}/{size}\r\n",end-1);
+                        let status = if case == Case::Mislabeled { "200 OK" } else { "206 Partial Content" };
+                        let header = if case == Case::DuplicateRange { header.repeat(2) } else { header };
+                        (status, header, &data[start..end])
                     } else {
                         ("200 OK", String::new(), &data[..])
                     };
-                    // Some sockets close early when a sibling fails or takes a suffix.
-                    let _ = write!(s, "HTTP/1.1 {status}\r\nConnection: close\r\n{advertised}{extra}ETag: {tag}\r\nContent-Length: {}\r\n\r\n", bytes.len());
-                    if case == Case::Interrupted && index == 1 {
+                    let _ = write!(s, "HTTP/1.1 {status}\r\nConnection: close\r\n{extra}{etag}Content-Length: {}\r\n\r\n", bytes.len());
+                    if (case == Case::Interrupted && index == 1)
+                        || (case == Case::PrefixInterrupted && index == 0) {
                         s.write_all(&bytes[..65537]).unwrap();
                     } else if case == Case::Changed && index == 0 {
-                        let _ = s.write_all(&vec![0; size]);
+                        let _ = s.write_all(&vec![0; bytes.len()]);
                     } else {
                         let _ = s.write_all(bytes);
                     }
@@ -122,7 +164,11 @@ fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
             &|delta, length| {
                 if delta == 0 {
                     total.store(0, Ordering::Relaxed);
+                    if case == Case::SmallCancel && length.is_some() {
+                        sender.send_replace(true);
+                    }
                 } else {
+                    reports.fetch_add(1, Ordering::Relaxed);
                     assert_eq!(length, Some(size as u64));
                     assert!(total.fetch_add(delta, Ordering::Relaxed) + delta <= size as u64);
                 }
@@ -131,7 +177,7 @@ fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
         );
         drop(stop);
         let requests = peer.join().unwrap();
-        if case == Case::Cancel {
+        if matches!(case, Case::Cancel | Case::SmallCancel) {
             assert_eq!(outcome.unwrap_err(), "下载已中断。");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         } else {
@@ -139,6 +185,9 @@ fn exercise(case: Case) -> Vec<Option<(usize, usize)>> {
             assert_eq!(name, "file.bin");
             assert_eq!(std::fs::read(file.path()).unwrap(), data);
             assert_eq!(total.load(Ordering::Relaxed), size as u64);
+            if case == Case::SmallUntagged {
+                assert_eq!(reports.load(Ordering::Relaxed), 1);
+            }
         }
         requests
     })
@@ -151,7 +200,7 @@ fn parallel_uses_the_first_get_and_counts_each_byte_once() {
     assert_eq!(
         requests,
         [
-            None,
+            Some((0, MIB)),
             Some((MIB, 2 * MIB)),
             Some((2 * MIB, 3 * MIB)),
             Some((3 * MIB, 4 * MIB))
@@ -163,22 +212,75 @@ fn parallel_uses_the_first_get_and_counts_each_byte_once() {
 fn interrupted_part_resumes_even_with_an_unflushed_prefix() {
     assert_eq!(
         exercise(Case::Interrupted),
-        [None, Some((MIB, 2 * MIB)), Some((MIB + 65537, 2 * MIB))]
+        [
+            Some((0, MIB)),
+            Some((MIB, 2 * MIB)),
+            Some((MIB + 65537, 2 * MIB))
+        ]
     );
 }
 
 #[test]
 fn etag_change_discards_every_staged_byte_before_restarting() {
-    assert_eq!(exercise(Case::Changed), [None, Some((MIB, 2 * MIB)), None]);
+    assert_eq!(
+        exercise(Case::Changed),
+        [Some((0, MIB)), Some((MIB, 2 * MIB)), None]
+    );
 }
 
 #[test]
-fn weak_tag_or_ignored_range_uses_untouched_full_response() {
-    assert_eq!(exercise(Case::Weak), [None]);
-    assert_eq!(exercise(Case::Ignored), [None, Some((MIB, 2 * MIB))]);
+fn resume_interrupted_first_range_without_redownloading_the_prefix() {
+    let mut ranges = exercise(Case::PrefixInterrupted);
+    ranges.sort();
+    assert_eq!(
+        ranges,
+        [Some((0, MIB)), Some((65537, MIB)), Some((MIB, 2 * MIB))]
+    );
+}
+
+#[test]
+fn weak_or_invalid_prefix_requires_a_clean_full_request() {
+    for case in [
+        Case::Weak,
+        Case::PartialNoTag,
+        Case::BadPrefix,
+        Case::Mislabeled,
+        Case::DuplicateRange,
+        Case::Refused,
+    ] {
+        assert_eq!(exercise(case), [Some((0, MIB)), None]);
+    }
+}
+
+#[test]
+fn complete_responses_need_only_one_request_even_without_a_validator() {
+    for case in [Case::Ignored, Case::SmallUntagged] {
+        assert_eq!(exercise(case), [Some((0, MIB))]);
+    }
 }
 
 #[test]
 fn cancel_aborts_stalled_ranges_and_removes_the_staging_file() {
     exercise(Case::Cancel);
+    exercise(Case::SmallCancel);
+}
+
+#[test]
+fn reuse_public_client_only_on_the_same_runtime_without_cookies() {
+    // Reuse of the client is deterministic. Whether an individual TCP
+    // socket has returned to its idle pool yet depends on scheduling.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let other = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let create = || Err("needs a new client");
+    initial_client(runtime.handle(), false, fresh_client).unwrap();
+    assert!(initial_client(runtime.handle(), false, create).is_ok());
+    assert!(initial_client(runtime.handle(), true, create).is_err());
+    assert!(initial_client(other.handle(), false, create).is_err());
+    assert!(initial_client(runtime.handle(), false, create).is_ok());
+}
+
+#[test]
+fn oversized_chunked_small_file_is_discarded_before_a_full_retry() {
+    assert_eq!(exercise(Case::SmallOverflow), [Some((0, MIB)), None]);
 }

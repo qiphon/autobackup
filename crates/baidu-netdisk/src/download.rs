@@ -392,32 +392,40 @@ impl BaiduClient {
         // support without parking an unused full GET alongside the workers.
         // If a redirector ignores Range, consume its 200 response directly.
         // The probe can become the full body. RequestBuilder::timeout
-        // covers the entire response, so cap only confirmed 1 MiB ranges.
+        // covers the entire response, so cap only confirmed ranges.
         let timeout = Duration::from_secs(3600);
         let mut full = None;
         let mut complete = false;
         if size >= crate::ranges::MIN_PARALLEL {
             match self.open_source(source, Some((0, 0)), timeout) {
                 Ok((_, response)) if response.status() == 200 => full = Some(response),
-                Ok((link, response)) if response.status() == 206 => {
+                Ok((link, mut response)) if response.status() == 206 => {
                     let tag = response
                         .headers()
                         .get("etag")
                         .and_then(|v| v.to_str().ok())
                         .filter(|v| crate::ranges::strong_tag(v))
                         .map(str::to_owned);
-                    let valid = crate::ranges::valid_range(&response, 0, 0, size)
-                        && response.take(2).read_to_end(&mut Vec::new()).ok() == Some(1);
-                    if valid && (tag.is_some() || checksum.is_some()) {
-                        complete = crate::parallel_download(
+                    let mut probe = [0];
+                    if (tag.is_some() || checksum.is_some())
+                        && crate::ranges::valid_range(&response, 0, 0, size)
+                        && response.read_exact(&mut probe).is_ok()
+                        && matches!(response.read(&mut [0]), Ok(0))
+                    {
+                        drop(response);
+                        // Scale the existing 60 s/MiB deadline so slow CDNs
+                        // can finish a larger part without forced restarts.
+                        let timeout = crate::ranges::part_timeout(size);
+                        complete = crate::ranges::download_ranges(
                             || {
                                 self.http
                                     .get(link.clone())
-                                    .timeout(Duration::from_secs(60))
+                                    .timeout(timeout)
                                     .header("User-Agent", "pan.baidu.com")
                             },
                             size,
                             tag.as_deref(),
+                            Some(probe[0]),
                             output,
                             &mut record,
                         )?;
@@ -651,10 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn download_probes_once_and_verifies_digest_without_a_strong_etag() {
+    fn download_reuses_probe_and_verifies_digest_without_a_strong_etag() {
         let mut server = mockito::Server::new();
         let data: Vec<_> = (0..crate::ranges::MIN_PARALLEL)
-            .map(|i| (i % 251) as u8)
+            .map(|i| ((i + 7) % 251) as u8)
             .collect();
         let size = data.len();
         let client = BaiduClient::new().unwrap();
@@ -667,8 +675,8 @@ mod tests {
             .with_body(&data[..1])
             .create();
         let mut ranges = Vec::new();
-        for from in [0, size / 2] {
-            let end = from + size / 2;
+        // The probe contributes byte zero. No successful range repeats it.
+        for (from, end) in [(1, size / 2), (size / 2, size)] {
             let range = format!("{from}-{}", end - 1);
             ranges.push(
                 server
@@ -689,6 +697,43 @@ mod tests {
         for part in ranges {
             part.assert();
         }
+    }
+
+    #[test]
+    fn rejected_ranges_do_not_prepend_the_probe_to_a_fresh_full_get() {
+        let mut server = mockito::Server::new();
+        let size = crate::ranges::MIN_PARALLEL as usize;
+        let probe = server
+            .mock("GET", "/file")
+            .match_header("range", "bytes=0-0")
+            .with_status(206)
+            .with_header("etag", "\"v1\"")
+            .with_header("content-range", &format!("bytes 0-0/{size}"))
+            .with_body("a")
+            .create();
+        let refused = server
+            .mock("GET", "/file")
+            .match_header("if-range", "\"v1\"")
+            .with_status(416)
+            .expect_at_least(1)
+            .create();
+        let full = server
+            .mock("GET", "/file")
+            .match_header("range", mockito::Matcher::Missing)
+            .with_header("etag", "\"v2\"")
+            .with_body(vec![b'b'; size])
+            .create();
+        let item = source(&server, size, None);
+        let mut out = Vec::new();
+        BaiduClient::new()
+            .unwrap()
+            .download_source(&item, &mut out)
+            .unwrap();
+        probe.assert();
+        refused.assert();
+        full.assert();
+        assert_eq!(out.len(), size);
+        assert!(out.iter().all(|&v| v == b'b'));
     }
 
     #[test]

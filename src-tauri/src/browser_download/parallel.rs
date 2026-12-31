@@ -3,7 +3,7 @@
 use super::{Report, Transfer, strong_etag};
 use reqwest::{
     Response, StatusCode,
-    header::{ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_RANGE, IF_RANGE, RANGE},
+    header::{CONTENT_ENCODING, CONTENT_RANGE, IF_RANGE, RANGE},
 };
 use std::{
     cell::Cell,
@@ -19,7 +19,7 @@ const BUFFER: usize = 128 * 1024;
 const IDLE: Duration = Duration::from_secs(20);
 
 fn lanes(size: u64) -> usize {
-    if size < MIB {
+    if size <= MIB {
         return 1;
     }
     let cap = if cfg!(any(target_os = "android", target_os = "ios")) || size < 48 * MIB {
@@ -38,91 +38,116 @@ fn identity(response: &Response) -> bool {
         .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
-// Half-open byte ranges. Changing a slow lane's end and assigning the suffix
-// to a free lane is synchronous. No await can intervene between those steps.
+// Use the first MiB as both the probe and the first piece of the file.
+// A complete response never needs a validator, even if the server used 206.
+pub(super) enum Prefix {
+    Complete(u64),
+    Partial(Parts),
+}
+
+pub(super) struct Parts {
+    pub(super) length: u64,
+    tag: String,
+    header_delay: Duration,
+}
+
+fn prefix(response: &Response, header_delay: Duration) -> Option<Prefix> {
+    let mut values = response.headers().get_all(CONTENT_RANGE).iter();
+    let (last, length) = values
+        .next()?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes 0-")?
+        .split_once('/')?;
+    if values.next().is_some()
+        || !identity(response)
+        || !last.bytes().all(|b| b.is_ascii_digit())
+        || !length.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let length = length.parse::<u64>().ok()?;
+    let end = last.parse::<u64>().ok()?.checked_add(1)?;
+    if end != length.min(MIB) || response.content_length().is_some_and(|n| n != end) {
+        return None;
+    }
+    if length == end {
+        return Some(Prefix::Complete(length));
+    }
+    Some(Prefix::Partial(Parts {
+        length,
+        tag: strong_etag(response)?,
+        header_delay,
+    }))
+}
+
+pub(super) async fn open(
+    transfer: &Transfer,
+    ranged: bool,
+) -> Result<(Response, Option<Prefix>), reqwest::Error> {
+    if ranged {
+        let started = Instant::now();
+        let response = transfer
+            .get(&transfer.url)
+            .header(RANGE, format!("bytes=0-{}", MIB - 1))
+            .send()
+            .await?;
+        match response.status().as_u16() {
+            206 => {
+                if let Some(prefix) = prefix(&response, started.elapsed()) {
+                    return Ok((response, Some(prefix)));
+                }
+            }
+            200 if response.headers().contains_key(CONTENT_RANGE) => {}
+            // Some origins reject Range, including for zero-length files.
+            400 | 403 | 405 | 416 | 501 => {}
+            _ => return Ok((response, None)),
+        }
+        // Drop unverifiable bytes before opening a clean single stream.
+    }
+    Ok((transfer.get(&transfer.url).send().await?, None))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     next: u64,
     end: u64,
 }
 
-struct Lane {
-    span: Cell<Span>,
-    started: Cell<(u64, Instant)>,
-}
-
-impl Lane {
-    fn lagging(&self, now: Instant) -> bool {
-        // A warm connection can finish before the others have even received
-        // their headers. Don't redownload data still in the TCP buffers.
-        let (base, since) = self.started.get();
-        let Span { next, end } = self.span.get();
-        let done = next - base;
-        let left = end - next;
-        done > 0
-            && left >= 2 * MIB
-            && left >= 2 * done
-            && now.saturating_duration_since(since) >= Duration::from_millis(250)
-    }
-}
-
+// Assign disjoint half-open ranges only once. Short pieces let fast workers
+// take more of the remaining file without racing bytes already on the wire.
 struct Plan {
-    active: Vec<Lane>,
     unassigned: Cell<u64>,
     length: u64,
     part: u64,
-    splits_left: Cell<usize>,
 }
 
 impl Plan {
-    fn new(length: u64, count: usize) -> Self {
-        let part = length.div_ceil(count as u64).min(MAX_PART);
-        let mut start = 0;
-        let mut active = Vec::with_capacity(count);
-        for _ in 0..count {
-            if start == length {
-                break;
-            }
-            let end = (start + part).min(length);
-            active.push(Lane {
-                span: Cell::new(Span { next: start, end }),
-                started: Cell::new((start, Instant::now())),
-            });
-            start = end;
-        }
+    fn new(length: u64, count: usize, header_delay: Duration) -> Self {
+        let remaining = length - MIB;
+        // Usually leave a second round for faster workers. When headers
+        // are slow, save a round trip by using fewer, larger pieces.
+        let target = if header_delay >= Duration::from_millis(80) {
+            count
+        } else {
+            2 * count - 1
+        };
+        let parts = (target as u64).min(remaining.div_ceil(MIB));
         Self {
-            active,
-            unassigned: Cell::new(start),
+            unassigned: Cell::new(MIB),
             length,
-            part,
-            splits_left: Cell::new(count * 2),
+            part: remaining.div_ceil(parts).min(MAX_PART),
         }
     }
 
-    fn claim(&self, now: Instant) -> Option<Span> {
+    fn claim(&self) -> Option<Span> {
         let next = self.unassigned.get();
-        if next < self.length {
-            let end = next.saturating_add(self.part).min(self.length);
-            self.unassigned.set(end);
-            return Some(Span { next, end });
+        if next == self.length {
+            return None;
         }
-        // Limit speculative requests and keep small tails on warm sockets.
-        let budget = self.splits_left.get().checked_sub(1)?;
-        let slow = &self
-            .active
-            .iter()
-            .filter(|lane| lane.lagging(now))
-            .max_by_key(|lane| {
-                let span = lane.span.get();
-                span.end - span.next
-            })?
-            .span;
-        let Span { next, end } = slow.get();
-        let remaining = end - next;
-        let mid = next + remaining / 2;
-        self.splits_left.set(budget);
-        slow.set(Span { next, end: mid });
-        Some(Span { next: mid, end })
+        let end = next.saturating_add(self.part).min(self.length);
+        self.unassigned.set(end);
+        Some(Span { next, end })
     }
 }
 
@@ -204,9 +229,8 @@ impl Download<'_> {
 
     async fn receive(
         &self,
-        lane: &Cell<Span>,
+        span: &mut Span,
         mut response: Response,
-        wire_end: u64,
         buffer: &mut Vec<u8>,
     ) -> Result<(), Failure> {
         loop {
@@ -214,127 +238,78 @@ impl Download<'_> {
                 .await
                 .map_err(|_| Failure::Retry)?
                 .map_err(|_| Failure::Retry)?;
-            // Re-read the limit after *every* await. Another lane may now
-            // own the suffix of this response, even during a partial retry.
-            let Span { next, end } = lane.get();
             let Some(chunk) = chunk else {
-                return if next == end {
+                return if span.next == span.end {
                     Ok(())
                 } else {
                     Err(Failure::Retry)
                 };
             };
-            if chunk.len() as u64 > wire_end - next {
+            if chunk.len() as u64 > span.end - span.next {
                 return Err(Failure::Restart);
             }
-            let take = (end - next).min(chunk.len() as u64) as usize;
-            let cursor = next + take as u64;
-            if buffer.is_empty() && take >= BUFFER {
-                self.write(next, &chunk[..take])?;
+            let cursor = span.next + chunk.len() as u64;
+            if buffer.is_empty() && chunk.len() >= BUFFER {
+                self.write(span.next, &chunk)?;
             } else {
-                buffer.extend_from_slice(&chunk[..take]);
-                if buffer.len() >= BUFFER || cursor == end {
+                buffer.extend_from_slice(&chunk);
+                if buffer.len() >= BUFFER || cursor == span.end {
                     self.write(cursor - buffer.len() as u64, buffer)?;
                     buffer.clear();
                 }
             }
-            lane.set(Span { next: cursor, end });
-            if cursor == end && end < wire_end {
-                return Ok(());
-            }
+            span.next = cursor;
         }
     }
 
-    async fn worker(
-        &self,
-        slot: &Lane,
-        mut initial: Option<(Response, u64)>,
-    ) -> Result<(), Failure> {
+    async fn worker(&self, mut initial: Option<Response>) -> Result<(), Failure> {
         let mut buffer = Vec::with_capacity(BUFFER);
-        let lane = &slot.span;
-        loop {
-            slot.started.set((lane.get().next, Instant::now()));
+        let mut work = if initial.is_some() {
+            Some(Span { next: 0, end: MIB })
+        } else {
+            self.plan.claim()
+        };
+        while let Some(mut span) = work {
             let mut retries = 0;
             loop {
-                let span = lane.get();
                 let opened = match initial.take() {
-                    Some(pair) => Ok(pair),
-                    None => self.request(span).await.map(|r| (r, span.end)),
+                    Some(response) => Ok(response),
+                    None => self.request(span).await,
                 };
                 let result = match opened {
-                    Ok((response, end)) => self.receive(lane, response, end, &mut buffer).await,
+                    Ok(response) => self.receive(&mut span, response, &mut buffer).await,
                     Err(error) => Err(error),
                 };
                 match result {
                     Ok(()) => break,
                     // Keep the buffered prefix. Resume only from the first
                     // missing byte, with the same validator on every attempt.
-                    Err(Failure::Retry) if retries < 2 && lane.get().next < lane.get().end => {
+                    Err(Failure::Retry) if retries < 2 && span.next < span.end => {
                         retries += 1;
                         tokio::time::sleep(Duration::from_millis(120 * retries)).await;
                     }
                     Err(error) => return Err(error),
                 }
             }
-            let Some(work) = self.plan.claim(Instant::now()) else {
-                return Ok(());
-            };
-            lane.set(work);
+            work = self.plan.claim();
         }
+        Ok(())
     }
-
-    async fn run(&self, original: Response) -> Result<Option<Response>, Failure> {
-        let mut second = None;
-        if !original.headers().contains_key(ACCEPT_RANGES) {
-            // Servers need not advertise Range. Probe with a real part and
-            // retain the untouched GET on rejection, avoiding a full restart.
-            let span = self.plan.active[1].span.get();
-            match self.request(span).await {
-                Ok(response) => second = Some((response, span.end)),
-                Err(_) => return Ok(Some(original)),
-            }
-        }
-        // The initial full GET supplies the prefix, never an idle extra
-        // connection. A failed future drops all in-flight requests immediately.
-        let mut first = Some((original, self.plan.length));
-        let jobs = self
-            .plan
-            .active
-            .iter()
-            .map(|lane| self.worker(lane, first.take().or_else(|| second.take())));
-        futures_util::future::try_join_all(jobs).await?;
-        Ok(None)
-    }
-}
-
-pub(super) enum Outcome {
-    Complete,
-    Single(Response),
-    Restart,
 }
 
 pub(super) fn start(
     transfer: &Transfer,
     response: Response,
+    parts: Parts,
     file: &File,
     report: &Report<'_>,
-) -> Result<Outcome, &'static str> {
-    let Some(length) = response.content_length() else {
-        return Ok(Outcome::Single(response));
-    };
+) -> Result<bool, &'static str> {
+    let Parts {
+        length,
+        tag,
+        header_delay,
+    } = parts;
     let count = lanes(length);
-    if count < 2
-        || !identity(&response)
-        || response
-            .headers()
-            .get(ACCEPT_RANGES)
-            .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"bytes"))
-    {
-        return Ok(Outcome::Single(response));
-    }
-    let Some(tag) = strong_etag(&response) else {
-        return Ok(Outcome::Single(response));
-    };
     let source = if super::github_asset(response.url()) || super::action_archive(&transfer.url) {
         response.url().clone()
     } else {
@@ -344,15 +319,17 @@ pub(super) fn start(
         transfer,
         source,
         tag,
-        plan: Plan::new(length, count),
+        plan: Plan::new(length, count, header_delay),
         output: file,
         report,
     };
-    match transfer.wait(job.run(response)) {
-        Some(Ok(None)) if file.metadata().is_ok_and(|m| m.len() == length) => Ok(Outcome::Complete),
-        Some(Ok(Some(original))) => Ok(Outcome::Single(original)),
+    // A failed future drops all in-flight requests immediately.
+    let mut first = Some(response);
+    let jobs = (0..count).map(|_| job.worker(first.take()));
+    match transfer.wait(futures_util::future::try_join_all(jobs)) {
+        Some(Ok(_)) => Ok(file.metadata().is_ok_and(|m| m.len() == length)),
         Some(Err(Failure::Disk)) => Err("无法写入下载文件，请检查剩余存储空间。"),
-        _ => Ok(Outcome::Restart),
+        _ => Ok(false),
     }
 }
 
@@ -361,58 +338,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn range_boundaries_cover_the_file_once() {
-        for length in [0, 1, 11, MIB + 1, MAX_PART * 28 + 1] {
-            let plan = Plan::new(length, 4);
-            let mut written = 0;
-            for lane in &plan.active {
-                let Span { next, end } = lane.span.get();
-                assert_eq!(next, written);
-                written = end;
-                lane.span.set(Span { next: end, end });
+    fn slow_headers_use_fewer_disjoint_requests() {
+        let length = 32 * MIB;
+        for (delay, expected) in [(0, 15), (100, 8)] {
+            let plan = Plan::new(length, lanes(length), Duration::from_millis(delay));
+            let mut offset = MIB;
+            for _ in 0..expected {
+                let span = plan.claim().unwrap();
+                assert_eq!(span.next, offset);
+                offset = span.end;
             }
-            while let Some(Span { next, end }) = plan.claim(Instant::now()) {
+            assert_eq!(offset, length);
+            assert!(plan.claim().is_none());
+        }
+    }
+
+    #[test]
+    fn range_boundaries_cover_the_file_once() {
+        for length in [MIB + 1, 2 * MIB, 9 * MIB + 1, 32 * MIB, MAX_PART * 28 + 1] {
+            let plan = Plan::new(length, lanes(length), Duration::ZERO);
+            let mut written = MIB;
+            while let Some(Span { next, end }) = plan.claim() {
                 assert_eq!(next, written);
                 assert!(end > next && end - next <= MAX_PART);
                 written = end;
             }
             assert_eq!(written, length);
+            // Even when all issued requests are still in flight.
+            assert_eq!(plan.claim(), None);
         }
-        assert_eq!(lanes(MIB - 1), 1);
-        assert_eq!(lanes(MIB), 2);
+        assert_eq!(lanes(MIB), 1);
+        assert_eq!(lanes(MIB + 1), 2);
         assert_eq!(lanes(32 * MIB), 8);
         assert!(lanes(u64::MAX) <= 12);
-    }
-
-    #[test]
-    fn fast_lane_only_takes_the_unreceived_tail() {
-        let plan = Plan::new(16 * MIB, 2);
-        plan.active[0].span.set(Span {
-            next: 8 * MIB,
-            end: 8 * MIB,
-        });
-        let start = Instant::now();
-        plan.active[1].started.set((8 * MIB, start));
-        assert_eq!(plan.claim(start + IDLE), None);
-        plan.active[1].span.set(Span {
-            next: 10 * MIB,
-            end: 16 * MIB,
-        });
-        assert_eq!(plan.claim(start), None);
-        let extra = plan.claim(start + IDLE).unwrap();
-        assert_eq!(
-            extra,
-            Span {
-                next: 13 * MIB,
-                end: 16 * MIB
-            }
-        );
-        assert_eq!(
-            plan.active[1].span.get(),
-            Span {
-                next: 10 * MIB,
-                end: extra.next
-            }
-        );
     }
 }

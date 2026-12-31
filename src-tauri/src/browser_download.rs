@@ -198,26 +198,26 @@ impl Transfer {
         mut response: Response,
         output: &mut File,
         total: Option<u64>,
-        limit: Option<u64>,
         report: &Report<'_>,
-    ) -> io::Result<Option<u64>> {
+    ) -> io::Result<bool> {
         self.wait(async {
             let mut written = 0u64;
             loop {
                 let chunk = match response.chunk().await {
                     Ok(Some(chunk)) => chunk,
-                    Ok(None) => return Ok(Some(written)),
-                    Err(_) => return Ok(None),
+                    Ok(None) => break,
+                    Err(_) => return Ok(false),
                 };
                 written = written.saturating_add(chunk.len() as u64);
-                if *self.signal.borrow() || limit.is_some_and(|max| written > max) {
-                    return Ok(None);
+                if *self.signal.borrow() || total.is_some_and(|max| written > max) {
+                    return Ok(false);
                 }
                 output.write_all(&chunk)?;
                 report(chunk.len() as u64, total);
             }
+            Ok(total.is_none_or(|n| n == written) && !*self.signal.borrow())
         })
-        .unwrap_or(Ok(None))
+        .unwrap_or(Ok(false))
     }
 
     fn get(&self, target: &Url) -> reqwest::RequestBuilder {
@@ -264,6 +264,31 @@ fn fresh_client() -> Result<Client, &'static str> {
         .map_err(|_| "无法启动下载。")
 }
 
+fn initial_client(
+    runtime: &tokio::runtime::Handle,
+    authenticated: bool,
+    create: impl FnOnce() -> Result<Client, &'static str>,
+) -> Result<Client, &'static str> {
+    if authenticated {
+        return create();
+    }
+    // Reuse public connections for consecutive downloads on this blocking
+    // thread. Never pool across runtimes or persist browser cookies here.
+    thread_local! {
+        static PUBLIC: std::cell::RefCell<Option<(tokio::runtime::Id, Client)>> = const { std::cell::RefCell::new(None) };
+    }
+    PUBLIC.with_borrow_mut(|slot| {
+        if let Some((id, client)) = slot
+            && *id == runtime.id()
+        {
+            return Ok(client.clone());
+        }
+        let client = create()?;
+        *slot = Some((runtime.id(), client.clone()));
+        Ok(client)
+    })
+}
+
 pub(crate) fn download(
     url: Url,
     suggested: Option<String>,
@@ -288,13 +313,14 @@ pub(crate) fn download(
     } else {
         None
     };
-    let client = fresh_client()?;
+    let runtime = tokio::runtime::Handle::current();
+    let client = initial_client(&runtime, cookie.is_some(), fresh_client)?;
     let mut transfer = Transfer {
         client,
         url,
         cookie,
         user_agent,
-        runtime: tokio::runtime::Handle::current(),
+        runtime,
         signal,
     };
     // Retry from the durable link, never from a previous attempt's signed redirect.
@@ -307,8 +333,8 @@ pub(crate) fn download(
                 .ok_or("下载已中断。")?;
             transfer.client = fresh_client()?;
         }
-        let response = match transfer
-            .wait(async { transfer.get(&transfer.url).send().await })
+        let (response, prefix) = match transfer
+            .wait(parallel::open(&transfer, attempt == 0))
             .ok_or("下载已中断。")?
         {
             Ok(r) => r,
@@ -340,7 +366,7 @@ pub(crate) fn download(
             suggested.clone(),
             directory,
             report,
-            attempt == 0,
+            prefix,
         )? {
             Some((mut file, name)) => {
                 if archive {
@@ -355,15 +381,31 @@ pub(crate) fn download(
     Err("文件传输中断或不完整，请检查网络后重试。")
 }
 
+async fn read_small(mut response: Response, length: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(length);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > length - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    (bytes.len() == length).then_some(bytes)
+}
+
 fn save_response(
     transfer: &Transfer,
     response: Response,
     suggested: Option<String>,
     directory: &Path,
     report: &Report<'_>,
-    allow_parallel: bool,
+    prefix: Option<parallel::Prefix>,
 ) -> Result<Option<(tempfile::NamedTempFile, String)>, &'static str> {
-    if response.status() != reqwest::StatusCode::OK {
+    if prefix.is_none()
+        && (response.status() != reqwest::StatusCode::OK
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE))
+    {
         return Err("服务器没有返回完整文件。");
     }
     let name = suggested
@@ -407,27 +449,48 @@ fn save_response(
     {
         return Err("下载链接返回了网页，请确认登录状态或重新获取文件链接。");
     }
-    let mut file =
-        tempfile::NamedTempFile::new_in(directory).map_err(|_| "无法创建下载临时文件。")?;
-    let length = response.content_length();
-    report(0, length);
-    let response = if allow_parallel {
-        match parallel::start(transfer, response, file.as_file(), report)? {
-            parallel::Outcome::Complete => return Ok(Some((file, filename(&name)))),
-            parallel::Outcome::Single(original) => original,
-            // Discard this entire temporary file, including any out-of-order
-            // writes. The next attempt reopens the durable URL in single mode.
-            parallel::Outcome::Restart => return Ok(None),
+    let stage = || tempfile::NamedTempFile::new_in(directory).map_err(|_| "无法创建下载临时文件。");
+    let length = match prefix {
+        Some(parallel::Prefix::Partial(parts)) => {
+            let file = stage()?;
+            report(0, Some(parts.length));
+            // A failed job drops this entire file. The next attempt reopens
+            // the durable URL in single mode.
+            let complete = parallel::start(transfer, response, parts, file.as_file(), report)?;
+            return Ok(complete.then(|| (file, filename(&name))));
         }
-    } else {
-        response
+        Some(parallel::Prefix::Complete(length)) => Some(length),
+        None => response.content_length(),
     };
-    let actual = transfer
-        .copy_response(response, file.as_file_mut(), length, length, report)
-        .map_err(|_| "无法写入下载文件，请检查剩余存储空间。")?;
-    if actual.is_none() || (length.is_some() && length != actual) {
-        return Ok(None);
-    }
+    report(0, length);
+    // Overlap creation of the staging file with receiving a small body on
+    // the I/O runtime. Bound memory even for chunked, malformed responses.
+    let mut file = if let Some(len) = length.filter(|&n| n <= 256 * 1024) {
+        let mut reader = transfer.runtime.spawn(read_small(response, len as usize));
+        let mut file = stage().inspect_err(|_| reader.abort())?;
+        let Some(Ok(Some(bytes))) = transfer.wait(&mut reader) else {
+            reader.abort();
+            return Ok(None);
+        };
+        if *transfer.signal.borrow() {
+            return Ok(None);
+        }
+        if !bytes.is_empty() {
+            file.write_all(&bytes)
+                .map_err(|_| "无法写入下载文件，请检查剩余存储空间。")?;
+            report(len, length);
+        }
+        file
+    } else {
+        let mut file = stage()?;
+        if !transfer
+            .copy_response(response, file.as_file_mut(), length, report)
+            .map_err(|_| "无法写入下载文件，请检查剩余存储空间。")?
+        {
+            return Ok(None);
+        }
+        file
+    };
     file.flush().map_err(|_| "无法保存下载文件。")?;
     Ok(Some((file, filename(&name))))
 }
@@ -516,7 +579,7 @@ mod tests {
         ))
         .unwrap();
         let server = std::thread::spawn(move || {
-            for (path, status, reply) in [
+            for (index, (path, status, reply)) in [
                 (
                     "/asset.apk",
                     "302 Found",
@@ -529,14 +592,18 @@ mod tests {
                     "Location: /fresh\r\nContent-Length: 0\r\n\r\n",
                 ),
                 ("/fresh", "200 OK", "Content-Length: 8\r\n\r\ncomplete"),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
                 let request = lines.next().unwrap();
                 assert!(request.starts_with(&format!("GET {path} ")), "{request}");
-                for header in lines.take_while(|line| !line.is_empty()) {
-                    assert!(!header.to_ascii_lowercase().starts_with("range:"));
-                }
+                let ranged = lines
+                    .take_while(|line| !line.is_empty())
+                    .any(|h| h.eq_ignore_ascii_case("range: bytes=0-1048575"));
+                assert_eq!(ranged, index < 2);
                 // 每条连接只处理一次请求，明确告知客户端不要在重定向时复用它。
                 write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\n{reply}").unwrap();
             }

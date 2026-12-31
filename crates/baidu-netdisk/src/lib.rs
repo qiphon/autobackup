@@ -9,7 +9,7 @@ pub use download::{
 pub mod loopback;
 mod oauth;
 mod ranges;
-pub use ranges::parallel_download;
+pub use ranges::{parallel_download, part_timeout};
 mod upload;
 
 pub use oauth::{DEVICE_VERIFICATION_URL, DeviceCode, OAuthApp, Tokens};
