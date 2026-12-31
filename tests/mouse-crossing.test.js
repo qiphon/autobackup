@@ -9,6 +9,7 @@ vi.mock("../src/diagnostics", () => ({ invoke: vi.fn() }));
 const main = [0, 0, 1920, 1080, 1];
 const left = [-2560, -400, 2560, 1600, 2];
 const displays = [main, left];
+const macReady = {accessibility:true, monitoring:true, tap:true};
 
 it.each([
   [1919, 0, false, true, 0, [1903, 0]],
@@ -59,6 +60,7 @@ beforeEach(async () => {
   handshake = async () => "first-token";
   invoke.mockReset().mockImplementation(async (cmd, args) => {
     if (cmd === "screen_platform") return "macos";
+    if (cmd === "mouse_gesture_access") return macReady;
     if (cmd === "mouse_position") return args.mode === "edge" ? point : delta;
     if (cmd === "mouse_send") return args.packet ? "next-token" : handshake();
     if (cmd === "mouse_lease" || cmd === "clip_lease") return allowed && !args.stop;
@@ -1005,37 +1007,116 @@ it("does not undo a minimize during activation and can cross on the next edge", 
   expect(calls("mouse_show_error")).toHaveLength(0);
 });
 
-it("warns before a Mac crossing when system gestures will stay local and opens settings only on request", async () => {
+async function showMacPermissions(check) {
   view.unmount();
   const normal = invoke.getMockImplementation();
   invoke.mockClear();
-  let missing = "accessibility";
   invoke.mockImplementation((cmd,args) => cmd === "mouse_gesture_access"
-    ? Promise.resolve(missing) : normal(cmd,args));
+    ? check(args) : normal(cmd,args));
   view = mount(MouseShare,{props:{peers}});
   await flushPromises();
-  expect(view.text()).toContain("三指、四指");
-  expect(view.text()).toContain("后台跨屏鼠标可能卡顿");
+}
+
+const permissions = '[aria-label="Mac 跨屏权限"]';
+const neither = {accessibility:false, monitoring:false, tap:null};
+it("shows both missing permissions and opens only the Mac pane chosen by the user", async () => {
+  await showMacPermissions(async () => neither);
+  const panel = view.get(permissions);
+  expect(panel.text()).toContain("三指、四指");
+  expect(panel.text()).toContain("后台跨屏鼠标可能卡顿");
+  expect(panel.text()).toContain("打开辅助功能");
+  expect(panel.text()).toContain("打开输入监控");
+  expect(panel.text().match(/未检测到授权/g)).toHaveLength(2);
+  expect(panel.text()).toContain("旧条目");
+  expect(panel.text()).toContain("AutoBackup.app");
+  expect(panel.text()).toContain("⌘Q");
+  expect(calls("mouse_reveal_app")).toHaveLength(0);
   expect(calls("mouse_gesture_access")).toEqual([{request:false}]);
+  await click("打开输入监控");
   await click("打开辅助功能");
-  expect(calls("mouse_gesture_access").at(-1)).toEqual({request:true});
-  missing = "monitoring";
-  window.dispatchEvent(new Event("focus"));
-  await flushPromises();
-  expect(view.text()).toContain("打开输入监控");
-  missing = "tap";
-  window.dispatchEvent(new Event("focus"));
-  await flushPromises();
-  expect(view.text()).toContain("无法拦截系统手势");
-  expect(view.text()).toContain("后台跨屏鼠标可能卡顿");
-  expect(calls("mouse_gesture_access").at(-1)).toEqual({request:false});
   await click("重新检查");
-  expect(calls("mouse_gesture_access").at(-1)).toEqual({request:false});
-  missing = "ready";
+  expect(calls("mouse_gesture_access")).toEqual([
+    {request:false}, {request:true, permission:"monitoring"},
+    {request:true, permission:"accessibility"}, {request:false},
+  ]);
+  expect(calls("mouse_send")).toHaveLength(0);
+});
+
+it.each([
+  ["accessibility", "辅助功能", "输入监控"],
+  ["monitoring", "输入监控", "辅助功能"],
+])("updates %s independently after returning from System Settings", async (permission, granted, missing) => {
+  let status = neither;
+  await showMacPermissions(async () => status);
+  status = {...neither, [permission]:true};
   window.dispatchEvent(new Event("focus"));
   await flushPromises();
-  expect(view.text()).not.toContain("打开输入监控");
-  expect(view.text()).not.toContain("无法拦截系统手势");
-  expect(view.text()).not.toContain("后台跨屏鼠标可能卡顿");
-  expect(calls("mouse_send")).toHaveLength(0);
+  const panel = view.get(permissions);
+  expect(panel.text()).toContain(granted);
+  expect(panel.text()).toContain("已授权");
+  expect(panel.text()).not.toContain("打开" + granted);
+  expect(panel.text()).toContain("打开" + missing);
+  expect(panel.text()).toContain("未检测到授权");
+  expect(panel.text()).not.toContain("无法拦截系统手势");
+  status = macReady;
+  window.dispatchEvent(new Event("focus"));
+  await flushPromises();
+  expect(view.find(permissions).exists()).toBe(false);
+  expect(calls("mouse_gesture_access")).toEqual([{request:false}, {request:false}, {request:false}]);
+});
+
+it("offers both Mac panes for stale grants until the system tap works", async () => {
+  let status = {...macReady, tap:false};
+  await showMacPermissions(async () => status);
+  const panel = view.get(permissions);
+  expect(panel.text()).toContain("无法拦截系统手势");
+  expect(panel.text()).toContain("后台跨屏鼠标可能卡顿");
+  expect(panel.text()).toContain("移除旧条目");
+  expect(panel.text()).toContain("重新添加");
+  expect(panel.text()).toContain("⌘Q");
+  expect(panel.text()).toContain("在访达中显示当前应用");
+  await click("打开辅助功能");
+  await click("打开输入监控");
+  status = macReady;
+  await click("重新检查");
+  expect(calls("mouse_gesture_access")).toEqual([
+    {request:false}, {request:true, permission:"accessibility"},
+    {request:true, permission:"monitoring"}, {request:false},
+  ]);
+  expect(view.find(permissions).exists()).toBe(false);
+});
+
+it("reveals only the running Mac app on click and does not expose paths after a failure", async () => {
+  await showMacPermissions(async () => neither);
+  invoke.mockRejectedValueOnce("private path");
+  await click("在访达中显示当前应用");
+  const panel = view.get(permissions);
+  expect(panel.get('[role="alert"]').text()).toContain("未能在访达中显示");
+  expect(panel.text()).not.toContain("private");
+  await click("在访达中显示当前应用");
+  expect(panel.find('[role="alert"]').exists()).toBe(false);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "mouse_reveal_app"))
+    .toEqual([["mouse_reveal_app"], ["mouse_reveal_app"]]);
+  expect(calls("mouse_gesture_access")).toEqual([{request:false}]);
+});
+
+it("keeps both Mac settings links after an error and ignores stale responses", async () => {
+  const pending = Promise.withResolvers();
+  let status = neither;
+  await showMacPermissions(async ({permission}) => {
+    if (permission === "accessibility") throw "private error";
+    if (permission === "monitoring") return pending.promise;
+    return status;
+  });
+  await click("打开辅助功能");
+  expect(view.get(permissions).get('[role="alert"]').text()).toContain("未能打开");
+  expect(view.text()).not.toContain("private");
+  await click("打开输入监控");
+  status = macReady;
+  window.dispatchEvent(new Event("focus"));
+  await flushPromises();
+  expect(view.find(permissions).exists()).toBe(false);
+  pending.resolve(neither);
+  await flushPromises();
+  expect(view.find(permissions).exists()).toBe(false);
 });

@@ -12,6 +12,8 @@ mod mac_hid;
 mod mac_swipe;
 mod modifiers;
 mod motion;
+#[cfg(any(target_os = "macos", test))]
+mod panel_motion;
 #[cfg(target_os = "macos")]
 mod quartz;
 mod receiver;
@@ -575,9 +577,33 @@ pub(crate) fn desktop_swipe(
 pub async fn mouse_gesture_access(
     window: WebviewWindow,
     request: bool,
-) -> Result<&'static str, String> {
+    permission: Option<quartz::Permission>,
+) -> Result<quartz::Access, String> {
     main_only(&window)?;
-    on_main(&window, move |_| quartz::access(request)).await?
+    on_main(&window, move |_| quartz::access(request, permission)).await?
+}
+
+// The webview cannot supply a path. Reveal the running bundle so the user
+// can replace stale entries for other copies in macOS Privacy & Security.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn mouse_reveal_app(window: WebviewWindow) -> Result<(), String> {
+    main_only(&window)?;
+    let exe = std::env::current_exe().map_err(|_| "无法定位当前应用。")?;
+    let app = exe
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(|dir| dir.parent()?.parent())
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+        .ok_or("未找到当前应用程序包。")?;
+    std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(app)
+        .status()
+        .ok()
+        .filter(|s| s.success())
+        .map(|_| ())
+        .ok_or_else(|| "无法在访达中显示当前应用。".into())
 }
 
 #[cfg(target_os = "macos")]

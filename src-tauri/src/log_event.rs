@@ -32,6 +32,10 @@ pub(crate) struct Details {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 pub(crate) struct MouseTiming {
+    pub entered_active: Option<bool>,
+    pub mouse_tap: Option<bool>,
+    pub pinned: Option<bool>,
+    pub panel_polls: u64,
     pub foreground: bool,
     pub background: bool,
     pub qos_failures: u64,
@@ -108,14 +112,30 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
         #[cfg(any(target_os = "macos", test))]
         {
             let s = details.timing.as_ref()?;
+            if let Some(active) = s.entered_active {
+                parts.push(
+                    if active {
+                        "进入时本应用在前台"
+                    } else {
+                        "进入时其他应用在前台"
+                    }
+                    .into(),
+                );
+            }
             match (s.foreground, s.background) {
-                (true, true) => parts.push("前后台切换".into()),
-                (true, false) => parts.push("前台".into()),
-                (false, true) => parts.push("后台".into()),
+                (true, true) => parts.push("控制时前后台切换".into()),
+                (true, false) => parts.push("控制时本应用在前台".into()),
+                (false, true) => parts.push("控制时本应用在后台".into()),
                 _ => {}
             }
             if let Some((accessibility, monitoring)) = s.permissions {
-                let grant = |ok| if ok { "已授权" } else { "未授权" };
+                let grant = |ok| {
+                    if ok {
+                        "已授权"
+                    } else {
+                        "未检测到授权"
+                    }
+                };
                 parts.push(format!(
                     "辅助功能{}，输入监控{}",
                     grant(accessibility),
@@ -129,6 +149,33 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
                 "原生位移 {}，面板位移 {}，回中 {}",
                 s.native, s.panel, s.warps
             ));
+            if let Some(active) = s.mouse_tap {
+                parts.push(
+                    if active {
+                        "原生鼠标监听已建立"
+                    } else {
+                        "原生鼠标监听未建立"
+                    }
+                    .into(),
+                );
+            }
+            if s.panel > 0 {
+                parts.push(format!(
+                    "面板事件 {}，位置补采 {}",
+                    s.panel.saturating_sub(s.panel_polls),
+                    s.panel_polls
+                ));
+            }
+            if let Some(pinned) = s.pinned {
+                parts.push(
+                    if pinned {
+                        "面板光标已固定"
+                    } else {
+                        "面板光标未固定"
+                    }
+                    .into(),
+                );
+            }
             if s.native == 0 && s.panel > 0 {
                 parts.push("仅面板采集，请检查 Mac 的辅助功能和输入监控权限".into());
             }
@@ -366,7 +413,9 @@ mod tests {
         let lines = log_store::page(&dir, 0).unwrap().0;
         assert_eq!(lines.lines().count(), 1);
         assert!(lines.contains("原生位移 42，面板位移 1"));
-        assert!(lines.contains("后台 · 辅助功能已授权，输入监控未授权 · 交互优先级设置失败 1 次"));
+        assert!(
+            lines.contains("后台 · 辅助功能已授权，输入监控未检测到授权 · 交互优先级设置失败 1 次")
+        );
         assert!(lines.contains("原生事件监听超时 2 次，停用 1 次"));
         assert!(lines.contains("系统事件投递超过 16 ms 1/42，最长 123 ms"));
         assert!(lines.contains("采集间隔超过 16 ms 2/40"));
@@ -380,6 +429,27 @@ mod tests {
             assert!(lines.contains("最长 24 ms [mouse_timing]"));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn panel_log_distinguishes_entry_focus_from_control_and_mouse_tap_status() {
+        let details = Details {
+            timing: Some(Box::new(MouseTiming {
+                entered_active: Some(false),
+                foreground: true,
+                panel: 145,
+                panel_polls: 2,
+                mouse_tap: Some(false),
+                pinned: Some(true),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let line = format_entry("mouse_timing", "stop", &details).unwrap();
+        assert!(line.contains("进入时其他应用在前台 · 控制时本应用在前台"));
+        assert!(line.contains("原生鼠标监听未建立"));
+        assert!(line.contains("面板事件 143，位置补采 2"));
+        assert!(line.contains("面板光标已固定"));
     }
 
     #[test]

@@ -6,22 +6,24 @@ use super::gesture::{Gesture, Swipe};
 use super::stream::{Events, PERIOD, Stream};
 use super::{
     capture::{Mode, Output},
-    mac_hid, quartz,
+    mac_hid,
+    panel_motion::PanelMotion,
+    quartz,
 };
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
-    NSEventType as Kind, NSF14FunctionKey, NSFloatingWindowLevel, NSPanel, NSScreen,
-    NSScrollLockFunctionKey, NSTextInputClient, NSTextView, NSWindowCollectionBehavior as Behavior,
-    NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags as Flags,
+    NSEventType as Kind, NSF14FunctionKey, NSFloatingWindowLevel, NSPanel, NSRunningApplication,
+    NSScreen, NSScrollLockFunctionKey, NSTextInputClient, NSTextView,
+    NSWindowCollectionBehavior as Behavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGError, CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSSize, NSTimer, ns_string,
+    NSTimer, ns_string,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -77,7 +79,7 @@ define_class!(
 
         #[unsafe(method(samplePointer:))]
         fn sample_pointer(&self, _timer: &NSTimer) {
-            self.sample(false);
+            self.sample(None);
         }
 
         #[unsafe(method(sendEvent:))]
@@ -88,7 +90,7 @@ define_class!(
                 match kind {
                     Kind::MouseMoved | Kind::LeftMouseDragged | Kind::RightMouseDragged |
                     Kind::OtherMouseDragged => {
-                        self.sample(true);
+                        self.sample(Some(event));
                         return;
                     }
                     Kind::KeyDown | Kind::KeyUp if return_lock_key(event) => {
@@ -119,14 +121,14 @@ define_class!(
                         if events.changes.len() >= 32 { state.overflow.set(true); return; }
                         events.changes.push((bit, down));
                         drop(events);
-                        self.sample(false);
+                        self.sample(None);
                         return;
                     }
                     Kind::Gesture | Kind::Rotate | Kind::Magnify | Kind::SmartMagnify | Kind::Swipe => {
                         // Local fallback when Accessibility is not available.
                         if let Some(gesture) = quartz::local(event, &mut state.swipes.borrow_mut()) {
                             state.events.borrow_mut().gesture(gesture);
-                            self.sample(false);
+                            self.sample(None);
                         }
                         return;
                     }
@@ -149,11 +151,9 @@ define_class!(
 );
 
 impl InputPanel {
-    /**
-     * 移动和拖动事件直接触发采样，定时器负责补采、保活和失焦检查。
-     * 两个入口共用同一位置基准，防止重复计入位移或把回中当成反向移动。
-     */
-    fn sample(&self, motion_event: bool) {
+    // Only forward movement delivered to this key panel. Timers and other
+    // events can drain buttons, scrolls and gestures without replaying it.
+    fn sample(&self, motion_event: Option<&NSEvent>) {
         ACTIVE.with(|slot| {
             let Ok(mut slot) = slot.try_borrow_mut() else {
                 return;
@@ -269,9 +269,10 @@ pub(super) fn attach(id: u32, stream: Stream) -> Result<Arc<Output>, String> {
             return Err("跨屏控制会话已结束。".into());
         }
         let output = Arc::new(Output::new(stream, s.scale, s.renewed));
-        output
-            .timing
-            .activation(NSApplication::sharedApplication(s.panel.mtm()).isActive());
+        output.timing.entry(s.entered_active);
+        if let Some(active) = frontmost() {
+            output.timing.activation(active);
+        }
         let _ = s.panel.ivars().output.set(output.clone());
         // SAFETY: InputPanel implements samplePointer: with a single NSTimer
         // argument. Creation, callback and invalidation all run on AppKit.
@@ -315,8 +316,10 @@ struct Session {
     scale: f64,
     primary_height: f64,
     center: NSPoint,
-    motion: super::Capture,
-    relative: bool,
+    motion: PanelMotion,
+    entered_active: Option<bool>,
+    was_native: bool,
+    pin_attempted: bool,
     detached: bool,
     warped_at: Instant,
     taps: Vec<quartz::Tap>,
@@ -350,8 +353,17 @@ impl Drop for Session {
     }
 }
 
+// A non-activating key panel and the app owning the desktop focus can
+// differ. Compare process instances without collecting application names.
+fn frontmost() -> Option<bool> {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|owner| owner == NSRunningApplication::currentApplication())
+}
+
 pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool), String> {
     ACTIVE.with_borrow_mut(|slot| slot.take());
+    let entered_active = frontmost();
     let screens = NSScreen::screens(mtm);
     let primary = screens.firstObject().ok_or("没有主屏幕")?;
     let primary_height = primary.frame().size.height;
@@ -367,11 +379,9 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         .unwrap_or(primary);
     let frame = screen.visibleFrame();
     let center = frame.mid();
-    let size = NSSize::new(frame.size.width.min(700.), frame.size.height.min(500.));
-    let rect = NSRect::new(
-        NSPoint::new(center.x - size.width / 2., center.y - size.height / 2.),
-        size,
-    );
+    // Use the visible area of this display, excluding the menu bar and Dock.
+    // An attached cursor can now travel much farther before a physical warp.
+    let size = frame.size;
     let field = keyboard.then(|| {
         let view =
             NSTextView::initWithFrame(NSTextView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
@@ -389,7 +399,7 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
     // SAFETY: NSPanel's designated initializer with a valid rect, on the main thread.
     let panel: Retained<InputPanel> = unsafe {
         msg_send![super(allocated),
-        initWithContentRect: rect, styleMask: NSWindowStyleMask::NonactivatingPanel,
+        initWithContentRect: frame, styleMask: NSWindowStyleMask::NonactivatingPanel,
         backing: NSBackingStoreType::Buffered, defer: false]
     };
     panel.setHasShadow(false);
@@ -418,11 +428,6 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         n.set(n.get().wrapping_add(1).max(1));
         n.get()
     });
-    let motion = super::Capture::new(
-        [rect.origin.x.round() as i32, rect.origin.y.round() as i32],
-        [(size.width / 2.) as i32, (size.height / 2.) as i32],
-        1.,
-    );
     let mut session = Session {
         id,
         panel,
@@ -431,8 +436,10 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         scale,
         primary_height,
         center,
-        motion,
-        relative: false,
+        motion: PanelMotion::new([size.width, size.height]),
+        entered_active,
+        was_native: false,
+        pin_attempted: false,
         detached: false,
         warped_at: Instant::now(),
         taps: quartz::Tap::install(),
@@ -482,7 +489,7 @@ pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
         drop(swipes);
         drop(events);
         if ready {
-            s.publish(false);
+            s.publish(None);
         }
         consumed
     })
@@ -505,13 +512,13 @@ impl Session {
     }
 
     fn release_motion(&mut self) {
-        self.relative = false;
+        self.was_native = false;
         if std::mem::take(&mut self.detached) {
             let _ = CGAssociateMouseAndMouseCursorPosition(true);
         }
     }
 
-    fn publish(&mut self, motion_event: bool) {
+    fn publish(&mut self, motion_event: Option<&NSEvent>) {
         let Some(sampler) = &self.sampler else { return };
         let output = sampler.output.clone();
         // The worker may already have queued the final return packet.
@@ -521,10 +528,10 @@ impl Session {
             self.release_motion();
             return;
         };
-        if motion_event && mode != Mode::Panel {
+        if motion_event.is_some() && mode != Mode::Panel {
             return;
         }
-        let running = match self.poll(&output, mode) {
+        let running = match self.poll(&output, mode, motion_event) {
             Ok((_, _, events)) if events.stopped => {
                 output.stop(Ok(()));
                 false
@@ -549,10 +556,8 @@ impl Session {
 
     fn recenter(&mut self) -> Result<(), String> {
         warp(self.pin())?;
-        // A queued Quartz warp may still read back the old edge. Never count
-        // that jump as a physical movement back to the original screen.
-        let p = NSEvent::mouseLocation();
-        self.motion.land([p.x, p.y]);
+        self.motion
+            .rebase(NSProcessInfo::processInfo().systemUptime());
         self.warped_at = Instant::now();
         Ok(())
     }
@@ -575,10 +580,14 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool, bool)> {
         let now = Instant::now();
         let locked = match &s.sampler {
             Some(sampler) => {
-                sampler
-                    .output
-                    .timing
-                    .activation(NSApplication::sharedApplication(s.panel.mtm()).isActive());
+                if let Some(active) = frontmost() {
+                    sampler.output.timing.activation(active);
+                    if !active && s.detached && !s.was_native {
+                        // A background panel cannot rely on cursor detachment.
+                        s.detached =
+                            CGAssociateMouseAndMouseCursorPosition(true) != CGError::Success;
+                    }
+                }
                 sampler.output.renew(now)?
             }
             None => false,
@@ -602,23 +611,18 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool, bool)> {
     })
 }
 
-/** 用实际等待时间判断回中超时，避免高频移动事件提前耗尽重试次数。 */
-fn panel_motion(
-    motion: &mut super::Capture,
-    point: [f64; 2],
-    since_warp: Duration,
-) -> Result<([f64; 2], bool), String> {
-    if let Some(sample) = motion.sample(point) {
-        return Ok(sample);
-    }
-    if !motion.land(point) && since_warp >= PERIOD * 8 {
-        return Err(super::POSITION_ERROR.into());
-    }
-    Ok(([0., 0.], false))
-}
-
 impl Session {
-    fn poll(&mut self, output: &Output, mode: Mode) -> Result<(f64, f64, Events), String> {
+    fn cursor_offset(&self) -> [f64; 2] {
+        let p = NSEvent::mouseLocation();
+        [p.x - self.center.x, self.center.y - p.y]
+    }
+
+    fn poll(
+        &mut self,
+        output: &Output,
+        mode: Mode,
+        movement: Option<&NSEvent>,
+    ) -> Result<(f64, f64, Events), String> {
         if self.renewed.elapsed() > super::LEASE {
             return Err("跨屏控制会话已超时。".into());
         }
@@ -642,19 +646,18 @@ impl Session {
                 return Err("输入积压，已停止控制。".into());
             }
             if let Mode::Native { idle } = mode {
-                if !self.relative {
+                if !self.was_native {
                     // A nonactivating panel may not be allowed to detach.
                     // Consuming HID movement still works. Never warp based on
                     // a proposed event location or retry detachment per event.
-                    self.detached =
-                        CGAssociateMouseAndMouseCursorPosition(false) == CGError::Success;
-                    self.relative = true;
+                    self.detached = self.detached
+                        || CGAssociateMouseAndMouseCursorPosition(false) == CGError::Success;
+                    self.was_native = true;
                 }
                 // Only correct actual drift after a burst. A Quartz warp
                 // during continuous motion can suppress physical input.
                 if self.warped_at.elapsed() >= Duration::from_millis(100) && idle {
-                    let p = NSEvent::mouseLocation();
-                    if !self.motion.inside([p.x, p.y], 0.75) {
+                    if self.motion.outside(self.cursor_offset()) {
                         output.timing.warp();
                         self.release_motion();
                         self.recenter()?;
@@ -662,21 +665,49 @@ impl Session {
                 }
                 return Ok((0., 0., events));
             }
-            if self.relative {
+            if self.was_native {
                 // The worker lost its tap. Rebase before resuming AppKit.
                 self.release_motion();
                 output.timing.warp();
                 self.recenter()?;
                 return Ok((0., 0., events));
             }
-            let p = NSEvent::mouseLocation();
-            let ([dx, dy], recenter) =
-                panel_motion(&mut self.motion, [p.x, p.y], self.warped_at.elapsed())?;
+            let ([dx, dy], recenter) = if let Some(event) = movement {
+                let p = event.locationInWindow();
+                let point = self.motion.offset(p.x, p.y);
+                self.motion
+                    .event(event.timestamp(), point, [event.deltaX(), event.deltaY()])
+            } else if !self.detached {
+                let uptime = NSProcessInfo::processInfo().systemUptime();
+                if !self.motion.needs_poll(uptime) {
+                    return Ok((0., 0., events));
+                }
+                let point = self.cursor_offset();
+                if self.motion.stalled(point, self.warped_at.elapsed()) {
+                    return Err(super::POSITION_ERROR.into());
+                }
+                self.motion.poll(uptime, point)
+            } else {
+                return Ok((0., 0., events));
+            };
             x = dx * self.scale;
-            y = -dy * self.scale;
+            y = dy * self.scale;
+            if movement.is_none() && (dx != 0. || dy != 0.) {
+                output.timing.panel_poll();
+            }
             if recenter {
                 output.timing.warp();
+                self.release_motion();
                 self.recenter()?;
+            } else if movement.is_some() && self.motion.landed() && !self.pin_attempted {
+                // Detachment is supported for a foreground app only. Wait
+                // for a clean landing, and never retry on each movement.
+                self.pin_attempted = true;
+                if frontmost() == Some(true) {
+                    self.detached =
+                        CGAssociateMouseAndMouseCursorPosition(false) == CGError::Success;
+                    output.timing.pinned(self.detached);
+                }
             }
         }
         Ok((x, y, events))
@@ -704,47 +735,4 @@ pub(super) fn expire(id: u32) -> bool {
         }
         true
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn motion_events_and_timer_share_one_anchor_through_repeated_warps() {
-        let mut motion = super::super::Capture::new([610, 290], [350, 250], 1.);
-        let center = [960., 540.];
-        let idle = Ok(([0., 0.], false));
-        assert!(motion.land(center));
-        for delta in [[270., 0.], [-270., 0.], [0., 190.], [0., -190.]] {
-            let edge = [center[0] + delta[0], center[1] + delta[1]];
-            assert_eq!(panel_motion(&mut motion, edge, PERIOD), Ok((delta, true)));
-            for ms in 0..64 {
-                assert_eq!(
-                    panel_motion(&mut motion, edge, Duration::from_millis(ms)),
-                    idle
-                );
-            }
-            assert_eq!(panel_motion(&mut motion, center, PERIOD * 8), idle);
-            let next = [center[0] + 1., center[1] - 1.];
-            assert_eq!(
-                panel_motion(&mut motion, next, PERIOD * 9),
-                Ok(([1., -1.], false))
-            );
-            assert_eq!(panel_motion(&mut motion, next, PERIOD * 10), idle);
-            assert_eq!(
-                panel_motion(&mut motion, center, PERIOD * 11),
-                Ok(([-1., 1.], false))
-            );
-        }
-    }
-
-    #[test]
-    fn stalled_warp_expires_even_without_motion_events() {
-        let mut motion = super::super::Capture::new([610, 290], [350, 250], 1.);
-        assert_eq!(
-            panel_motion(&mut motion, [1919., 540.], Duration::from_millis(64)),
-            Err(super::super::POSITION_ERROR.into())
-        );
-    }
 }

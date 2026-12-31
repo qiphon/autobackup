@@ -5,6 +5,7 @@ import MouseShare from "../src/MouseShare.vue";
 import { invoke } from "../src/diagnostics";
 vi.mock("../src/diagnostics", () => ({ invoke: vi.fn() }));
 const peers = [{ name: "Mac", link: "paired" }];
+const macReady = {accessibility:true, monitoring:true, tap:true};
 let wrapper;
 afterEach(() => {
   wrapper?.unmount();
@@ -21,6 +22,7 @@ it.each(["left","right","top","bottom"])("crosses the %s edge, preserves clicks,
   const packets = [];
   invoke.mockImplementation(async (cmd, args) => {
     if (cmd === "screen_platform") return "macos";
+    if (cmd === "mouse_gesture_access") return macReady;
     if (cmd === "mouse_position") {
       if (args.mode === "return") return;
       const [along, across] = positions.shift();
@@ -73,7 +75,7 @@ it("does not present desktop controls on Android", async () => {
 });
 
 it("allows retry when local platform detection fails without re-pairing or granting control", async () => {
-  invoke.mockRejectedValueOnce("暂时不可用").mockResolvedValueOnce("macos");
+  invoke.mockRejectedValueOnce("暂时不可用").mockResolvedValueOnce("macos").mockResolvedValueOnce(macReady);
   wrapper = mount(MouseShare,{props:{peers}});
   await flushPromises();
   const panel = '[data-lan-section="键鼠共享"]';
@@ -89,7 +91,7 @@ it("allows retry when local platform detection fails without re-pairing or grant
 
 it("swaps devices, remembers positions and resets the layout", async () => {
   localStorage.clear();
-  invoke.mockResolvedValue("macos");
+  invoke.mockImplementation(async cmd => cmd === "mouse_gesture_access" ? macReady : "macos");
   const props = { peers: [...peers, {name:"PC", link:"second"}] };
   wrapper = mount(MouseShare,{props});
   await flushPromises();

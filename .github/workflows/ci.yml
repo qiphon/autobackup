@@ -207,7 +207,19 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           set -eo pipefail
-          build=(npm run tauri build -- --no-sign --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES")
+          build=(npm run tauri build -- --target "$TAURI_BUILD_TARGET" --bundles "$TAURI_BUILD_BUNDLES")
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Tauri signs the .app before copying it into the DMG. Use ad-hoc
+            # signing for previews only when no signing identity is configured.
+            if [[ -z ${APPLE_SIGNING_IDENTITY+x} && -z ${APPLE_CERTIFICATE+x} ]]; then
+              identity=$(node -p 'require("./src-tauri/tauri.conf.json").bundle?.macOS?.signingIdentity ?? ""')
+              if [[ -z "$identity" ]]; then
+                export APPLE_SIGNING_IDENTITY=-
+              fi
+            fi
+          else
+            build+=(--no-sign)
+          fi
           if [[ "$RUNNER_OS" != macOS || ",$TAURI_BUILD_BUNDLES," != *,dmg,* ]]; then
             exec "${build[@]}"
           fi
@@ -288,25 +300,35 @@ jobs:
         run: |
           set -euo pipefail
           cd src-tauri/target/universal-apple-darwin/release/bundle
-          test -d macos/AutoBackup.app || { echo "::error::Missing macOS application bundle"; exit 1; }
-          # The preview build uses --no-sign. Seal the complete bundle, including
-          # resources, so the installer can verify both slices after extraction.
           app=macos/AutoBackup.app
-          if ! codesign --verify --deep --strict --all-architectures "$app" 2>/dev/null; then
-            if codesign -dv --verbose=4 "$app" 2>&1 | grep -E '^TeamIdentifier=[A-Z0-9]+$'; then
-              echo "::error::Refusing to replace an invalid team signature"
-              exit 1
-            fi
-            codesign --force --sign - "$app"
-          fi
-          ditto -c -k --sequesterRsrc --keepParent macos/AutoBackup.app AutoBackup.app.zip
+          test -d "$app" || { echo "::error::Missing macOS application bundle"; exit 1; }
+          codesign --verify --deep --strict --all-architectures "$app"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          lipo "$app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+          ditto -c -k --sequesterRsrc --keepParent "$app" AutoBackup.app.zip
           check=$(mktemp -d)
-          trap 'rm -rf "$check"' EXIT
+          volume="$check/volume"
+          mounted=false
+          cleanup_macos_check() {
+            if [[ "$mounted" == true ]]; then
+              hdiutil detach "$volume" || hdiutil detach -force "$volume" || exit 1
+            fi
+            rm -rf "$check"
+          }
+          trap cleanup_macos_check EXIT
           ditto -x -k AutoBackup.app.zip "$check"
-          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' macos/AutoBackup.app/Contents/Info.plist)
-          codesign --verify --deep --strict --all-architectures "$check/AutoBackup.app"
-          test -x "$check/AutoBackup.app/Contents/MacOS/$binary"
-          cmp "macos/AutoBackup.app/Contents/MacOS/$binary" "$check/AutoBackup.app/Contents/MacOS/$binary"
+          images=(dmg/*.dmg)
+          [[ ${#images[@]} == 1 && -f "${images[0]}" ]] || { echo "::error::Expected one DMG"; exit 1; }
+          mkdir "$volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "${images[0]}"
+          mounted=true
+          # Both installation paths must deliver the same signed executable.
+          for copy in "$check/AutoBackup.app" "$volume/AutoBackup.app"; do
+            codesign --verify --deep --strict --all-architectures "$copy"
+            test -x "$copy/Contents/MacOS/$binary"
+            cmp "$app/Contents/Info.plist" "$copy/Contents/Info.plist"
+            cmp "$app/Contents/MacOS/$binary" "$copy/Contents/MacOS/$binary"
+          done
           # Run the real installer against a disposable copy. Stub only GUI launch.
           export installed="$check/Installed.app"
           mv "$check/AutoBackup.app" "$installed"

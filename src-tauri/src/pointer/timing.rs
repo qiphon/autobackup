@@ -70,6 +70,22 @@ impl Timing {
         });
     }
 
+    pub(super) fn entry(&self, active: Option<bool>) {
+        self.update(|s| s.totals.entered_active = active);
+    }
+
+    pub(super) fn mouse_tap(&self, enabled: bool) {
+        self.update(|s| s.totals.mouse_tap = Some(enabled));
+    }
+
+    pub(super) fn panel_poll(&self) {
+        self.update(|s| s.totals.panel_polls += 1);
+    }
+
+    pub(super) fn pinned(&self, success: bool) {
+        self.update(|s| s.totals.pinned = Some(success));
+    }
+
     pub(super) fn activation(&self, active: bool) {
         self.update(|session| {
             session.totals.foreground |= active;
@@ -148,6 +164,22 @@ mod tests {
         let stats = timing.finish().unwrap();
         assert_eq!((stats.native, stats.panel, stats.warps), (6, 1, 1));
         assert_eq!((stats.intervals, stats.slow_intervals), (4, 2));
+    }
+
+    #[test]
+    fn entry_records_external_focus_even_if_panel_later_activates() {
+        let timing = Timing::default();
+        timing.entry(Some(false));
+        timing.activation(true);
+        timing.mouse_tap(false);
+        timing.panel_poll();
+        timing.pinned(true);
+        let stats = timing.finish().unwrap();
+        assert_eq!(stats.entered_active, Some(false));
+        assert!(stats.foreground && !stats.background);
+        assert_eq!(stats.mouse_tap, Some(false));
+        assert_eq!(stats.panel_polls, 1);
+        assert_eq!(stats.pinned, Some(true));
     }
 
     #[test]

@@ -58,11 +58,11 @@ keyring = { version = "3.6.3", features = ["windows-native"] }
 libc = "0.2.191"
 keyring = { version = "3.6.3", features = ["apple-native"] }
 objc2 = "0.6.5"
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDate", "CFMachPort", "CFRunLoop"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGError", "CGEvent", "CGEventTypes", "CGRemoteOperation", "libc"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSPanel", "NSWindow", "NSResponder", "NSView", "NSTouch", "NSEvent", "NSColor", "NSCursor",
-    "NSScreen", "NSGraphics", "NSApplication", "NSText", "NSTextView", "NSTextInputClient",
+    "NSScreen", "NSGraphics", "NSApplication", "NSWorkspace", "NSRunningApplication", "NSText", "NSTextView", "NSTextInputClient",
     "objc2-core-foundation", "objc2-core-graphics",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [

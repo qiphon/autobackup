@@ -6,7 +6,8 @@ use super::gesture::{Gesture, Phase};
 use super::mac_swipe::{Swipes, phase};
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType, NSTouchPhase};
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopSource, kCFRunLoopCommonModes,
+    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopSource,
+    CFString, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField as Field, CGEventTapCallBack, CGEventTapLocation as Location,
@@ -27,6 +28,8 @@ const PHASE: Field = Field(132);
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const CFDictionary<CFString, CFBoolean>) -> bool;
+    static kAXTrustedCheckOptionPrompt: &'static CFString;
 }
 
 pub(super) fn permissions() -> (bool, bool) {
@@ -37,30 +40,48 @@ pub(super) fn permissions() -> (bool, bool) {
     )
 }
 
-// Checking access must not prompt on app launch or a remembered connection.
-pub(super) fn access(request: bool) -> Result<&'static str, String> {
-    use objc2_core_graphics::{
-        CGPreflightListenEventAccess, CGRequestListenEventAccess, CGRequestPostEventAccess,
-    };
-    // SAFETY: AXIsProcessTrusted has no parameters and only queries TCC.
-    let (status, pane) = if !unsafe { AXIsProcessTrusted() } {
-        if request {
-            CGRequestPostEventAccess();
-        }
-        ("accessibility", "Privacy_Accessibility")
-    } else if !CGPreflightListenEventAccess() {
-        if request {
-            CGRequestListenEventAccess();
-        }
-        ("monitoring", "Privacy_ListenEvent")
-    } else if Tap::at(Location::HIDEventTap).is_none() {
-        // TCC may still list an older installation as permitted. Exercise
-        // the same active tap used during a crossing and immediately drop it.
-        ("tap", "Privacy_Accessibility")
-    } else {
-        return Ok("ready");
-    };
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    Accessibility,
+    Monitoring,
+}
+
+#[derive(serde::Serialize)]
+pub struct Access {
+    accessibility: bool,
+    monitoring: bool,
+    // A gesture tap probe is meaningful only after both checks succeed.
+    tap: Option<bool>,
+}
+
+// Checking access must not prompt on launch, focus or automatic reconnection.
+// Only an explicit click can request one of the two fixed system panes.
+pub(super) fn access(request: bool, permission: Option<Permission>) -> Result<Access, String> {
+    let (accessibility, monitoring) = permissions();
     if request {
+        let pane = match permission.ok_or("请选择要检查的权限。")? {
+            Permission::Accessibility => {
+                if !accessibility {
+                    // SAFETY: The framework owns the constant key. The options
+                    // remain live for this call, which asks macOS to prompt.
+                    unsafe {
+                        let options = CFDictionary::from_slices(
+                            &[kAXTrustedCheckOptionPrompt],
+                            &[CFBoolean::new(true)],
+                        );
+                        AXIsProcessTrustedWithOptions(&*options);
+                    }
+                }
+                "Privacy_Accessibility"
+            }
+            Permission::Monitoring => {
+                if !monitoring {
+                    objc2_core_graphics::CGRequestListenEventAccess();
+                }
+                "Privacy_ListenEvent"
+            }
+        };
         let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
         std::process::Command::new("/usr/bin/open")
             .arg(url)
@@ -69,7 +90,16 @@ pub(super) fn access(request: bool) -> Result<&'static str, String> {
             .filter(|s| s.success())
             .ok_or("无法打开系统设置")?;
     }
-    Ok(status)
+    let (accessibility, monitoring) = if request {
+        permissions()
+    } else {
+        (accessibility, monitoring)
+    };
+    Ok(Access {
+        accessibility,
+        monitoring,
+        tap: (accessibility && monitoring).then(|| Tap::at(Location::HIDEventTap).is_some()),
+    })
 }
 
 pub(super) struct Tap {

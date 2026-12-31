@@ -94,6 +94,7 @@ fn run(output: &Output) {
     ]
     .into_iter()
     .find_map(|location| unsafe { quartz::Tap::on(&run_loop, mode, location, mask, Some(filter)) });
+    output.timing.mouse_tap(tap.is_some());
     let Some(tap) = tap else { return };
     if !output.enable_native() {
         return;
