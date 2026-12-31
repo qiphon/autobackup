@@ -191,7 +191,7 @@ pub(super) async fn page(State(r): State<Receiver>, ConnectInfo(src): ConnectInf
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "same-origin"),
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:; media-src blob:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
-    ], Html(include_str!("room.html").replace("/*cast.js*/", include_str!("cast.js")))).into_response())
+    ], Html(include_str!("room.html").replace("/*cast.js*/", &cast_script()))).into_response())
 }
 
 pub(super) async fn list(State(r): State<Receiver>, ConnectInfo(src): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, HttpError> {
@@ -268,6 +268,12 @@ pub(super) async fn download_file(State(r): State<Receiver>, ConnectInfo(src): C
     })).into_response())
 }
 
+// The embedded room and downloaded file both use a single classic script.
+fn cast_script() -> String {
+    let audio = include_str!("cast-audio.js").replace("export function capturePlayback", "function capturePlayback");
+    format!("{audio}\n{}", include_str!("cast.js"))
+}
+
 pub(super) async fn cast_page(State(r): State<Receiver>, ConnectInfo(src): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, HttpError> {
     let s = room(&r, src, &h)?;
     check(&s, &h)?;
@@ -276,7 +282,7 @@ pub(super) async fn cast_page(State(r): State<Receiver>, ConnectInfo(src): Conne
         return Err((StatusCode::CONFLICT, "已有浏览器正在准备或发送投屏"));
     }
     let key = Uuid::new_v4().simple().to_string();
-    let page = include_str!("cast.html").replace("/*cast.js*/", include_str!("cast.js")).replace("__HOST__", s.browser_address()).replace("__KEY__", &key);
+    let page = include_str!("cast.html").replace("/*cast.js*/", &cast_script()).replace("__HOST__", s.browser_address()).replace("__KEY__", &key);
     *slot = Some(Cast { key: key.clone(), source: src.ip(), updated: std::time::Instant::now(), jpeg: String::new() });
     if h.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some("application/json") {
         return Ok(([(header::CACHE_CONTROL, "no-store")], Json(key)).into_response());

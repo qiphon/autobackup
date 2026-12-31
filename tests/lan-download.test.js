@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
-import { it, expect, vi } from "vitest";
+import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import LanTransfer from "../src/LanTransfer.vue";
 import { invoke } from "../src/diagnostics";
 vi.mock("../src/diagnostics", () => ({ invoke: vi.fn() }));
 vi.mock("../src/LanSharing.vue", () => ({ default: { template: "<div/>" } }));
+
+// Background polling must not consume the next mocked reply on a slow runner.
+beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }); });
+afterEach(() => { vi.useRealTimers(); });
 
 it("saves received files by ID, shows the location and allows retry", async () => {
   invoke.mockImplementation(async cmd => cmd === "lan_history"

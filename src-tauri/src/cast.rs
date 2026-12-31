@@ -155,7 +155,14 @@ pub async fn screen_active(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-pub async fn screen_start(app: AppHandle, link: String, edge: Option<u16>) -> Result<String, String> {
+pub async fn screen_start(
+    app: AppHandle,
+    link: String,
+    edge: Option<u16>,
+    audio: Option<bool>,
+) -> Result<String, String> {
+    #[cfg(desktop)]
+    let _ = audio;
     let edge = edge.unwrap_or(1440);
     if !matches!(edge, 960 | 1440 | 1920 | 2560) { return Err("无效的投屏画质。".into()); }
     let (sharing, shutdown) = session_files(&app).await?;
@@ -173,10 +180,17 @@ pub async fn screen_start(app: AppHandle, link: String, edge: Option<u16>) -> Re
     #[cfg(mobile)]
     {
         let mut lifetime = lifetime;
-        let start = crate::lan_sharing::native::<serde_json::Value>(&app, "screenStart", serde_json::json!({ "edge": edge }));
-        if let Err(error) = lifetime.run(start).await {
+        let audio = audio.unwrap_or(false);
+        let start = crate::lan_sharing::native::<serde_json::Value>(
+            &app, "screenStart", serde_json::json!({ "edge": edge, "audio": audio }),
+        );
+        if lifetime.run(start).await.is_err() {
             stop_session(&app, Some(id)).await;
-            return Err(format!("未能开始投屏，请确认系统录屏授权。{error}"));
+            return Err(if audio {
+                "未能开始投屏。请确认连接、录屏及录音权限，或关闭共享声音后重试。"
+            } else {
+                "未能开始投屏，请确认连接和系统录屏授权。"
+            }.into());
         }
         tauri::async_runtime::spawn(pump(app.clone(), id, lifetime));
     }

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import FeaturePanel from "./FeaturePanel.vue";
+import { capturePlayback } from "../crates/lan-transfer/src/cast-audio.js";
+import TvFullscreen from "./TvFullscreen.vue";
 import { invoke } from "./diagnostics";
 import { captureJpeg, castReader, frameDelay } from "./castStream";
 import { record, reasonFor } from "./operationLog";
@@ -23,6 +25,9 @@ watch(quality, edge => {
   try { localStorage.setItem("cast.edge", String(edge)); } catch { /* Session only. */ }
 });
 const platform = ref("");
+const shareAudio = ref(false);
+const audioNote = ref("");
+let playback: ReturnType<typeof capturePlayback>;
 const views = reactive(new Map<string, View>());
 const frames = computed(() => [...views.entries()].filter(([, view]) => view.image));
 const sending = ref<Peer>();
@@ -136,6 +141,10 @@ function watchPeer(peer: Peer) {
 async function stop() {
   generation++;
   clearTimeout(timer);
+  playback?.close();
+  playback = undefined;
+  audioNote.value = "";
+  shareAudio.value = false;
   stream?.getTracks().forEach(track => track.stop());
   stream = undefined;
   if (!sending.value) return;
@@ -158,9 +167,13 @@ async function start(peer: Peer) {
     const canvas = document.createElement("canvas");
     if (platform.value !== "android" && platform.value !== "ios") {
       if (!navigator.mediaDevices?.getDisplayMedia) throw "当前系统不支持屏幕采集，仍可观看其他设备。";
-      const source = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 15 } }, audio: false });
+      const source = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 15 } }, audio: shareAudio.value });
       if (id !== generation) { source.getTracks().forEach(track => track.stop()); return; }
       stream = source;
+      if (shareAudio.value) {
+        playback = capturePlayback(source);
+        if (!playback) audioNote.value = "系统未提供声音，正在仅共享画面。";
+      }
       source.getVideoTracks()[0].onended = () => { if (id === generation) void stop(); };
       video = document.createElement("video");
       video.muted = true;
@@ -168,10 +181,13 @@ async function start(peer: Peer) {
       await video.play();
     }
     if (id !== generation) return;
-    const session = await invoke<string>("screen_start", { link: peer.link, edge: quality.value });
+    const session = await invoke<string>("screen_start", {
+      link: peer.link, edge: quality.value, ...(platform.value === "android" && shareAudio.value ? {audio:true} : {}),
+    });
     if (id !== generation) return;
     pending.value = false;
     record("screen_capture", "ok", { step:"stream" });
+    let previous: Uint8Array | undefined;
     let pressure = 0, lastCount = 0, lastEdge = 0, lastPulse = -Infinity;
     async function tick() {
       const started = performance.now();
@@ -190,9 +206,14 @@ async function start(peer: Peer) {
             if (canvas.width !== width) canvas.width = width;
             if (canvas.height !== height) canvas.height = height;
             canvas.getContext("2d")!.drawImage(video, 0, 0, width, height);
-            frame = await captureJpeg(canvas, lastEdge, pressure);
+            frame = await captureJpeg(canvas, lastEdge, pressure, playback ? 1_116_796 : 1_125_000);
+            if (playback) previous = frame;
           }
           if (id !== generation) return;
+          if (playback && previous) {
+            const withSound = playback.attach(previous, 1_125_000);
+            if (withSound !== previous) frame = withSound;
+          }
           if (frame || started - lastPulse >= 1000) {
             lastPulse = started;
             pressure = await invoke<number>("screen_frame", frame ?? new Uint8Array(), {
@@ -240,7 +261,13 @@ onUnmounted(() => {
 <template>
   <div v-if="standalone" class="viewer"
     :style="{ '--columns': Math.max(1, Math.ceil(Math.sqrt(frames.length))) }">
-    <img v-for="[link, view] in frames" :key="link" :src="view.image" :alt="view.name + ' 的屏幕'" />
+    <div v-for="[link, view] in frames" :key="link" class="detached-screen">
+      <img :src="view.image" :alt="view.name + ' 的屏幕'" />
+      <button v-if="view.reader.sound.available" :aria-pressed="view.reader.sound.playing"
+        :aria-label="view.name + (view.reader.sound.playing ? ' 静音' : ' 播放声音')" @click="view.reader.sound.toggle()">
+        {{ view.reader.sound.playing ? "静音" : view.reader.sound.error ? "重试播放声音" : "播放声音" }}
+      </button>
+    </div>
   </div>
   <FeaturePanel v-else name="lan-cast" label="屏幕投送" :icon="ScreenShare" data-lan-section="屏幕投送"
     :pinned="!!sending || views.size > 0" hint="发送画质与多设备观看">
@@ -251,7 +278,13 @@ onUnmounted(() => {
         </select>
       </label>
       <small v-if="sending && ['android', 'ios'].includes(platform)">停止投屏后可更改画质。</small>
-      <small>只传画面，不含声音。可同时观看多个设备，离开此页停止投屏。</small>
+      <label v-if="platform && platform !== 'ios'" class="audio-choice">
+        <input v-model="shareAudio" type="checkbox" :disabled="!!sending || pending" />
+        同时共享系统播放声音
+      </label>
+      <small v-if="shareAudio">{{ platform === "android" ? "需要 Android 10 及以上和录音权限，仅采集允许共享的媒体及游戏声音，不采集麦克风。" : "请在系统共享窗口中同时选择音频。部分系统仅支持画面。" }}</small>
+      <small v-if="audioNote" role="status">{{ audioNote }}</small>
+      <small>可同时观看多个设备，离开此页停止投屏。</small>
       <small v-if="platform === 'ios'">iOS 仅共享当前应用画面。</small>
       <div v-if="sending" class="live" role="status">
         <span>{{ pending ? "等待授权" : "正在投屏" }} · {{ sending.name }}</span>
@@ -271,6 +304,9 @@ onUnmounted(() => {
       <div v-if="views.size" class="screens">
         <figure v-for="[link, view] in views" :key="link">
           <figcaption><span>{{ view.name }}</span>
+            <button v-if="view.reader.sound.available" :aria-pressed="view.reader.sound.playing" @click="view.reader.sound.toggle()">{{ view.reader.sound.playing ? "静音" : "播放声音" }}</button>
+            <span v-if="view.reader.sound.error" role="alert">无法播放声音，请检查音频输出。</span>
+            <TvFullscreen v-if="view.image" label="投屏全屏" />
             <button v-if="desktop" :disabled="opening" @click="setViewer(link)">
               <ExternalLink :size="16" />独立窗口打开
             </button>
@@ -284,6 +320,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.casting .audio-choice { display:flex; flex-direction:row; align-items:center; gap:8px; }
+.audio-choice input { width:20px; height:20px; accent-color:var(--primary); }
 .casting { display: grid; min-width: 0; gap: 10px; }
 .controls, .live, figcaption { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 strong, .live span { margin-right: auto; overflow-wrap: anywhere; }
@@ -305,5 +343,7 @@ figcaption span { margin-right: auto; }
   background: black;
   overflow: hidden;
 }
+.detached-screen { position:relative; min-width:0; min-height:0; }
+.detached-screen button { position:absolute; right:12px; bottom:12px; }
 .viewer img { min-width: 0; min-height: 0; height: 100%; max-height: none; object-fit: contain; }
 </style>

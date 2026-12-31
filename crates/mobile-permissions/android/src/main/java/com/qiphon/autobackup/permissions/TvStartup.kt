@@ -6,19 +6,41 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.provider.Settings
+import java.text.Collator
 
 internal object TvStartup {
-    data class State(val tv: Boolean, val boot: Boolean = false, val home: Boolean = false,
-                     val selected: Boolean = false, val unsupported: Boolean = false)
+    data class App(val packageName: String, val label: String)
+    data class State(
+        val tv: Boolean,
+        val boot: Boolean,
+        val home: Boolean,
+        val selected: Boolean,
+        val unsupported: Boolean,
+        val mode: String,
+        val startPage: String,
+        val apps: List<App>
+    )
 
-    fun isTv(context: Context): Boolean {
+    private fun preferences(context: Context) = context.getSharedPreferences("tv_startup", Context.MODE_PRIVATE)
+
+    @Suppress("DEPRECATION")
+    private fun automatic(context: Context): Boolean {
         val mode = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
         return mode == Configuration.UI_MODE_TYPE_TELEVISION ||
-            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+            (Build.VERSION.SDK_INT >= 26 && context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK_ONLY))
+    }
+
+    fun isTv(context: Context): Boolean = when (preferences(context).getString("mode", "auto")) {
+        "on" -> true
+        "off" -> false
+        else -> automatic(context)
     }
 
     private fun home(context: Context) = ComponentName(context, context.packageName + ".TvHome")
@@ -33,31 +55,99 @@ internal object TvStartup {
             ?.activityInfo?.packageName == context.packageName
     }
 
-    // The package manager persists both switches locally, separately for preview and release.
+    // Only query exported launcher entries. A TV-specific activity wins over its
+    // phone counterpart. A component or arbitrary intent supplied by JS is never used.
+    private fun launchers(host: Activity, target: String? = null): Sequence<Pair<String, ActivityInfo>> =
+        sequenceOf(Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER).flatMap { category ->
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(category)
+            if (target != null) intent.setPackage(target)
+            host.packageManager.queryIntentActivities(intent, 0).asSequence().mapNotNull { match ->
+                val info = match.activityInfo ?: return@mapNotNull null
+                if (info.packageName == host.packageName || (target != null && info.packageName != target) ||
+                    !info.exported || !info.enabled || !info.applicationInfo.enabled ||
+                    (info.permission != null && host.checkSelfPermission(info.permission) != PackageManager.PERMISSION_GRANTED)
+                ) null else category to info
+            }
+        }.distinctBy { it.second.packageName }
+
+    private fun apps(host: Activity): List<App> {
+        val collator = Collator.getInstance()
+        return launchers(host).map { (_, info) ->
+            val name = info.loadLabel(host.packageManager).toString().trim().take(80)
+            App(info.packageName, name.ifBlank { info.packageName })
+        }.sortedWith { a, b -> collator.compare(a.label, b.label) }.toList()
+    }
+
+    private fun launch(host: Activity, target: String): Boolean {
+        if (target.isBlank() || target.length > 255 || target.contains('/')) return false
+        // Re-resolve on every launch in case the app was removed or disabled.
+        val (category, info) = launchers(host, target).firstOrNull() ?: return false
+        return open(host, Intent(Intent.ACTION_MAIN).addCategory(category)
+            .setClassName(info.packageName, info.name)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+    }
+
+    // The package manager owns the boot and Home switches. Keep the remaining
+    // choices in native preferences so WebView, browser and boot agree on TV mode.
     fun update(host: Activity, action: String): State {
-        if (!isTv(host)) return State(false)
+        val prefs = preferences(host)
         fun set(component: ComponentName, on: Boolean) {
             val value = if (on) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
                         else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
             host.packageManager.setComponentEnabledSetting(component, value, PackageManager.DONT_KILL_APP)
         }
         var unsupported = false
-        when (action) {
-            "bootOn", "bootOff" -> set(boot(host), action == "bootOn")
-            "choose" -> {
-                if (!enabled(host, home(host))) set(home(host), true)
-                unsupported = !chooseHome(host)
-            }
-            "remove" -> {
-                // Keep the current launcher usable until a replacement has been selected.
-                if (selected(host)) unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
-                else set(home(host), false)
-            }
-            "settings" -> unsupported = !open(host, Intent(Settings.ACTION_SETTINGS))
-            "status" -> Unit
-            else -> error("Unknown TV setting")
+        var applications = emptyList<App>()
+        val mode = when (action) {
+            "modeAuto" -> "auto"
+            "modeOn" -> "on"
+            "modeOff" -> "off"
+            else -> null
         }
-        return State(true, enabled(host, boot(host)), enabled(host, home(host)), selected(host), unsupported)
+        if (mode != null) {
+            val disabling = mode == "off" || (mode == "auto" && !automatic(host))
+            if (disabling && selected(host)) {
+                // Do not disable the only current Home or leave it without TV navigation.
+                // The user can retry after selecting a replacement in system settings.
+                unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
+            } else {
+                if (disabling) {
+                    if (enabled(host, boot(host))) set(boot(host), false)
+                    if (enabled(host, home(host))) set(home(host), false)
+                }
+                prefs.edit().putString("mode", mode).apply()
+            }
+        } else if (isTv(host)) {
+            when (action) {
+                "startApp" -> prefs.edit().putString("startPage", "app").apply()
+                "startYangshipin" -> prefs.edit().putString("startPage", "yangshipin").apply()
+                "startBrowser" -> prefs.edit().putString("startPage", "browser").apply()
+                "bootOn", "bootOff" -> set(boot(host), action == "bootOn")
+                "choose" -> {
+                    if (!enabled(host, home(host))) set(home(host), true)
+                    unsupported = !chooseHome(host)
+                }
+                "remove" -> {
+                    if (selected(host)) unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
+                    else set(home(host), false)
+                }
+                "settings" -> unsupported = !open(host, Intent(Settings.ACTION_SETTINGS))
+                "apps" -> applications = apps(host)
+                "status" -> Unit
+                else -> {
+                    require(action.startsWith("launch:")) { "Unknown TV setting" }
+                    unsupported = !launch(host, action.removePrefix("launch:"))
+                }
+            }
+        } else {
+            unsupported = action != "status"
+        }
+        return State(
+            isTv(host), enabled(host, boot(host)), enabled(host, home(host)), selected(host), unsupported,
+            prefs.getString("mode", "auto") ?: "auto",
+            prefs.getString("startPage", "app") ?: "app",
+            applications
+        )
     }
 
     private fun open(host: Activity, intent: Intent) = try {

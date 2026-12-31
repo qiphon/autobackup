@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TvMediaControls from "./TvMediaControls.vue";
+import { exitTvFullscreen } from "./tvMedia";
 import { Play, X } from "@lucide/vue";
 import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke } from "./diagnostics";
@@ -28,6 +30,7 @@ onMounted(() => {
 const dialog = ref<HTMLDialogElement>();
 const visible = ref(false);
 const url = ref("");
+const media = ref<HTMLVideoElement>();
 const error = ref("");
 let generation = 0;
 function release(close:string) {
@@ -44,7 +47,7 @@ function close() {
 function back(e:Event) {
   e.preventDefault();
   e.stopImmediatePropagation();
-  close();
+  if (!exitTvFullscreen()) close();
 }
 async function play() {
   const id = ++generation;
@@ -76,15 +79,16 @@ onBeforeUnmount(() => {
     <img v-if="poster" :src="poster" alt="" />
     <span><Play :size="18" /><template v-if="!compact">视频</template></span>
   </button>
-  <dialog v-if="visible" ref="dialog" :aria-label="item.name" @cancel.prevent="close" @click.self="close">
+  <dialog v-if="visible" ref="dialog" :aria-label="item.name" @cancel.prevent="back" @click.self="close">
     <header>
       <strong class="file-name">{{ item.name }}</strong>
       <button type="button" aria-label="关闭视频" autofocus @click="close"><X :size="18" /></button>
     </header>
     <p v-if="error" role="alert">{{ error }}</p>
-    <video v-else-if="url" :src="url" controls playsinline autoplay
+    <video v-else-if="url" ref="media" :src="url" controls playsinline autoplay
       @error="error='播放中断或格式不支持，请刷新重试或保存后播放。'" />
     <p v-else role="status">正在连接视频…</p>
+    <TvMediaControls v-if="url && !error" :target="media" />
   </dialog>
 </template>
 

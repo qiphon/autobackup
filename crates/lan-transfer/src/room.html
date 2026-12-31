@@ -19,7 +19,10 @@ dialog img{display:block;margin:auto;max-width:100%;max-height:calc(90vh - 90px)
 <form id="login" hidden><input aria-label="浏览器访问码" placeholder="输入设备上的浏览器访问码" required maxlength="12" autocomplete="off" type="password"><button>连接</button></form>
 <main hidden>
 <section style="margin:16px 0;padding:16px;background:var(--surface);border-radius:14px">
-<label id="qualityLabel">发送画质（长边上限） <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option></select></label>
+<div id="qualityLabel">
+<label for="castQuality">发送画质（长边上限）</label> <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option></select>
+<label for="shareAudio"><input id="shareAudio" type="checkbox"> 同时共享播放声音（内网明文传输）</label>
+</div>
 <button id="cast">投屏到 AutoBackup</button>
 <button id="endCast" hidden>停止投屏</button>
 <div id="castHint" aria-live="polite" style="margin-top:10px"></div>
@@ -232,13 +235,15 @@ const castButton=$('#cast'),endCast=$('#endCast'),hint=$('#castHint');
 const direct=globalThis.isSecureContext && !!navigator.mediaDevices?.getDisplayMedia;
 document.querySelector('#qualityLabel').hidden=!direct;
 if(!direct)castButton.textContent='下载投屏页';
-const instructions=direct?'选择屏幕、窗口或标签页，仅分享画面。':'此页面无法直接采集屏幕。请用支持屏幕共享的电脑浏览器下载投屏页，3 分钟内打开，无需再次输入访问码。仅分享画面，请勿转发文件。';
+const instructions=direct?'选择屏幕、窗口或标签页。如需声音，请在共享窗口中一并选择。':'此页面无法直接采集屏幕。请用支持屏幕共享的电脑浏览器下载投屏页，3 分钟内打开，无需再次输入访问码。声音默认关闭，请勿转发文件。';
 hint.textContent=instructions;
 let current=null;
 function stopCast(reason=instructions){
  const s=current;current=null;
  hint.textContent=reason;castButton.disabled=false;endCast.hidden=true;
  if(!s)return;
+ s.audio?.close();
+ $('#shareAudio').disabled=false;
  clearTimeout(s.timer);
  s.stream?.getTracks().forEach(track=>track.stop());
  if(s.video)s.video.srcObject=null;
@@ -253,7 +258,7 @@ async function publish(s){
   if(current!==s)return;
   if(body!==null)await uploadCast(s.key,body);
   if(current===s){
-   hint.textContent='正在投屏，请在 AutoBackup 中点击「观看投屏」。';
+   hint.textContent=(s.audio?'正在投屏 · 含声音':'正在投屏 · 仅画面')+'，请在 AutoBackup 中点击「观看投屏」。';
    s.timer=setTimeout(()=>publish(s),castDelay(s));
   }
  }catch{if(current===s)stopCast('投屏已结束或连接中断，请重试。')}
@@ -272,9 +277,11 @@ castButton.onclick=async()=>{
    stopCast('打开下载的 AutoBackup-Cast.html → 选择画面并投屏。请允许弹窗并保留连接窗口。');
    return;
   }
-  const stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:false});
+  const stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:!!document.querySelector("#shareAudio").checked});
   if(current!==s){stream.getTracks().forEach(track=>track.stop());return}
   s.stream=stream;endCast.hidden=false;
+  if($('#shareAudio').checked)s.audio=capturePlayback(stream);
+  $('#shareAudio').disabled=true;
   stream.getVideoTracks()[0].onended=()=>{if(current===s)stopCast('投屏已结束')};
   s.video=document.createElement('video');s.video.muted=true;s.video.playsInline=true;s.video.srcObject=stream;
   s.canvas=document.createElement('canvas');

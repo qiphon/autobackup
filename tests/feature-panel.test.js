@@ -134,13 +134,14 @@ it("late TV detection expands every category and nested disclosure without readi
   await nextTick();
   expect(manual.isVisible()).toBe(true);
   const nav = view.findAll(".app-navigation button");
-  for (const [i, name] of ["automatic","drive","lan-connected","browser-options","account"].entries()) {
-    await nav[i].trigger("click");
+  for (const [label, name] of [["相册备份","automatic"], ["网盘","drive"], ["局域网互传","lan-connected"],
+    ["浏览器","browser-options"], ["设置","account"]]) {
+    await nav.find(button => button.text() === label).trigger("click");
     await flushPromises();
     expect(view.get('[data-panel="' + name + '"] .panel-content').isVisible()).toBe(true);
     expect(view.find("details, summary, .panel-title button, [data-expand-chat], .trigger").exists()).toBe(false);
-    if (i === 2) expect(view.get('[role="log"]').isVisible()).toBe(true);
-    if (i === 3) expect(view.get('[data-panel="torrents"] form').isVisible()).toBe(true);
+    if (name === "lan-connected") expect(view.get('[role="log"]').isVisible()).toBe(true);
+    if (name === "browser-options") expect(view.get('[data-panel="torrents"] form').isVisible()).toBe(true);
   }
   expect(view.get(".help ol").isVisible()).toBe(true);
   expect(view.get("#system-log").isVisible()).toBe(true);

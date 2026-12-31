@@ -107,7 +107,7 @@ onUnmounted(() => {
 
 <template>
   <div class="lan-layout">
-    <nav ref="nav" :class="{ television }" aria-label="共享页定位" @keydown.esc="expanded = false; trigger?.focus()">
+    <nav ref="nav" :class="{ television }" :data-tv-rail="television ? true : undefined" aria-label="共享页定位" @keydown.esc="expanded = false; trigger?.focus()">
       <div class="heading"><ListTree :size="16" aria-hidden="true" />快速定位</div>
       <button v-if="!television" ref="trigger" class="trigger" type="button" :aria-expanded="expanded" aria-controls="lan-links"
         @click="expanded = !expanded">

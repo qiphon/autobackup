@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TvMediaControls from "./TvMediaControls.vue";
+import { television } from "./tvNavigation";
 import { reasonFor } from "./operationLog";
 import { HardDrive, Folder, Image, Film, Music, File, FileText, ArrowLeft, RefreshCw, Download, Trash2, Ellipsis, FolderPlus } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
@@ -135,6 +137,7 @@ function stepPhoto(delta: number) {
   if (target) void open(target);
 }
 function photoKey(event: KeyboardEvent) {
+  if (television.value && event.target !== dialog.value) return;
   if (event.target instanceof HTMLSelectElement || photoIndex.value < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
     event.preventDefault();
@@ -387,7 +390,9 @@ async function open(file: Entry, options: { retry?: boolean; automatic?: boolean
   close();
   const current = attempt;
   pending.value = file;
-  void nextTick(() => dialog.value?.focus());
+  void nextTick(() => {
+    if (!dialog.value?.querySelector("[data-tv-fullscreen], [data-tv-photo]:focus")) dialog.value?.focus();
+  });
   loading.value = true;
   if (!automatic) refreshed = false;
   if (!retry) { speed.value = 1; resumeAt = 0; }
@@ -545,10 +550,11 @@ onUnmounted(() => { disposed = true; close(); });
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, { retry: true })">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
+      <!-- Retain the fullscreen stage and its focus while fetching the next photo. -->
+      <PhotoPreview v-else-if="kind(currentFile) === 'photo'"
+        :name="currentFile.name" :url="preview?.url" :has-neighbors="photos.length > 1" @error="imageError" @step="stepPhoto" />
       <MediaLoading v-else-if="!preview" class="preview-loading" :title="kind(currentFile) === 'text' ? '正在读取文本…' : '正在获取网盘链接…'" detail="正在准备预览，可随时关闭。" />
       <DriveText v-else-if="preview.text" :name="preview.file.name" :content="preview.text" />
-      <PhotoPreview v-else-if="kind(preview.file) === 'photo'" :key="preview.url"
-        :name="preview.file.name" :url="preview.url" @error="imageError" @step="stepPhoto" />
       <MediaLoading v-else-if="nativePlaying" class="preview-loading" title="正在使用系统播放器…" />
       <ErikaVideo ref="erikaPlayer" v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
         :start="resumeAt" @fallback="useCompatibilityPlayer" />
@@ -559,6 +565,7 @@ onUnmounted(() => { disposed = true; close(); });
           @play="manualPlay = false; buffer()" @pause="ready"
           @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false; playbackNotice = ''"
           @error="mediaError($event.target as HTMLMediaElement)" />
+        <TvMediaControls :target="media" />
         <button v-if="manualPlay" class="primary" @click="playMedia">{{ kind(preview.file) === "audio" ? "播放音频" : "播放视频" }}</button>
         <MediaLoading v-else-if="buffering" :title="kind(preview.file) === 'audio' ? '正在缓冲音频…' : '正在缓冲视频…'" :detail="kind(preview.file) === 'audio' ? '收到足够数据后即可播放。' : '收到足够数据后即可播放，网络较慢时请耐心等待。'" />
         <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, { retry: true })">重试播放</button>

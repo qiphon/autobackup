@@ -120,11 +120,6 @@ button:disabled, fieldset:disabled { opacity: .52; cursor: not-allowed; }
   button:is([data-variant=primary],.primary,.primary-action,[aria-pressed=true]):enabled:hover { background: var(--primary); filter: brightness(.91); }
 }
 button:enabled:active { filter: brightness(.91); }
-.tv .app-shell :focus {
-  outline: 4px solid var(--ring);
-  outline-offset: 2px;
-  scroll-margin: 12px;
-}
 @media (max-width: 720px) {
   .tv .app-shell .app-navigation { position: static; margin-bottom: 16px; }
 }
@@ -220,4 +215,58 @@ summary.inline-title { cursor: pointer; }
   .panel-note { padding: 3px 6px; max-width: 35%; }
   .panel-content { gap: 12px; padding-top: 14px; }
   .panel-label small { font-size: 12px; }
+}
+
+/* Scale with the TV WebView's CSS viewport (which may differ from panel resolution). */
+html.tv {
+  font-size: clamp(16px, 1.15vw, 42px);
+  --space: clamp(16px, 1.4vw, 54px);
+}
+@media (min-width: 761px) {
+  html.tv .app-shell { width: min(96%, 80rem); padding-block: max(2.5vh, env(safe-area-inset-top)) 5vh; }
+  html.tv .app-shell .lan-layout { grid-template-columns: 10.5rem minmax(0, 1fr); gap: 1rem; }
+  html.tv .app-shell .links { max-height: calc(100vh - 6rem); padding: .35rem; }
+  html.tv .app-shell :is(.brand, h1) { font-size: 1.3rem; }
+  html.tv .app-shell :is(h2, .panel-title) { font-size: 1.15rem; }
+  html.tv .app-shell :is(h3, .inline-title, .file-name, pre, button, label, input, select, textarea, summary) { font-size: 1rem; }
+  html.tv .app-shell :is(.connection, .heading, .error, .guidance, .notice, p, small, time, .panel-note) { font-size: .88rem; }
+  html.tv .app-shell :is(button, select, input:not([type=checkbox],[type=radio],[type=file])) { min-height: 2.6rem; }
+  html.tv .app-shell :is(.panel-icon, .brand-icon) { width: 2rem; height: 2rem; }
+  html.tv .app-shell :is(.panel-icon, .brand-icon, .app-navigation, .links) svg { width: 1.1rem; height: 1.1rem; }
+  html.tv .app-shell :is(.app-navigation, .panel-heading, .panel-content) { gap: .6rem; }
+  html.tv .app-shell dialog:has(video, .photo-stage) { width: min(92vw, 68rem); max-height: 92vh; }
+  html.tv .app-shell dialog video { max-height: 62vh; }
+  html.tv .drive video { min-height: 32vh; }
+  html.tv .tv-launcher { width: min(90vw, 56rem); }
+  html.tv .tv-launcher ul { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+  html.tv .tv-launcher :is(h2, button, li span) { font-size: 1rem; }
+  html.tv .tv-launcher :is(p, small) { font-size: .85rem; }
+  html.tv .app-shell :is(.exit-dialog, dialog[aria-labelledby=drive-action-title]) { width: min(92vw, 28rem); }
+}
+html.tv .app-shell :focus {
+  outline: max(3px, .19rem) solid var(--ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--card), inset 0 0 0 2px var(--ring);
+  scroll-margin: 1rem;
+}
+html.tv .app-shell select[data-tv-choosing] {
+  background: var(--accent);
+  color: var(--accent-foreground);
+  outline-style: dashed;
+}
+.tv-choice-hint {
+  position: fixed; inset: auto 50% 5vh auto; transform: translateX(50%); z-index: 1000;
+  padding: .5rem 1rem; max-width: 92vw; width: max-content; border-radius: var(--radius);
+  background: var(--foreground); color: var(--background); pointer-events: none;
+}
+/* The dialog top layer cannot be escaped with z-index alone. Expand it as
+   well when a WebView lacks the native Fullscreen API. */
+html.tv-expanded, html.tv-expanded body { overflow: hidden; }
+html.tv-expanded dialog[data-tv-expanded],
+html.tv-expanded [data-tv-fullscreen] {
+  position: fixed !important; inset: 0 !important; z-index: 2147483647 !important;
+  width: 100vw !important; height: 100vh !important; height: 100dvh !important;
+  max-width: none !important; max-height: none !important; object-fit: contain !important;
+  margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 0 !important;
+  background: black !important; overflow: hidden !important;
 }

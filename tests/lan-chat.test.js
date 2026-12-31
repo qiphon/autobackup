@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
-import { it, expect, vi } from "vitest";
+import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import LanChat from "../src/LanChat.vue";
 import { invoke } from "../src/diagnostics";
 vi.mock("../src/diagnostics",()=>({invoke:vi.fn()}));
+// Background polling must not consume the next mocked reply on a slow runner.
+beforeEach(() => { vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }); });
+afterEach(() => { vi.useRealTimers(); });
+
 it("shows incoming text safely and keeps a failed draft for retry",async()=>{
   invoke.mockResolvedValueOnce([{mine:false,text:"<img>"}]).mockRejectedValueOnce("连接中断")
     .mockResolvedValueOnce(undefined).mockResolvedValueOnce([{mine:true,text:"你好"}]);
@@ -50,7 +54,6 @@ it("keeps drafts and sending available while history is collapsed", async () => 
 });
 
 it("signals incoming messages at the 100 item limit and clears the badge when expanded", async () => {
-  vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
   const items = Array.from({length:100},(_,i)=>({mine:false,text:String(i)}));
   invoke.mockReset().mockResolvedValueOnce(items).mockResolvedValueOnce(items)
     .mockResolvedValue([...items.slice(1),{mine:false,text:"新内容"}]);
@@ -66,5 +69,5 @@ it("signals incoming messages at the 100 item limit and clears the badge when ex
     await toggle.trigger("click");
     expect(toggle.text()).not.toContain("新消息");
     expect(view.get("[role=log]").text()).toContain("新内容");
-  } finally { view.unmount(); vi.useRealTimers(); }
+  } finally { view.unmount(); }
 });

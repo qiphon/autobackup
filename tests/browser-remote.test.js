@@ -77,3 +77,39 @@ it("reaches the floating menu from the right edge or an empty page, but not from
   document.querySelector("button").focus();
   expect(press("ArrowRight")).not.toBe("menu");
 });
+
+it("skips hidden modal roots, confines keys to the topmost visible dialog, and accepts click-like controls", () => {
+  setup('<button>background</button><div role="dialog" aria-modal="true" hidden><button>old</button></div><div style="cursor:pointer">频道</div>');
+  const channel = document.body.lastElementChild;
+  const click = vi.fn();
+  channel.addEventListener("click",click);
+  press(1); press(1); press(0);
+  expect(click).toHaveBeenCalledOnce();
+  document.body.insertAdjacentHTML("beforeend",'<dialog open><button>A</button></dialog><dialog open><button>B</button></dialog>');
+  press(1);
+  expect(document.activeElement.textContent).toBe("B");
+  expect(press("ArrowRight")).not.toBe("menu");
+});
+
+it("navigates into same-origin frames and back out to page controls", () => {
+  setup('<button>before</button><iframe></iframe><button>after</button>');
+  const frame = document.querySelector("iframe");
+  frame.contentDocument.body.innerHTML = "<button>inner</button>";
+  const inner = frame.contentDocument.querySelector("button");
+  inner.getClientRects = () => [new DOMRect(0,0,20,20)];
+  inner.scrollIntoView = vi.fn();
+  const click = vi.fn();
+  inner.addEventListener("click",click);
+  press(1); press(1); press(0);
+  expect(click).toHaveBeenCalledOnce();
+  press(1);
+  expect(document.activeElement.textContent).toBe("after");
+});
+
+it("does not translate channel keys into page clicks outside TV live mode", () => {
+  setup("<button>first</button><button>last</button>");
+  const first = document.querySelector("button");
+  first.focus();
+  expect(press("ChannelUp")).toBe(false);
+  expect(document.activeElement).toBe(first);
+});

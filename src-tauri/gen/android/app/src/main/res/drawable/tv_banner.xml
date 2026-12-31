@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="160dp" android:height="90dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:pathData="M0,0 H320 V180 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="0" android:startY="0" android:endX="320" android:endY="180"
+                android:startColor="#104939" android:endColor="#137962" android:type="linear" />
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="7"
+        android:strokeLineJoin="round" android:strokeLineCap="round"
+        android:pathData="M140,90 H135 A23,23 0,0 1,128 45 A31,31 0,0 1,187 48 A21,21 0,0 1,185 90 H180" />
+    <path android:strokeColor="#A7F3D0" android:strokeWidth="7"
+        android:strokeLineJoin="round" android:strokeLineCap="round"
+        android:pathData="M160,97 V56 M145,71 L160,56 L175,71" />
+    <!-- AutoBackup wordmark, outlined for launchers without a text overlay. -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="4.3"
+        android:strokeLineJoin="round" android:strokeLineCap="round"
+        android:pathData="M39,145 L50,116 L61,145 M43,136 H57
+            M67,125 V137 Q67,145 74,145 Q83,145 83,136 M83,125 V145
+            M94,119 V139 Q94,145 101,145 M89,125 H101
+            M116,125 A9,10 0,1 0,116 145 A9,10 0,1 0,116 125
+            M134,145 V116 H145 C156,116 156,130 145,130 H134 M145,130 C158,130 158,145 145,145 H134
+            M177,125 V145 M177,135 A8.5,10 0,1 0,160 135 A8.5,10 0,1 0,177 135
+            M200,128 C193,121 184,126 184,135 C184,144 193,149 200,142
+            M207,116 V145 M222,125 L207,139 M213,133 L223,145
+            M229,125 V137 Q229,145 236,145 Q245,145 245,136 M245,125 V145
+            M253,125 V154 M253,135 A9,10 0,1 1,271 135 A9,10 0,1 1,253 135" />
+</vector>

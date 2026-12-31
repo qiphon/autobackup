@@ -6,6 +6,7 @@ import android.app.ActivityManager
 import android.app.Dialog
 import android.content.ContentValues
 import android.os.Environment
+import android.view.KeyEvent
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebResourceRequest
@@ -42,7 +43,10 @@ private const val LAN_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
 class TvStartupArgs { var action: String = "status" }
 
 @InvokeArg
-class ScreenOptions { var edge: Int = 1440 }
+class ScreenOptions {
+    var edge: Int = 1440
+    var audio: Boolean = false
+}
 
 @InvokeArg
 class DriveVideoArgs {
@@ -97,6 +101,7 @@ class BrowserArgs {
     var resume: Boolean = false
     var desktopViewport: String? = null
     var githubArtifacts: String? = null
+    var liveDefaults: String = ""
     lateinit var videoDefaults: String
     lateinit var remoteNavigation: String
     var userAgent: String? = null
@@ -105,6 +110,7 @@ class BrowserArgs {
 }
 
 @TauriPlugin(permissions = [
+    Permission(alias = "playback", strings = [permission.RECORD_AUDIO]),
     Permission(alias = "notifications", strings = [permission.POST_NOTIFICATIONS]),
     Permission(alias = "lan", strings = [LAN_PERMISSION]),
     Permission(alias = "legacy", strings = [permission.READ_EXTERNAL_STORAGE]),
@@ -117,14 +123,44 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private fun isTelevision(): Boolean = TvStartup.isTv(host)
 
+    override fun load(webView: WebView) {
+        // The system can consume media keys before Chromium emits a DOM event.
+        // Leave navigation, text entry, volume, Home and Back to their native handlers.
+        webView.setOnKeyListener { _, code, event ->
+            val key = when (code) {
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_SETTINGS -> "ContextMenu"
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "MediaPlayPause"
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> "MediaPause"
+                KeyEvent.KEYCODE_MEDIA_PLAY -> "MediaPlay"
+                KeyEvent.KEYCODE_MEDIA_REWIND -> "MediaRewind"
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "MediaFastForward"
+                else -> return@setOnKeyListener false
+            }
+            if (!isTelevision()) return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new KeyboardEvent('keydown',{key:'$key',cancelable:true,repeat:${event.repeatCount > 0}}))",
+                    null
+                )
+            }
+            true
+        }
+    }
+
     @Command
     fun tvStartup(invoke: Invoke) {
         val action = invoke.parseArgs(TvStartupArgs::class.java).action
-        host.runOnUiThread {
+        val work = Runnable {
             try {
                 val state = TvStartup.update(host, action)
                 invoke.resolve(JSObject().apply {
                     put("tv", state.tv)
+                    put("mode", state.mode)
+                    put("startPage", state.startPage)
+                    if (action == "apps") put("apps", JSONArray().apply {
+                        for (item in state.apps) put(org.json.JSONObject()
+                            .put("packageName", item.packageName).put("label", item.label))
+                    })
                     put("boot", state.boot)
                     put("home", state.home)
                     put("selected", state.selected)
@@ -134,6 +170,8 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 invoke.reject("无法修改电视启动设置")
             }
         }
+        if (action == "apps") java.util.concurrent.ForkJoinPool.commonPool().execute(work)
+        else host.runOnUiThread(work)
     }
 
     @Command
@@ -214,43 +252,76 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         true
     }
 
-    private var pendingScreen = false
+    private var pendingScreen: Invoke? = null
     private var screenEdge = 1440
+    private var screenAudio = false
 
     @Command
     fun screenStart(invoke: Invoke) {
         host.runOnUiThread {
-            if (pendingScreen) {
+            if (pendingScreen != null) {
                 invoke.reject("请先完成上次投屏授权")
                 return@runOnUiThread
             }
+            val options = invoke.parseArgs(ScreenOptions::class.java)
+            screenEdge = options.edge
+            screenAudio = options.audio && Build.VERSION.SDK_INT >= 29
+            pendingScreen = invoke
+            if (screenAudio && !granted(permission.RECORD_AUDIO)) {
+                try {
+                    requestPermissionForAliases(arrayOf("playback"), invoke, "playbackPermission")
+                } catch (_: Exception) {
+                    pendingScreen = null
+                    invoke.reject("无法请求播放音频权限，请关闭共享声音后重试")
+                }
+            } else requestProjection(invoke)
+        }
+    }
+
+    @PermissionCallback
+    fun playbackPermission(invoke: Invoke) {
+        if (pendingScreen !== invoke) {
+            invoke.reject("投屏已取消")
+            return
+        }
+        if (!granted(permission.RECORD_AUDIO)) {
+            pendingScreen = null
+            invoke.reject("未授权播放音频采集，请关闭共享声音后重试")
+        } else requestProjection(invoke)
+    }
+
+    private fun requestProjection(invoke: Invoke) {
+        try {
             val manager = host.getSystemService(android.media.projection.MediaProjectionManager::class.java)
-            screenEdge = invoke.parseArgs(ScreenOptions::class.java).edge
-            pendingScreen = true
-            try {
-                startActivityForResult(invoke, requireNotNull(manager).createScreenCaptureIntent(), "screenPermission")
-            } catch (_: Exception) {
-                pendingScreen = false
-                invoke.reject("无法请求录屏授权")
-            }
+            startActivityForResult(invoke, requireNotNull(manager).createScreenCaptureIntent(), "screenPermission")
+        } catch (_: Exception) {
+            pendingScreen = null
+            invoke.reject("无法请求录屏授权")
         }
     }
 
     @ActivityCallback
     fun screenPermission(invoke: Invoke, result: ActivityResult) {
-        val approved = pendingScreen && result.resultCode == Activity.RESULT_OK && result.data != null
-        pendingScreen = false
+        if (pendingScreen !== invoke) {
+            invoke.reject("投屏已取消")
+            return
+        }
+        val approved = result.resultCode == Activity.RESULT_OK && result.data != null
+        pendingScreen = null
         if (!approved) {
             invoke.reject("已取消录屏")
             return
         }
+        val generation = ScreenService.begin()
         try {
-            ScreenService.begin()
             val intent = Intent(host, ScreenService::class.java).putExtra("permission", result.data)
-                .putExtra("edge", screenEdge)
+                .putExtra("edge", screenEdge).putExtra("session", generation).putExtra("audio", screenAudio)
             if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent) else host.startService(intent)
             invoke.resolve(JSObject())
-        } catch (_: Exception) { invoke.reject("无法启动投屏服务") }
+        } catch (_: Exception) {
+            ScreenService.end(generation)
+            invoke.reject("无法启动投屏服务")
+        }
     }
 
     @Command
@@ -267,7 +338,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     @Command
     fun screenStop(invoke: Invoke) {
         host.runOnUiThread {
-            pendingScreen = false
+            pendingScreen = null
             ScreenService.end()
             host.stopService(Intent(host, ScreenService::class.java))
             invoke.resolve(JSObject())
@@ -585,11 +656,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             val frame = android.widget.FrameLayout(host)
             frame.addView(web)
             val control = addFloatingExit(frame, dialog, "浏览器操作", true)
-            val video = BrowserVideo(dialog, frame, web, control, args.videoDefaults)
-            val menu = BrowserMenu(host, web, dialog, args, isTelevision())
+            val video = BrowserVideo(dialog, frame, web, control, args.videoDefaults, args.liveDefaults, isTelevision())
+            val menu = BrowserMenu(host, web, dialog, args, isTelevision(), video)
             val fallback = args.desktopViewport?.let { web.configureDesktopViewport(it) }
             web.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                    video.pageStarted(url)
                     view.configurePlayback(url)
                     menu.setLoading(true)
                     if (profile == null) browserOrigin(url)?.let(origins::add)
@@ -600,7 +672,10 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
-                    if (request.isForMainFrame) menu.setLoading(false)
+                    if (request.isForMainFrame) {
+                        menu.setLoading(false)
+                        video.pageFailed(request.url.toString(), error.errorCode)
+                    }
                 }
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
@@ -644,6 +719,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             dialog.setOnDismissListener {
                 if (browserMenu === menu) browserMenu = null
                 menu.close()
+                video.close()
                 video.onHideCustomView()
                 frame.removeView(web)
                 // Closing the UI and finishing asynchronous storage deletion

@@ -179,7 +179,7 @@ async function read(item:Item, save:boolean) {
         </button>
         <div v-if="preview?.id === item.id" class="text-preview">
           <button type="button" aria-label="关闭文本预览" @click="preview=undefined"><X :size="16" /></button>
-          <pre>{{ preview.text || "空文件" }}</pre>
+          <pre tabindex="0" aria-label="共享文本内容">{{ preview.text || "空文件" }}</pre>
         </div>
         </template>
       </li>

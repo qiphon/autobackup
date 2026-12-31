@@ -215,22 +215,22 @@ async function openFolder() {
   }
 }
 
-async function open(resume = false) {
-  if (opening.value || uaError.value || !address.value.trim()) return;
-  if (/^magnet:\?/i.test(address.value.trim())) {
+async function open(resume = false, live = false) {
+  if (opening.value || (!live && (uaError.value || !address.value.trim()))) return;
+  if (!live && /^magnet:\?/i.test(address.value.trim())) {
     torrents.value?.prepare(address.value.trim());
     return;
   }
   opening.value = true;
   error.value = "";
   try {
-    const userAgent = mode.value === "custom" ? custom.value.trim() : agents[mode.value];
+    const userAgent = live ? agents.desktop : mode.value === "custom" ? custom.value.trim() : agents[mode.value];
     await invoke("open_browser", {
-      address: address.value,
+      address: live ? "https://www.yangshipin.cn/tv/home" : address.value,
       ...(resume ? { resume: true } : {}),
       ...(color.value !== defaults.color || diameter.value !== defaults.size ? { dotColor: color.value, dotSize: diameter.value } : {}),
       ...(userAgent ? { userAgent } : {}),
-      ...(mode.value === "desktop" ? { desktopMode: true } : {}),
+      ...(live || mode.value === "desktop" ? { desktopMode: true } : {}),
     });
     currentPage.value = "";
   } catch (problem) {
@@ -257,7 +257,7 @@ function showTools(url: string) {
   void refresh();
   panel.value?.scrollIntoView?.({block: "start"});
 }
-defineExpose({ openWindow, showTools, refreshHomeBookmarks });
+defineExpose({ openWindow, openLive: () => open(false, true), showTools, refreshHomeBookmarks });
 </script>
 
 <template>

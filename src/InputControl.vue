@@ -4,6 +4,8 @@ import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { castReader, frameDelay } from "./castStream";
 import { inputChannel, textChunks } from "./inputChannel";
 import { trackpad } from "./trackpad";
+import { television, tvKeyName } from "./tvNavigation";
+import InlineDetails from "./InlineDetails.vue";
 import AirMouse from "./AirMouse.vue";
 
 const props = defineProps<{ peer: { name: string; link: string } }>();
@@ -11,6 +13,9 @@ const emit = defineEmits<{ stop: [message?: string] }>();
 const speed = ref(1), reverse = ref(false), tap = ref(true), swap = ref(false);
 const side = ref("");
 const pad = ref<HTMLElement>();
+const tvToggle = ref<HTMLButtonElement>();
+const forwarding = ref(false);
+const held = new Set<string>();
 const local = ref<HTMLElement>();
 const editor = ref<HTMLInputElement>();
 const screen = ref("");
@@ -55,8 +60,44 @@ function focusOut(e: FocusEvent) {
 }
 function blur() { emit("stop"); }
 function hidden() { if (document.hidden) blur(); }
-function back(event: Event) { event.preventDefault(); blur(); }
-function focus() { (side.value ? local.value : pad.value)?.focus({ preventScroll: true }); }
+function releaseRemote() {
+  if (!forwarding.value) return;
+  forwarding.value = false;
+  held.clear();
+  reset();
+}
+watch(television, releaseRemote);
+function back(event: Event) {
+  event.preventDefault();
+  if (forwarding.value) {
+    event.stopImmediatePropagation();
+    releaseRemote();
+  } else blur();
+}
+function focus() {
+  if (television.value) tvToggle.value?.focus();
+  else (side.value ? local.value : pad.value)?.focus({ preventScroll: true });
+}
+
+// Forward only navigation and OK, and only while this explicit control has
+// focus. The keyup which activated the button belongs to the local UI.
+function remoteKey(event: KeyboardEvent) {
+  if (!forwarding.value) return;
+  const name = tvKeyName(event);
+  if (["Escape", "Back", "GoBack", "BrowserBack"].includes(name)) {
+    event.stopPropagation();
+    event.preventDefault();
+    releaseRemote();
+    return;
+  }
+  const code = name === "DPadCenter" || name === "Select" ? "Enter" : name;
+  if (!["Enter", "ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp"].includes(code)) return;
+  event.preventDefault();
+  const down = event.type === "keydown";
+  if ((!down || event.repeat) && !held.has(code)) return;
+  if (down) held.add(code); else held.delete(code);
+  key(code, down);
+}
 
 watch(side, async () => {
   reset();
@@ -126,7 +167,7 @@ function press(code: string) {
   dropModifiers();
 }
 function physical(e: KeyboardEvent) {
-  if (e.isComposing || !e.code || e.code === "Unidentified") return;
+  if (television.value || e.isComposing || !e.code || e.code === "Unidentified") return;
   e.preventDefault();
   if (e.code === "Escape") return blur();
   let mods = +e.shiftKey | (+e.ctrlKey << 1) | (+e.altKey << 2) | (+e.metaKey << 3);
@@ -200,6 +241,11 @@ function handlePointer(e: PointerEvent) {
       <button type="button" :aria-pressed="watching" @click="toggleScreen">{{ watching ? "隐藏对方画面" : "显示对方画面" }}</button>
       <button type="button" @click="blur"><X :size="16" aria-hidden="true" />停止控制</button>
     </div>
+    <button v-if="television" ref="tvToggle" type="button" data-tv-forward :aria-pressed="forwarding"
+      @click="forwarding ? releaseRemote() : forwarding = true" @blur="releaseRemote"
+      @keydown="remoteKey" @keyup="remoteKey">
+      {{ forwarding ? "正在转发方向键和确定键 · 按返回退出" : "将遥控器方向键和确定键发送给对方" }}
+    </button>
     <label>对方位置
       <select v-model="side" aria-label="对方位置">
         <option value="">触控板 · 相对移动</option>
@@ -222,7 +268,7 @@ function handlePointer(e: PointerEvent) {
         <template v-else><MousePointer2 :size="24" aria-hidden="true" />{{ side ? peer.name : "触控板" }}</template>
       </div>
     </div>
-    <small>聚焦控制区后可使用实体键盘，按 Esc 退出。</small>
+    <small v-if="!television">聚焦控制区后可使用实体键盘，按 Esc 退出。</small>
     <div class="mouse">
       <button v-for="(label, index) in ['左键', '中键', '右键']" :key="label" type="button"
         @pointerdown.prevent="button($event, index)" @pointerup="button($event, index)" @pointercancel="button($event, index)"
@@ -239,19 +285,19 @@ function handlePointer(e: PointerEvent) {
         :aria-pressed="modifiers.has(code)" @click="toggleModifier(code)">{{ label }}</button>
       <button v-for="(label, code) in keys" :key="code" type="button" @pointerdown.prevent @click="press(code)">{{ label }}</button>
     </div>
-    <details>
-      <summary>键鼠设置</summary>
+    <InlineDetails>
+      <template #title>键鼠设置</template>
       <label>指针速度 {{ speed }}× <input type="range" min="0.4" max="3" step="0.1" v-model.number="speed" /></label>
       <label><input v-model="tap" type="checkbox" aria-label="轻点左击" />轻点左击</label>
       <label><input v-model="reverse" type="checkbox" aria-label="反向滚动" />反向滚动</label>
       <label><input v-model="swap" type="checkbox" aria-label="对调 Ctrl 和 Meta" />对调 Ctrl 和 Meta（⌘ / Win）</label>
-    </details>
-    <details>
-      <summary>Android 导航</summary>
+    </InlineDetails>
+    <InlineDetails>
+      <template #title>Android 导航</template>
       <div class="row">
         <button v-for="(label, name) in actions" :key="name" type="button" @click="send({ type: 'action', name })">{{ label }}</button>
       </div>
-    </details>
+    </InlineDetails>
   </div>
 </template>
 
@@ -272,5 +318,5 @@ select, .mouse button, input[type=range] { flex: 1; }
 .pad:not(:has(img)) { min-height: 180px; }
 .pad:focus { box-shadow: inset 0 0 0 2px var(--ring); }
 .pad img { display: block; width: 100%; border-radius: inherit; }
-summary, label { min-height: 40px; cursor: pointer; }
+label { min-height: 40px; cursor: pointer; }
 </style>

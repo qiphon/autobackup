@@ -7,8 +7,11 @@ button{padding:12px 18px;border:0;border-radius:12px;font:inherit;background:#84
 video{display:block;width:100%;max-height:48vh;margin-top:16px;border-radius:12px}
 </style>
 <h1>投屏到 __HOST__</h1>
-<p>仅在可信内网使用，画面未经加密。无需再次输入访问码。请选择要分享的画面，允许弹窗并保留连接窗口。请勿分享此文件。</p>
-<label id="qualityLabel">发送画质（长边上限） <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option></select></label>
+<p>仅在可信内网使用，画面及声音未经加密。无需再次输入访问码。请选择要分享的画面，允许弹窗并保留连接窗口。请勿分享此文件。</p>
+<div id="qualityLabel">
+<label for="castQuality">发送画质（长边上限）</label> <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option></select>
+<label for="shareAudio"><input id="shareAudio" type="checkbox"> 同时共享播放声音（内网明文传输）</label>
+</div>
 <button id="connect" hidden>允许弹窗后继续连接</button> <button id="share">选择画面并投屏</button> <button id="stop" disabled>停止投屏</button>
 <p role="status"></p><video muted playsinline></video>
 <script>
@@ -28,6 +31,7 @@ function send(jpeg){relay?.postMessage({key,jpeg},host)}
 function finish(message){
  if(ended)return;
  ended=true;clearTimeout(timer);clearTimeout(watchdog);
+ pace.audio?.close();
  stream?.getTracks().forEach(t=>t.stop());video.srcObject=null;
  share.disabled=stop.disabled=connect.disabled=true;note.textContent=message;
  send('');
@@ -55,16 +59,18 @@ connect.onclick=()=>{
 window.addEventListener('message',e=>{
  if(ended||e.source!==relay||e.origin!==host)return;
  if(e.data==='ready'&&!ready&&!ended){ready=true;clearTimeout(watchdog);if(playing){timeout();frame()}}
- if(e.data==='next'&&stream){timeout();clearTimeout(timer);timer=setTimeout(frame,castDelay(pace));note.textContent='正在投屏 · 仅画面'}
+ if(e.data==='next'&&stream){timeout();clearTimeout(timer);timer=setTimeout(frame,castDelay(pace));note.textContent=pace.audio?'正在投屏 · 含声音':'正在投屏 · 仅画面'}
  if(e.data==='failed')finish('设备拒绝或连接过期，请重新下载投屏页。');
 });
 share.onclick=async()=>{
  share.disabled=true;
  try{
-  const selection=navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:false});
+  const selection=navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:!!document.querySelector("#shareAudio").checked});
   if(!relay||relay.closed){ready=false;connect.disabled=false;connect.onclick()}
   stream=await selection;
   if(ended||relay?.closed){stream.getTracks().forEach(t=>t.stop());finish('连接窗口已关闭');return}
+  if(find('#shareAudio').checked)pace.audio=capturePlayback(stream);
+  find('#shareAudio').disabled=true;
   stream.getVideoTracks()[0].onended=()=>finish('投屏已结束');
   video.srcObject=stream;stop.disabled=false;await video.play();playing=true;
   if(ready&&!ended){timeout();frame()}

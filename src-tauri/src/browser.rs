@@ -472,6 +472,7 @@ pub async fn open_browser(
                     "url": url.as_str(), "downloads": channel, "userAgent": user_agent,
                     "githubArtifacts": include_str!("github-artifacts.js"),
                     "videoDefaults": include_str!("browser-video.js"),
+                    "liveDefaults": include_str!("browser-live.js"),
                     "remoteNavigation": include_str!("browser-remote.js"),
                     "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
                 }),

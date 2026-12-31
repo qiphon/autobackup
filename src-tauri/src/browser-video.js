@@ -6,6 +6,7 @@
   function player() {
     let best, bestScore = -1;
     function find(doc, frames) {
+      if (frames.length > 6 || !doc.defaultView) return;
       for (const video of doc.querySelectorAll("video")) {
         const rect = video.getBoundingClientRect();
         const area = Math.max(0, Math.min(rect.right, doc.defaultView.innerWidth) - Math.max(rect.left, 0)) *
@@ -74,10 +75,12 @@
     if (fullscreen()) {
       const leave = document.exitFullscreen || document.webkitExitFullscreen;
       if (!leave) return false;
+      window.__autoBackupLive?.leave?.();
       leave.call(document)?.catch?.(() => {});
       return true;
     }
     if (!restore) return false;
+    window.__autoBackupLive?.leave?.();
     restore();
     return true;
   }
@@ -95,10 +98,29 @@
     return true;
   }
 
+  function media(key) {
+    const video = player()?.video;
+    if (!video) return false;
+    const action = key === "MediaPlayPause" ? (video.paused ? "MediaPlay" : "MediaPause") : key;
+    try {
+      if (action === "MediaPlay") video.play()?.catch(() => {});
+      else if (action === "MediaPause") {
+        window.__autoBackupLive?.leave?.();
+        video.pause();
+      }
+      else if (action === "MediaFastForward" || action === "MediaRewind") {
+        if (!Number.isFinite(video.duration) || video.duration <= 0) return false;
+        const delta = action === "MediaFastForward" ? 10 : -10;
+        video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
+      } else return false;
+      return true;
+    } catch { return false; }
+  }
   window.__autoBackupVideo = {
     state: () => restore ? "fullscreen" : !player() ? "none" : fullscreen() ? "fullscreen" : "video",
     isFullscreen: () => !!(restore || fullscreen()),
-    enter, exit
+    current: () => player()?.video,
+    enter, exit, media
   };
   window.addEventListener("pagehide", () => restore?.());
   window.addEventListener("keydown", event => {
@@ -108,7 +130,7 @@
     }
   }, true);
 
-  if (!/(^|\.)yangshipin\.cn\.?$/i.test(location.hostname)) return;
+  if (!["https://www.yangshipin.cn","https://yangshipin.cn"].includes(location.origin)) return;
   // Set playback defaults per source. Never change device volume or fight the user's controls.
   const sessions = new WeakMap();
   const pending = new Set();
@@ -133,16 +155,31 @@
   }
 
   function start(video) {
-    if (!(video instanceof HTMLVideoElement) || sessions.has(video)) return;
-    const state = { retries: 2, until: performance.now() + 1500 };
+    if (!(video instanceof HTMLVideoElement)) return;
+    const source = video.currentSrc || video.src;
+    const previous = sessions.get(video);
+    if (previous && previous.source === source && previous.stream === video.srcObject) return;
+    pending.delete(video);
+    const state = { source, stream:video.srcObject, retries: 2, until: performance.now() + 1500 };
     sessions.set(video, state);
     audible(video, state);
   }
   document.addEventListener("playing", event => start(event.target), true);
-  document.addEventListener("emptied", event => {
-    sessions.delete(event.target);
-    pending.delete(event.target);
-  }, true);
+  function reset(video) {
+    sessions.delete(video);
+    pending.delete(video);
+  }
+  // A site can switch channels while keeping both the element and its MSE URL.
+  window.__autoBackupVideo.newChannel = video => {
+    if (!video) return;
+    reset(video);
+    // Some MSE switches mute the existing player without another playing event.
+    // Re-arm defaults only in this task, before the next user gesture.
+    Promise.resolve().then(() => {
+      if (video.isConnected && !video.paused && !video.ended) start(video);
+    });
+  };
+  document.addEventListener("emptied", event => reset(event.target), true);
   document.addEventListener("volumechange", event => {
     const video = event.target;
     const state = sessions.get(video);

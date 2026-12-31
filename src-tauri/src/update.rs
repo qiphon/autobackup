@@ -49,10 +49,10 @@ pub struct Updater(
 
 fn package() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("android", "aarch64") if option_env!("AUTOBACKUP_PREVIEW") == Some("1") => {
+        ("android", "aarch64" | "arm") if option_env!("AUTOBACKUP_PREVIEW") == Some("1") => {
             Some("autobackup-android-arm64-preview.apk")
         }
-        ("android", "aarch64") => Some("autobackup-android-arm64-debug.apk"),
+        ("android", "aarch64" | "arm") => Some("autobackup-android-arm64-debug.apk"),
         ("windows", "x86_64") => Some("autobackup-windows-x64.exe"),
         ("macos", "x86_64" | "aarch64") => Some("autobackup-macos-universal.app.zip"),
         ("linux", "x86_64") if std::path::Path::new("/etc/debian_version").exists() => {

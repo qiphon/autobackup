@@ -20,6 +20,8 @@ function drivePlayer(): Plugin {
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [vue(), drivePlayer()],
+  // Some Android TV vendors update WebView separately from the system.
+  build: { target: ["chrome80", "safari14", "firefox78"] },
   worker: { format: "es" as const, plugins: () => [drivePlayer()] },
   optimizeDeps: { exclude: ["@aimessoft/liberika-web"] },
   define: { "import.meta.env.VITE_BUILD_NUMBER": JSON.stringify(process.env.GITHUB_RUN_NUMBER || "") },

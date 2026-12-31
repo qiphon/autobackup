@@ -135,3 +135,37 @@ it("fills a same-origin iframe along with the video inside it and restores both"
   expect(frame.style.position).toBe("");
   expect(video.style.position).toBe("");
 });
+
+it("treats a replaced currentSrc as a fresh source even without emptied", () => {
+  const video = media();
+  const src = vi.spyOn(video,"currentSrc","get").mockReturnValue("blob:channel1");
+  video.dispatchEvent(new Event("playing"));
+  video.muted = true;
+  video.dispatchEvent(new Event("playing"));
+  expect(video.muted).toBe(true);
+  src.mockReturnValue("blob:channel2");
+  video.dispatchEvent(new Event("playing"));
+  expect(video.muted).toBe(false);
+});
+
+it("handles dedicated playback keys and clamps 10-second seeks without seeking a live stream", () => {
+  const video = media();
+  const api = window.__autoBackupVideo;
+  const pause = vi.spyOn(video,"pause").mockImplementation(() => {});
+  const play = vi.spyOn(video,"play").mockResolvedValue();
+  const paused = vi.spyOn(video,"paused","get").mockReturnValue(false);
+  const duration = vi.spyOn(video,"duration","get").mockReturnValue(15);
+  expect(api.media("MediaPlayPause")).toBe(true);
+  expect(pause).toHaveBeenCalledOnce();
+  paused.mockReturnValue(true);
+  expect(api.media("MediaPlayPause")).toBe(true);
+  expect(play).toHaveBeenCalledOnce();
+  video.currentTime = 8;
+  expect(api.media("MediaFastForward")).toBe(true);
+  expect(video.currentTime).toBe(15);
+  expect(api.media("MediaRewind")).toBe(true);
+  expect(video.currentTime).toBe(5);
+  duration.mockReturnValue(Infinity);
+  expect(api.media("MediaRewind")).toBe(false);
+  expect(video.currentTime).toBe(5);
+});

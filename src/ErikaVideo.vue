@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TvFullscreen from "./TvFullscreen.vue";
+import type { MediaAction } from "./tvMedia";
 import MediaLoading from "./MediaLoading.vue";
 import { record } from "./diagnostics";
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
@@ -6,6 +8,7 @@ import type { Player } from "@aimessoft/liberika-web";
 
 const props = defineProps<{ url: string; rate: number; start: number; software: boolean }>();
 const emit = defineEmits<{ fallback: [position: number]; failed: [position: number, reason: string, streamError: boolean] }>();
+const stage = ref<HTMLElement>();
 const canvas = ref<HTMLCanvasElement>();
 const playing = ref(false);
 const ready = ref(false);
@@ -43,6 +46,16 @@ function clock(seconds: number) {
 function toggle() {
   if (!player) return;
   void (playing.value ? player.pause() : player.play()).catch(reportFailure);
+}
+function remote(event: Event) {
+  if (!player || !ready.value) return;
+  const action = (event as CustomEvent<MediaAction>).detail;
+  if (action === "forward" || action === "rewind") {
+    if (duration.value > 0) {
+      const position = Math.min(duration.value, Math.max(0, time.value + (action === "forward" ? 10 : -10)));
+      void player.seek(position).catch(reportFailure);
+    }
+  } else if (action === "toggle" || (action === "play") !== playing.value) toggle();
 }
 function scrub(event: Event) {
   // Keep playback time updates from moving the thumb under the pointer.
@@ -103,7 +116,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="video-stage">
+  <div class="video-stage" ref="stage" data-tv-player @tv-media="remote">
     <canvas ref="canvas" aria-label="liberika 视频画面" />
     <MediaLoading v-if="!firstFrame" class="video-loading"
       :title="phase"
@@ -113,6 +126,7 @@ onBeforeUnmount(() => {
     step="0.1" aria-label="播放进度" @input="scrub" @change="seek" @blur="scrubbing = undefined" @pointercancel="scrubbing = undefined" />
   <div class="controls">
     <button v-if="ready" @click="toggle">{{ playing ? "暂停" : "播放" }}</button>
+    <TvFullscreen v-if="ready" :target="stage" label="视频全屏" />
     <small v-if="ready">{{ clock(time) }} / {{ clock(duration) }}</small>
     <button @click="fallback">切换兼容播放</button>
   </div>

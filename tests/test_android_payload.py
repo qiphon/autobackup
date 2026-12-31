@@ -37,7 +37,8 @@ class AndroidPayloadTests(unittest.TestCase):
                 sizes.append(lib.stat().st_size)
                 apk = root / "test.apk"
                 with zipfile.ZipFile(apk, "w") as archive:
-                    archive.write(lib, "lib/arm64-v8a/libautobackup_lib.so")
+                    for abi in ("arm64-v8a", "armeabi-v7a"):
+                        archive.write(lib, f"lib/{abi}/libautobackup_lib.so")
                 result = subprocess.run(["bash", ".github/scripts/check-apk-library.sh", str(apk)],
                                         cwd=ROOT, capture_output=True, text=True)
                 if name == "debug":

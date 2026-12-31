@@ -32,7 +32,7 @@ it("keeps boot and desktop independent and checks the system choice on return", 
   await toggle().trigger("click");
   await flushPromises();
   expect(toggle().attributes("aria-checked")).toBe("true");
-  await view.get("button").trigger("click");
+  await view.findAll("button").find(button => button.text() === "设为默认桌面").trigger("click");
   await flushPromises();
   expect(view.text()).toContain("请在系统中选择");
   state.selected = true;
@@ -43,7 +43,7 @@ it("keeps boot and desktop independent and checks the system choice on return", 
   await flushPromises();
   expect(toggle().attributes("aria-checked")).toBe("false");
   expect(view.text()).toContain("切换默认桌面");
-  await view.get("button").trigger("click");
+  await view.findAll("button").find(button => button.text() === "切换默认桌面").trigger("click");
   expect(invoke).toHaveBeenCalledWith("tv_startup", {action:"remove"});
   state.selected = false;
   window.dispatchEvent(new Event("focus"));
@@ -55,7 +55,7 @@ it("explains missing vendor Home settings", async () => {
   invoke.mockResolvedValueOnce(true).mockResolvedValueOnce({tv:true}).mockResolvedValueOnce({tv:true,unsupported:true});
   view = mount(TvStartup);
   await flushPromises();
-  await view.get("button").trigger("click");
+  await view.findAll("button").find(button => button.text() === "设为默认桌面").trigger("click");
   await flushPromises();
   expect(view.get('[role=alert]').text()).toContain("系统未提供");
 });
@@ -73,4 +73,14 @@ it("keeps HOME and boot opt-in without changing the normal TV launcher", () => {
   expect(receiver.getAttribute("android:enabled")).toBe("false");
   expect(receiver.getAttribute("android:exported")).toBe("false");
   expect(receiver.querySelector("action").getAttribute("android:name")).toBe("android.intent.action.BOOT_COMPLETED");
+});
+
+it("declares a TV banner and scoped launcher visibility instead of all packages", () => {
+  const xml = readFileSync("src-tauri/gen/android/app/src/main/AndroidManifest.xml", "utf8");
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  expect(doc.querySelector("application").getAttribute("android:banner")).toBe("@drawable/tv_banner");
+  expect(Array.from(doc.querySelectorAll("queries intent category"), e => e.getAttribute("android:name")).sort()).toEqual([
+    "android.intent.category.HOME", "android.intent.category.LAUNCHER", "android.intent.category.LEANBACK_LAUNCHER"
+  ]);
+  expect(xml).not.toContain("QUERY_ALL_PACKAGES");
 });

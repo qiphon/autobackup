@@ -76,7 +76,14 @@ async fn television_mode(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[cfg(target_os = "android")]
 #[tauri::command]
-async fn tv_startup(app: tauri::AppHandle, action: String) -> Result<serde_json::Value, String> {
+async fn tv_startup(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可使用电视启动设置".into());
+    }
     lan_sharing::native(&app, "tvStartup", serde_json::json!({ "action": action }))
         .await
         .map_err(|_| "无法读取或修改电视启动设置".to_string())

@@ -1,23 +1,64 @@
 (key => {
-  // Returning false lets the original WebView handle editing, media and scrolling.
-  if (document.fullscreenElement || window.__autoBackupVideo?.isFullscreen()) return false;
-  const root = document.querySelector("dialog[open], [role=dialog][aria-modal=true]") || document;
-  const candidates = root.querySelectorAll(
-    "a[href],button,input,textarea,select,summary,[tabindex],[contenteditable],audio[controls],video[controls],[role=button],[role=tab],[onclick]"
-  );
-  const items = Array.from(candidates).filter(el => {
-    if (!(el instanceof HTMLElement) || el.matches(":disabled,input[type=hidden]") ||
+  // Return false for native scrolling, text editing and unsupported media controls.
+  const video = window.__autoBackupVideo;
+  const live = window.__autoBackupLive;
+  const fullscreen = document.fullscreenElement || video?.isFullscreen();
+  if (key.startsWith("Media")) return video?.media?.(key) || false;
+  if (key === "ChannelUp" || key === "ChannelDown") return live?.step(key === "ChannelUp" ? 1 : -1) || false;
+  if (fullscreen) {
+    if (key === "ArrowUp" || key === "ArrowDown") return live?.step(key === "ArrowDown" ? 1 : -1) || false;
+    if (key === "Enter") return video?.media?.("MediaPlayPause") || false;
+    return false;
+  }
+
+  function visible(el) {
+    if (!(el instanceof el.ownerDocument.defaultView.HTMLElement) || el.matches(":disabled,input[type=hidden]") ||
         el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]')) return false;
-    if (el.tabIndex < 0 && el.hasAttribute("tabindex") && el !== document.activeElement) return false;
-    if (getComputedStyle(el).visibility !== "visible") return false;
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    if (style.visibility !== "visible" || style.opacity === "0" || style.display === "none") return false;
     return Array.from(el.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
-  });
-  const towardMenu = key === "ArrowRight" && root === document;
+  }
+
+  const items = [];
+  let active = document.activeElement;
+  let modal = false;
+  const controls = "a[href],button,input,textarea,select,summary,[tabindex],[contenteditable],audio[controls],video[controls],[role=button],[role=tab],[role=link],[role=menuitem],[role=option],[onclick]";
+  // Translate frame-local positions to the page's coordinates. Never ask a
+  // cross-origin frame to expose its document or dispatch a synthetic key.
+  function collect(doc, left, top, depth) {
+    const dialogs = doc.querySelectorAll("dialog[open], [role=dialog][aria-modal=true]");
+    const root = Array.from(dialogs).reverse().find(visible) || doc;
+    if (root !== doc) modal = true;
+    const channels = doc === document ? live?.controls() : null;
+    const candidates = root.querySelectorAll(controls + ",iframe,div,li,span");
+    let extra = 0;
+    for (const el of candidates) {
+      if (items.length >= 1024) break;
+      if (el.matches("iframe")) {
+        if (depth < 4 && el.contentDocument?.defaultView && visible(el)) {
+          if (active === el) active = el.contentDocument.activeElement;
+          const rect = el.getBoundingClientRect();
+          collect(el.contentDocument, left + rect.left, top + rect.top, depth+1);
+        }
+        continue;
+      }
+      // SPA buttons may use delegated handlers instead of inline onclick.
+      // Limit style checks on long pages and avoid focus stops inside a button.
+      if (!el.matches(controls) && !channels?.has(el)) {
+        if (++extra > 512 || el.parentElement?.closest(controls) ||
+            doc.defaultView.getComputedStyle(el).cursor !== "pointer" ||
+            el.parentElement && doc.defaultView.getComputedStyle(el.parentElement).cursor === "pointer") continue;
+      }
+      if (el.tabIndex < 0 && el.hasAttribute("tabindex") && el !== active || !visible(el)) continue;
+      items.push({ el, left, top });
+    }
+  }
+  collect(document,0,0,0);
+  const towardMenu = key === "ArrowRight" && !modal;
   if (!items.length) return towardMenu ? "menu" : false;
-  const order = el => el.tabIndex > 0 ? el.tabIndex : Infinity;
+  const order = item => item.el.tabIndex > 0 ? item.el.tabIndex : Infinity;
   items.sort((a,b) => order(a) - order(b));
-  const active = document.activeElement;
-  const index = items.indexOf(active);
+  const index = items.findIndex(item => item.el === active);
   if (index >= 0) {
     if (active.isContentEditable) return false;
     if (key === "Enter") {
@@ -39,11 +80,11 @@
   if (index >= 0) {
     const from = active.getBoundingClientRect();
     let best = Infinity;
-    for (const el of items) {
+    for (const {el,left,top} of items) {
       if (el === active) continue;
       const to = el.getBoundingClientRect();
-      const dx = (to.left + to.right - from.left - from.right) / 2;
-      const dy = (to.top + to.bottom - from.top - from.bottom) / 2;
+      const dx = left - items[index].left + (to.left + to.right - from.left - from.right) / 2;
+      const dy = top - items[index].top + (to.top + to.bottom - from.top - from.bottom) / 2;
       const distance = step * (horizontal ? dx : dy);
       if (distance <= 0) continue;
       const cross = horizontal ? Math.abs(dy) : Math.abs(dx);
@@ -51,16 +92,14 @@
       if (score < best) { best = score; target = el; }
     }
   }
-  // TVs without a menu key can reach the floating control from the page's right edge.
   if (!target && towardMenu && index >= 0) return "menu";
-  // With no spatial neighbour, follow the page's tab order and wrap.
   target = target || items[index < 0 ? (step < 0 ? items.length - 1 : 0)
-    : (index + step + items.length) % items.length];
+    : (index + step + items.length) % items.length].el;
   if (active === target) return false;
   const temporary = target.tabIndex < 0 && !target.hasAttribute("tabindex");
   if (temporary) target.tabIndex = -1;
   target.focus({preventScroll:true});
-  if (document.activeElement !== target) {
+  if (target.ownerDocument.activeElement !== target) {
     if (temporary) target.removeAttribute("tabindex");
     return false;
   }

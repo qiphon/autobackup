@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Cloud, PanelsTopLeft, Settings, Images, HardDrive, Network, Globe } from "@lucide/vue";
+import { Cloud, PanelsTopLeft, Settings, Images, HardDrive, Network, Globe, Tv } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { record, reasonFor } from "./operationLog";
@@ -9,6 +9,9 @@ import { saveScopes, type ProfileResult } from "./profileSettings";
 import CloudRestore from "./CloudRestore.vue";
 import LocalProfile from "./LocalProfile.vue";
 import TvStartup from "./TvStartup.vue";
+import TvLauncher from "./TvLauncher.vue";
+import { television, enableTvNavigation, disableTvNavigation } from "./tvNavigation";
+import { readTvSettings, type TvSettings } from "./tvSettings";
 import WindowsAdmin from "./WindowsAdmin.vue";
 import Drive from "./Drive.vue";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
@@ -84,11 +87,42 @@ onUnmounted(() => {
   void stopTools?.then(stop => stop());
   void stopBrowserClosed?.then(stop => stop());
 });
-async function openBrowserTab() {
+async function openBrowserTab(live = false) {
   settingsOpen.value = false;
   page.value = "browser";
   await nextTick();
-  await browserTab.value?.openWindow();
+  if (live) await browserTab.value?.openLive();
+  else await browserTab.value?.openWindow();
+}
+
+const android = ref(false);
+let disposed = false;
+function applyTvSettings(state: TvSettings) {
+  if (state.tv) enableTvNavigation();
+  else disableTvNavigation();
+}
+function tvMenu() {
+  if (television.value && !confirmingExit.value && !document.querySelector("dialog[open]"))
+    settingsOpen.value = !settingsOpen.value;
+}
+async function initializePlatform() {
+  const os = await invoke<string>("screen_platform").catch(() => "");
+  if (disposed) return;
+  persistentSharing.value = ["windows", "macos", "linux"].includes(os);
+  android.value = os === "android";
+  if (!android.value && !/Android|GoogleTV|SmartTV/i.test(navigator.userAgent)) return;
+  const state = await readTvSettings().catch(() => null);
+  if (disposed) return;
+  if (!state) {
+    if (/Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
+    return;
+  }
+  applyTvSettings(state);
+  // Only cold launch may open a page. Returning from a browser or another app
+  // must leave the user's current page and remote focus alone.
+  if (!state.tv || settingsOpen.value || page.value !== "backup" || confirmingExit.value) return;
+  if (state.startPage === "yangshipin") await openBrowserTab(true);
+  else if (state.startPage === "browser") await openBrowserTab();
 }
 
 const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
@@ -331,7 +365,8 @@ async function confirmExit() {
   catch { exitError.value = "无法退出，请重试。"; }
 }
 onMounted(() => {
-  void invoke<string>("screen_platform").then(os => { persistentSharing.value = ["windows","macos","linux"].includes(os); }).catch(() => {});
+  window.addEventListener("autobackup-menu", tvMenu);
+  void initializePlatform();
   void resumeLan();
   window.addEventListener("online", networkReady);
   void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
@@ -360,6 +395,9 @@ onMounted(() => {
   }, 1000);
 });
 onUnmounted(() => {
+  disposed = true;
+  window.removeEventListener("autobackup-menu", tvMenu);
+  if (television.value) disableTvNavigation();
   cancelResume();
   window.removeEventListener("online", networkReady);
   window.removeEventListener("autobackup-back", back);
@@ -399,7 +437,9 @@ onUnmounted(() => {
       <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />{{ macFolders ? "文件备份" : "相册备份" }}</button>
       <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
       <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'"><Network :size="19" aria-hidden="true" />局域网互传</button>
-      <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab"><Globe :size="19" aria-hidden="true" />浏览器</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab()"><Globe :size="19" aria-hidden="true" />浏览器</button>
+      <button v-if="television" type="button" @click="openBrowserTab(true)"><Tv :size="19" aria-hidden="true" />央视频</button>
+      <TvLauncher v-if="television" />
       <button type="button" class="settings-tab" aria-label="设置" :aria-expanded="settingsOpen"
         :aria-current="settingsOpen ? 'page' : undefined" aria-controls="settings-content"
         @click="settingsOpen = !settingsOpen">
@@ -547,7 +587,7 @@ onUnmounted(() => {
         :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
         :blocked="busy || backupRunning || fileBusy"
         @restored="restoreProfile" />
-      <TvStartup v-if="settingsOpen" />
+      <TvStartup v-if="settingsOpen" :android="android" @change="applyTvSettings" @live="openBrowserTab(true)" />
       <WindowsAdmin v-if="settingsOpen" standalone />
       <FeaturePanel v-if="settingsOpen" class="home-settings" name="homepage" label="浏览器首页"
         :icon="PanelsTopLeft" hint="自定义启动网址或恢复默认首页" collapsed>
@@ -607,6 +647,8 @@ onUnmounted(() => {
   padding: 5px; margin-bottom: 24px; gap: 3px; background: var(--card);
   border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 16px;
 }
+:global(.tv .app-shell .app-navigation) { grid-template-columns: repeat(7,minmax(0,1fr)); }
+:global(.tv .settings-stack .startup) { order: -1; }
 .app-navigation button { border: 0; background: transparent; box-shadow: none; color: var(--muted-foreground); padding: 7px 2px; }
 .app-navigation button:hover { color: var(--foreground); }
 .app-navigation button[aria-current] { color: var(--accent-foreground); background: var(--accent); font-weight: 650; }

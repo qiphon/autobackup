@@ -20,7 +20,7 @@ async function captureCast(s,video,canvas){
    const quality=Math.max(0.45,(edge===960?0.65:edge>=1920?0.9:0.8)-0.12*s.level);
    for(const q of new Set([quality,0.45,0.2,0.09])){
     body=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',q));
-    if(body?.type==='image/jpeg'&&body.size>0&&body.size<=600000)break;
+    if(body?.type==='image/jpeg'&&body.size>0&&body.size<=(s.audio?591796:600000))break;
     body=null;
    }
    if(!body)throw Error('投屏画面过大');
@@ -34,8 +34,20 @@ async function captureCast(s,video,canvas){
    else for(let i=0;i<bytes.length;i++)if(bytes[i]!==s.previous[i]){same=false;break}
   }
   if(!same){
-   s.previous=bytes;s.bytes=bytes.length;s.sent=s.started;
+   s.previous=bytes;
+   if(s.audio && typeof bytes!=='string'){
+    bytes=s.audio.attach(bytes,600000);
+    body=new Blob([bytes],{type:'image/jpeg'});
+   }
+   s.bytes=bytes.length;s.sent=s.started;
    return body;
+  }
+ }
+ if(s.audio && s.previous && typeof s.previous!=='string'){
+  const frame=s.audio.attach(s.previous,600000);
+  if(frame!==s.previous){
+   s.bytes=frame.length;s.sent=s.started;
+   return new Blob([frame],{type:'image/jpeg'});
   }
  }
  // null means no HTTP request. An empty Blob renews the lease; '' ends it.

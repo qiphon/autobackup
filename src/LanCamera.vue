@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import TvFullscreen from "./TvFullscreen.vue";
+import { television } from "./tvNavigation";
 import { Cctv, Maximize, Play, Search, Square } from "@lucide/vue";
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
@@ -179,7 +181,8 @@ onBeforeUnmount(() => {
     </div>
     <div class="actions">
       <button type="button" @click="stop()"><Square :size="16" aria-hidden="true" />停止播放</button>
-      <button v-if="canExpand && ready" type="button" @click="canvas?.requestFullscreen().catch(() => error = '当前设备无法全屏。')">
+      <TvFullscreen v-if="television && ready" :target="canvas" label="摄像头全屏" />
+      <button v-else-if="canExpand && ready" type="button" @click="canvas?.requestFullscreen().catch(() => error = '当前设备无法全屏。')">
         <Maximize :size="16" aria-hidden="true" />全屏
       </button>
     </div>

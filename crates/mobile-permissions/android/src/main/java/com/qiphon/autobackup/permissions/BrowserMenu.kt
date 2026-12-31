@@ -82,7 +82,8 @@ internal fun showBrowserProgress(host: Activity, menu: BrowserMenu?, data: Progr
 }
 
 internal class BrowserMenu(private val host: Activity, private val web: WebView, private val browser: Dialog,
-                           private val args: BrowserArgs, private val television: Boolean) {
+                           private val args: BrowserArgs, private val television: Boolean,
+                           private val browserVideo: BrowserVideo? = null) {
     private val green = Color.parseColor("#105442")
     private fun dp(n: Int) = (n * host.resources.displayMetrics.density).toInt()
     private fun tile(color: Int, radius: Int) = GradientDrawable().apply {
@@ -182,13 +183,22 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             (view.background as? GradientDrawable)?.setStroke(if (focused) dp(4) else 0, Color.rgb(25, 130, 255))
         }
         browser.setOnKeyListener { _, code, event ->
-            if (!button.isShown || panel != null || confirming || event.isCtrlPressed || event.isAltPressed ||
+            val native = browserVideo?.liveCustomView
+            if ((!button.isShown && native == null) || panel != null || confirming || event.isCtrlPressed || event.isAltPressed ||
                 event.isShiftPressed || event.isMetaPressed) return@setOnKeyListener false
             if (menuKey(code)) {
+                if (native != null) return@setOnKeyListener false
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) show()
                 return@setOnKeyListener true
             }
             val key = when (code) {
+                KeyEvent.KEYCODE_CHANNEL_UP -> "ChannelUp"
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> "ChannelDown"
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "MediaPlayPause"
+                KeyEvent.KEYCODE_MEDIA_PLAY -> "MediaPlay"
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> "MediaPause"
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "MediaFastForward"
+                KeyEvent.KEYCODE_MEDIA_REWIND -> "MediaRewind"
                 KeyEvent.KEYCODE_DPAD_UP -> "ArrowUp"
                 KeyEvent.KEYCODE_DPAD_DOWN -> "ArrowDown"
                 KeyEvent.KEYCODE_DPAD_LEFT -> "ArrowLeft"
@@ -197,24 +207,38 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                 KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> "Enter"
                 else -> return@setOnKeyListener false
             }
-            if (event.action == KeyEvent.ACTION_DOWN && (key != "Enter" || event.repeatCount == 0)) {
-                if (button.hasFocus()) {
+            val repeat = key.startsWith("Arrow") || key == "MediaFastForward" || key == "MediaRewind"
+            if (event.action == KeyEvent.ACTION_DOWN && (repeat || event.repeatCount == 0)) {
+                if (button.hasFocus() && (key.startsWith("Arrow") || key == "Enter")) {
                     if (key == "Enter") show() else {
                         button.isFocusable = false
                         web.requestFocus()
                     }
                     return@setOnKeyListener true
                 }
-                web.requestFocus()
+                if (native == null) web.requestFocus()
                 val down = KeyEvent(event)
-                web.evaluateJavascript("${args.remoteNavigation}('$key')") { handled ->
+                val command = if (native == null) key else when (key) {
+                    "ArrowUp" -> "ChannelDown"
+                    "ArrowDown" -> "ChannelUp"
+                    "Enter" -> "MediaPlayPause"
+                    else -> key
+                }
+                web.evaluateJavascript("${args.remoteNavigation}('$command')") { handled ->
                     if (handled == "\"menu\"" && button.isShown && panel == null) {
                         button.isFocusableInTouchMode = true
                         button.requestFocus()
-                    } else if (handled != "true" && web.isShown && panel == null) {
+                    } else if (handled == "\"channels\"" && browser.isShowing && event.repeatCount == 0) {
+                        Toast.makeText(host, "未识别到频道。请先退出全屏，再从网页频道列表选择。", Toast.LENGTH_SHORT).show()
+                    } else if (handled == "true") {
+                        if (key == "Enter" || key.startsWith("Channel") || key == "ArrowUp" || key == "ArrowDown") {
+                            browserVideo?.sampleChannel()
+                        }
+                    } else if ((native ?: web).isShown && panel == null) {
                         // Keep native text editing, media controls and page scrolling available.
-                        web.dispatchKeyEvent(down)
-                        web.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+                        val target = native ?: web
+                        target.dispatchKeyEvent(down)
+                        target.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
                     }
                 }
             }

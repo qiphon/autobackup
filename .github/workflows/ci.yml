@@ -48,7 +48,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       AUTOBACKUP_UPDATE_MIRROR: ${{ vars.AUTOBACKUP_UPDATE_MIRROR }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Both the regular and preview APK now link ARM64 and ARMv7.
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -72,7 +73,7 @@ jobs:
       - name: Prepare Android NDK and Rust
         run: |
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android,armv7-linux-androideabi
           rustup default stable
       - run: node workers/updates/test.mjs
       - run: npm ci
@@ -90,7 +91,7 @@ jobs:
       - name: Build Android packages with limited dependency retries
         env:
           KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.KEY_PASSWORD || '' }}
-        run: bash .github/scripts/retry-android-dependencies.sh npm run tauri android build -- --debug --apk --aab --target aarch64
+        run: bash .github/scripts/retry-android-dependencies.sh npm run tauri android build -- --debug --apk --aab --target aarch64 armv7
       - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
       # Gradle also configures :app. Neither step needs APK signing credentials.
       - name: Prepare Robolectric Android 14 SDK
@@ -120,7 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           sed -i "s/AutoBackup/AutoBackup Preview/g" src-tauri/gen/android/app/src/main/res/values/strings.xml
-          npm run tauri android build -- --debug --apk --target aarch64
+          npm run tauri android build -- --debug --apk --target aarch64 armv7
           bash .github/scripts/verify-android.sh com.qiphon.autobackup.preview
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

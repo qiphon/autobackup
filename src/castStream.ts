@@ -1,3 +1,5 @@
+import { soundControl } from "./castAudio";
+import { reactive } from "vue";
 import { invoke } from "./diagnostics";
 
 // Include IPC, encoding and network time. A slow read never queues the next one.
@@ -6,6 +8,7 @@ export function frameDelay(start: number, budget: number) {
 }
 
 export function castReader(link: string) {
+  const sound = reactive(soundControl());
   let after = 0;
   let image = "";
   let closed = false;
@@ -15,8 +18,9 @@ export function castReader(link: string) {
     after = 0;
   }
   return {
-    close() { closed = true; revoke(); },
-    clear: revoke,
+    sound,
+    close() { closed = true; sound.close(); revoke(); },
+    clear() { sound.close(); revoke(); },
     async read(viewers = 1) {
       const reply = await invoke<ArrayBuffer | number[] | string>("screen_read", after ? { link, after } : { link });
       if (closed) return;
@@ -25,6 +29,7 @@ export function castReader(link: string) {
       if (typeof frame === "string") {
         if (!frame) throw "等待对方投屏…";
         revoke();
+        sound.receive(frame);
         image = "data:image/jpeg;base64," + frame;
         return { image, interval: 0 };
       }
@@ -37,7 +42,9 @@ export function castReader(link: string) {
       const age = trailer.getUint32(8);
       const interval = trailer.getUint32(12);
       if (size) {
-        const url = URL.createObjectURL(new Blob([new Uint8Array(frame, 0, size)], { type: "image/jpeg" }));
+        const bytes = new Uint8Array(frame, 0, size);
+        sound.receive(bytes);
+        const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
         revoke();
         image = url;
         after = seq;
@@ -51,11 +58,11 @@ export function castReader(link: string) {
   };
 }
 
-export async function captureJpeg(canvas: HTMLCanvasElement, edge: number, pressure: number) {
+export async function captureJpeg(canvas: HTMLCanvasElement, edge: number, pressure: number, limit = 1_125_000) {
   const preferred = (edge === 960 ? 0.65 : edge === 1440 ? 0.8 : 0.9) - pressure * 0.12;
   for (const q of new Set([Math.max(0.45, preferred), 0.45, 0.2, 0.09])) {
     const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", q));
-    if (blob && blob.size <= 1_125_000) return new Uint8Array(await blob.arrayBuffer());
+    if (blob && blob.size <= limit) return new Uint8Array(await blob.arrayBuffer());
   }
   throw "投屏画面过大。";
 }

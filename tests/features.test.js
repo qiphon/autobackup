@@ -2319,3 +2319,37 @@ it("恢复默认浮动按钮外观保留 UA，并应用到当前网页", async (
   await click(view, "应用设置并返回网页");
   expect(invoke).toHaveBeenCalledWith("open_browser", { address:"https://example.org/docs", resume:true, userAgent:"Reader/1" });
 });
+
+it.each([
+  ["yangshipin", "https://www.yangshipin.cn/tv/home"],
+  ["browser", "https://example.org/start"],
+])("TV cold start opens %s once and keeps the user's homepage", async (startPage, address) => {
+  responses.screen_platform = "android";
+  responses.tv_startup = { tv:true, mode:"on", startPage };
+  localStorage.setItem("browser.homepage.v1", "https://example.org/start");
+  const view = await render(App);
+  expect(invoke).toHaveBeenCalledWith("open_browser", expect.objectContaining({ address }));
+  expect(localStorage.getItem("browser.homepage.v1")).toBe("https://example.org/start");
+  window.dispatchEvent(new Event("focus"));
+  await flushPromises();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "open_browser")).toHaveLength(1);
+  await click(view, "央视频");
+  expect(invoke).toHaveBeenLastCalledWith("open_browser", expect.objectContaining({address:"https://www.yangshipin.cn/tv/home"}));
+  window.dispatchEvent(new Event("autobackup-menu"));
+  await flushPromises();
+  expect(view.get("h1.page-title").text()).toBe("设置");
+  view.unmount();
+  expect(document.documentElement.classList.contains("tv")).toBe(false);
+});
+
+it("respects forced-off TV mode and an opt-in startup page", async () => {
+  const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android TV");
+  try {
+    responses.screen_platform = "android";
+    responses.tv_startup = {tv:false, mode:"off", startPage:"yangshipin"};
+    const view = await render(App);
+    expect(view.get("nav").text()).not.toContain("央视频");
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "open_browser")).toBe(false);
+    expect(document.documentElement.classList.contains("tv")).toBe(false);
+  } finally { ua.mockRestore(); }
+});

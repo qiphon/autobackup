@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { exitTvFullscreen } from "./tvMedia";
 import { Image as ImageIcon, X } from "@lucide/vue";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { previewable, receivedPhoto } from "./lanPhoto";
@@ -21,7 +22,7 @@ function close() {
 function back(event: Event) {
   event.preventDefault();
   event.stopImmediatePropagation();
-  close();
+  if (!exitTvFullscreen()) close();
 }
 async function open() {
   if (!url.value || opened.value) return;
@@ -86,7 +87,7 @@ function fail() { close(); failed.value = true; }
     <ImageIcon v-else :size="20" aria-hidden="true" />
   </button>
   <slot v-else />
-  <dialog v-if="opened && url" ref="dialog" :aria-label="'预览 ' + name" @cancel.prevent="close" @click.self="close">
+  <dialog v-if="opened && url" ref="dialog" :aria-label="'预览 ' + name" @cancel.prevent="back" @click.self="close">
     <header>
       <strong class="file-name" :title="name">{{ name }}</strong>
       <button type="button" autofocus aria-label="关闭图片预览" @click="close"><X :size="20" /></button>
