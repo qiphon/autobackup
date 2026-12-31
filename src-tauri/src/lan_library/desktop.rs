@@ -205,6 +205,24 @@ impl Provider for Desktop {
                 .map_err(|_| UNAVAILABLE)?
         })
     }
+    // On Unix the library checks device, inode and ctime (including chmod
+    // and ACL changes) against the opened descriptor on every block.
+    #[cfg(unix)]
+    fn metadata(
+        &self,
+        root: Root,
+        item: String,
+    ) -> Option<BoxFuture<'_, Result<std::fs::Metadata, String>>> {
+        Some(Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let path = resolve(&root.key, &item)?;
+                std::fs::symlink_metadata(path).map_err(|_| UNAVAILABLE.to_string())
+            })
+            .await
+            .map_err(|_| UNAVAILABLE)?
+        }))
+    }
+
     fn open(&self, root: Root, item: String) -> BoxFuture<'_, Result<tokio::fs::File, String>> {
         Box::pin(async move {
             let file = tokio::task::spawn_blocking(move || {

@@ -2,7 +2,6 @@ use crate::lan_sharing::native;
 use autobackup_lan::sharing::library::{Kind, Listing, PAGE, Provider, Root};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use std::os::fd::FromRawFd;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 pub struct Mobile(pub AppHandle);
@@ -68,21 +67,17 @@ impl Provider for Mobile {
                 .map_err(|_| "无法读取缩略图。".into())
         })
     }
+    #[cfg(target_os = "android")]
+    fn stable_identity(&self, root: &Root) -> bool {
+        root.kind == Kind::Photos
+            || root.key.starts_with("content://com.android.externalstorage.documents/")
+    }
+
     fn open(&self, root: Root, item: String) -> BoxFuture<'_, Result<tokio::fs::File, String>> {
         Box::pin(async move {
-            #[derive(serde::Deserialize)]
-            struct Descriptor {
-                fd: i32,
-            }
-            let file: Descriptor =
-                native(&self.0, "openLibrary", json!({"root":root.key,"key":item})).await?;
-            if file.fd < 0 {
-                return Err("无权访问文件。".into());
-            }
-            // The native plugin transfers ownership of one read-only descriptor.
-            Ok(tokio::fs::File::from_std(unsafe {
-                std::fs::File::from_raw_fd(file.fd)
-            }))
+            crate::lan_sharing::open_descriptor(
+                &self.0, "openLibrary", json!({"root":root.key,"key":item}),
+            ).await
         })
     }
 }

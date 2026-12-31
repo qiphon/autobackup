@@ -88,10 +88,19 @@ async function send() {
       const id = await invoke<string>("peer_file_start", { link, name: file.name, size: file.size });
       let delivered = false;
       try {
-        while (bytes.value < file.size && !cancelling.value) {
+        // One read ahead. The network and IPC still receive ordered chunks,
+        // and cancellation can discard the speculative read without a rejection.
+        const read = (offset:number) => readChunk(file, offset, chunkSize, "peer")
+          .then(data => ({data}), (error:unknown) => ({error}));
+        let pending = file.size && !cancelling.value ? read(0) : undefined;
+        while (pending && !cancelling.value) {
           const offset = bytes.value;
-          const data = await readChunk(file, offset, chunkSize, "peer");
+          const result = await pending;
           if (cancelling.value) break;
+          if ("error" in result) throw result.error;
+          const data = result.data;
+          const next = offset + data.byteLength;
+          pending = next < file.size ? read(next) : undefined;
           await invoke("peer_file_chunk", data, {
             headers: { "x-file-id": id, "x-file-offset": String(offset) }
           });

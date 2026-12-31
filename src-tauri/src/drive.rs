@@ -1,9 +1,8 @@
 pub mod manage;
+mod thumbnails;
 
 use crate::baidu_auth::AuthSession;
-use baidu_netdisk::{
-    BaiduClient, DriveItem, DriveSource, Error, Playback, Quality, Thumbnail, Tokens,
-};
+use baidu_netdisk::{BaiduClient, DriveItem, DriveSource, Error, Playback, Quality};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{
     AppHandle, Manager, State,
@@ -47,26 +46,12 @@ pub async fn drive_list(
     .await
     .map_err(|_| "读取任务中断")?
     .map_err(|e| format!("无法读取目录，请检查网盘授权及应用的文件列表权限（{e}）。"))?;
-    // Use the last page's thumbnail hints once, scoped to this authorization
-    // and folder. Missing/expired hints take the usual filemetas path.
-    let hints = items
-        .iter_mut()
-        .filter_map(|item| Some((item.id.clone(), item.thumbnail.take()?)))
-        .collect();
-    *preview.thumbnails.lock().unwrap() = Some(ThumbnailPage {
-        session,
-        directory,
-        hints,
-        loaded: std::time::Instant::now(),
-    });
+    preview
+        .thumbnails
+        .lock()
+        .unwrap()
+        .page(session, directory, offset, &mut items);
     Ok(Page { items, more })
-}
-
-struct ThumbnailPage {
-    session: std::sync::Weak<Tokens>,
-    directory: String,
-    loaded: std::time::Instant,
-    hints: std::collections::HashMap<String, Thumbnail>,
 }
 
 #[tauri::command]
@@ -79,20 +64,17 @@ pub async fn drive_thumbnail(
 ) -> Result<tauri::ipc::Response, String> {
     let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
-    let hint = preview
+    let lookup = preview
         .thumbnails
         .lock()
         .unwrap()
-        .as_mut()
-        .filter(|page| {
-            page.directory == directory
-                && page.loaded.elapsed().as_secs() < 120
-                && page.session.ptr_eq(&Arc::downgrade(&tokens))
-        })
-        .and_then(|page| page.hints.remove(&id.to_string()));
-    tauri::async_runtime::spawn_blocking(move || {
+        .lookup(&tokens, &directory, id);
+    if let Some(data) = lookup.cached {
+        return Ok(tauri::ipc::Response::new(data));
+    }
+    let data = tauri::async_runtime::spawn_blocking(move || {
         let client = browse_client()?;
-        if let Some(hint) = hint
+        if let Some(hint) = lookup.hint
             && let Ok(data) = client.fetch_thumbnail(hint)
         {
             return Ok(data);
@@ -101,8 +83,13 @@ pub async fn drive_thumbnail(
     })
     .await
     .map_err(|_| "读取缩略图中断")?
-    .map(tauri::ipc::Response::new)
-    .map_err(|_| "缩略图暂不可用".to_owned())
+    .map_err(|_| "缩略图暂不可用".to_owned())?;
+    preview
+        .thumbnails
+        .lock()
+        .unwrap()
+        .store(&lookup.generation, id, &data);
+    Ok(tauri::ipc::Response::new(data))
 }
 
 fn text_file(path: &str) -> bool {
@@ -232,9 +219,13 @@ pub enum PreviewLocation {
 
 #[derive(Default)]
 pub struct Preview {
-    thumbnails: Mutex<Option<ThumbnailPage>>,
+    thumbnails: Mutex<thumbnails::Cache>,
     active: Mutex<Option<Arc<Media>>>,
     latest: Mutex<String>,
+}
+
+pub(crate) fn clear_thumbnails(app: &AppHandle) {
+    *app.state::<Preview>().thumbnails.lock().unwrap() = thumbnails::Cache::default();
 }
 
 fn media_type(path: &str) -> Option<&'static str> {

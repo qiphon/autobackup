@@ -364,8 +364,11 @@ name = "autobackup-lan"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "hmac",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "mdns-sd",
  "reqwest 0.12.28",

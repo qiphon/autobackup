@@ -31,7 +31,7 @@ mod windows;
 mod windows_swipe;
 use crate::{
     cast::{cipher, open, seal},
-    lan_sharing::shared,
+    lan_sharing::session_files,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
 use motion::{Capture, window_offset};
@@ -205,7 +205,7 @@ pub async fn mouse_allow(
     swipes: Option<bool>,
 ) -> Result<(), String> {
     main_only(&window)?;
-    let sharing = shared(window.app_handle()).await?;
+    let (sharing, mut shutdown) = session_files(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
     let typing = typing.unwrap_or(false);
     let keyboard = keyboard.unwrap_or(false);
@@ -239,6 +239,7 @@ pub async fn mouse_allow(
         live.store(keyboard || swipes == Some(true), Ordering::Release);
         return Ok(());
     }
+    let (_, mut connection) = sharing.watch_connection(&link).await.ok_or("设备已断开。")?;
     let enabled = cfg!(windows) && !typing && (keyboard || swipes == Some(true));
     let mut inbox = if typing {
         if !keyboard {
@@ -260,16 +261,28 @@ pub async fn mouse_allow(
         swipes: live.clone(),
         feedback,
     });
+    #[cfg(windows)]
+    let app = window.app_handle().clone();
     // Keep the native input handle on one thread. The UI must renew its lease.
     std::thread::spawn(move || {
         let Ok(mut mouse) = Enigo::new(&Settings::default()) else {
             return;
         };
+        #[cfg(windows)]
+        let mut timing = crate::log_event::MouseTiming::default();
         let mut playback = receiver::Playback::new(cfg!(windows));
         loop {
             // On Windows an interrupted drag releases only the pressed buttons,
             // leaving the grant in force until the owner stops renewing it.
-            let next = next_input(&mut lease, &mut inbox, playback.fatal_drag());
+            let drag = playback.fatal_drag();
+            let next = async {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => None,
+                    _ = connection.changed() => None,
+                    frame = next_input(&mut lease, &mut inbox, drag) => frame,
+                }
+            };
             // A sender may exit on Escape without a final packet. Finish the
             // gesture independently of the receiver's longer-lived grant.
             let item = if let Some(deadline) = playback.deadline() {
@@ -286,22 +299,36 @@ pub async fn mouse_allow(
                 runtime.block_on(next)
             };
             let Some(frame) = item else { break };
+            #[cfg(windows)]
+            timing.receive_queue.observe(frame.admitted_at.elapsed());
             let Ok(data) = open(&key, &mut frame.body.to_vec()) else {
                 break;
             };
             let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data) else {
                 break;
             };
-            if nonce != frame.challenge {
+            if nonce != frame.challenge
+                || *shutdown.borrow()
+                || shutdown.has_changed().unwrap_or(true)
+                || connection.has_changed().unwrap_or(true)
+                || lease.has_changed().is_err()
+                || lease.borrow().elapsed() >= LEASE
+                || inbox.is_closed()
+            {
                 break;
             }
             // Check both the grant at admission and the live switch. Queued
             // swipes must neither inherit new access nor outlive revocation.
             playback.allow_swipes = frame.swipes && live.load(Ordering::Acquire);
-            if playback
-                .deliver(&mut mouse, &packet, typing, frame.keyboard)
-                .is_err()
+            #[cfg(windows)]
+            let begin = Instant::now();
+            let result = playback.deliver(&mut mouse, &packet, typing, frame.keyboard);
+            #[cfg(windows)]
             {
+                timing.injection.observe(begin.elapsed());
+                timing.failures += u64::from(result.is_err() || playback.blocked);
+            }
+            if result.is_err() {
                 break;
             }
             if let Some(status) = playback.notice {
@@ -309,6 +336,12 @@ pub async fn mouse_allow(
             }
         }
         playback.interrupt(&mut mouse);
+        #[cfg(windows)]
+        if timing.received()
+            && let Ok(dir) = crate::system_log::directory(&app)
+        {
+            timing.record(&dir);
+        }
     });
     Ok(())
 }
@@ -361,7 +394,7 @@ pub async fn mouse_send(
     typing: Option<bool>,
 ) -> Result<Option<String>, String> {
     main_only(&window)?;
-    let sharing = shared(window.app_handle()).await?;
+    let (sharing, mut shutdown) = session_files(window.app_handle()).await?;
     let sender = PointerSender::new(
         &sharing,
         sharing.client()?,
@@ -370,12 +403,17 @@ pub async fn mouse_send(
         typing.unwrap_or(false),
     )
     .await?;
-    sender.send(challenge, packet).await.map(|(reply, _)| reply)
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => Err("共享已关闭。".into()),
+        result = sender.send(challenge, packet) => result.map(|(reply, _)| reply),
+    }
 }
 
 // A crossing owns its client and key for the lifetime of this authenticated
 // connection. Never contend with discovery or settings polling for every move.
 struct PointerSender {
+    sharing: std::sync::Weak<autobackup_lan::sharing::Sharing>,
     client: reqwest::Client,
     endpoint: &'static str,
     url: String,
@@ -384,7 +422,7 @@ struct PointerSender {
 
 impl PointerSender {
     async fn new(
-        sharing: &autobackup_lan::sharing::Sharing,
+        sharing: &Arc<autobackup_lan::sharing::Sharing>,
         client: reqwest::Client,
         link: &str,
         keyboard: bool,
@@ -398,11 +436,26 @@ impl PointerSender {
             (false, false) => "pointer",
         };
         Ok(Self {
+            sharing: Arc::downgrade(sharing),
             client,
             endpoint,
             url: format!("{link}/{endpoint}"),
             key,
         })
+    }
+
+    fn encode(
+        &self,
+        challenge: &str,
+        mut packet: Packet,
+    ) -> Result<(Vec<u8>, Option<gesture::Swipe>), String> {
+        if let Some(sharing) = self.sharing.upgrade() {
+            sharing.note_input();
+        }
+        packet.prepare_gesture(self.endpoint == "keyboard");
+        let swipe = packet.desktop_action();
+        let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
+        Ok((seal(&self.key, json)?, swipe))
     }
 
     async fn send(
@@ -418,14 +471,25 @@ impl PointerSender {
         };
         let mut request = self.client.post(&self.url).timeout(timeout);
         let mut swipe = None;
-        if let Some(mut packet) = packet {
-            packet.prepare_gesture(self.endpoint == "keyboard");
-            swipe = packet.desktop_action();
-            let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
-            request = request.body(seal(&self.key, json)?);
+        if let Some(packet) = packet {
+            let nonce = challenge.strip_prefix("stream:").unwrap_or(&challenge);
+            let (data, action) = self.encode(nonce, packet)?;
+            swipe = action;
+            request = request.body(data);
         }
-        let reply = mouse_reply(request.send().await, self.endpoint, probe).await?;
-        Ok((reply, swipe))
+        let response = request.send().await;
+        // The webview passes this opaque ticket back to the native sender
+        // after entry. Never advertise the upgrade on a typing-only session.
+        use autobackup_lan::sharing::pointer_stream::{PROTOCOL, SUPPORT};
+        let stream = cfg!(any(target_os = "macos", test))
+            && !probe
+            && self.endpoint != "typing"
+            && response
+                .as_ref()
+                .is_ok_and(|r| r.headers().get(SUPPORT).is_some_and(|v| v == PROTOCOL));
+        let reply = mouse_reply(response, self.endpoint, probe).await?;
+        let ticket = reply.map(|id| if stream { format!("stream:{id}") } else { id });
+        Ok((ticket, swipe))
     }
 }
 
@@ -664,7 +728,7 @@ async fn drive_panel(
 ) -> Result<Option<[f64; 2]>, String> {
     let keyboard = route.keyboard;
     let state = stream::Stream::new(route)?;
-    let sharing = shared(window.app_handle()).await?;
+    let (sharing, mut shutdown) = session_files(window.app_handle()).await?;
     let (_, connection) = sharing
         .watch_connection(&link)
         .await
@@ -688,9 +752,15 @@ async fn drive_panel(
         app: window.app_handle(),
         output: on_main(window, move |_| mac::attach(id, state)).await??,
     };
-    transmit::start(controller.output.clone(), sender, challenge, connection)?
-        .await
-        .map_err(|_| "跨屏发送线程已退出。")?
+    if *shutdown.borrow() || shutdown.has_changed().unwrap_or(true) {
+        return Err("共享已关闭。".into());
+    }
+    let wait = transmit::start(controller.output.clone(), sender, challenge, connection)?;
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => Err("共享已关闭。".into()),
+        result = wait => result.map_err(|_| "跨屏发送线程已退出。")?,
+    }
 }
 
 #[tauri::command]
@@ -1451,6 +1521,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sender = PointerSender {
+            sharing: Default::default(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             endpoint: "pointer",
             url: format!("http://{}/pointer", listener.local_addr().unwrap()),

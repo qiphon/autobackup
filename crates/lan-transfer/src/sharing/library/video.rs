@@ -6,7 +6,8 @@ use axum::{
     http::{HeaderMap, Method, Response},
     routing::get,
 };
-use std::sync::Weak;
+use std::{collections::VecDeque, sync::Weak};
+use tokio::sync::watch;
 
 pub(super) fn mime(name: &str) -> Option<&'static str> {
     Some(
@@ -28,7 +29,6 @@ pub(super) fn mime(name: &str) -> Option<&'static str> {
 
 pub struct Video {
     pub url: String,
-    _active: Arc<()>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Video {
@@ -38,15 +38,90 @@ impl Drop for Video {
 }
 
 struct Source {
-    active: Weak<()>,
+    closed: watch::Receiver<()>,
     peer: Weak<Sharing>,
     link: String,
-    item: Item,
+    info: Info,
+    cache: Mutex<VecDeque<(u64, Bytes)>>,
+}
+
+impl Source {
+    async fn read(&self, offset: u64, end: u64) -> Result<Bytes, String> {
+        let peer = self.peer.upgrade().ok_or(CLOSED)?;
+        // One fetch per playback at a time. Overlapping local requests wait
+        // here, then consume the shared span or request only its missing tail.
+        let mut cache = self.cache.lock().await;
+        let mut stop = (end + 1).min(offset + BLOCK as u64);
+        if self.info.version.is_some() {
+            for (start, bytes) in cache.iter() {
+                if *start > offset {
+                    stop = stop.min(*start);
+                } else if offset - start < bytes.len() as u64 {
+                    // Do not serve previously fetched bytes after the owner
+                    // unshares, changes the file or loses system permission.
+                    let info = peer.library_info(&self.link, &self.info.item.id).await?;
+                    if info.version != self.info.version || info.item.bytes != self.info.item.bytes
+                    {
+                        return Err(MISSING.into());
+                    }
+                    let last = (stop - start).min(bytes.len() as u64);
+                    return Ok(bytes.slice((offset - start) as usize..last as usize));
+                }
+            }
+        }
+        let count = (stop - offset) as usize;
+        let expected = if self.info.exact {
+            count
+        } else {
+            read_count(self.info.item.bytes, offset, None).ok_or(FAILED)?
+        };
+        let data = peer
+            .query_library(&self.link, self.info.request(offset, count))
+            .await?;
+        if data.len() != expected {
+            return Err(FAILED.into());
+        }
+        let bytes = Bytes::from(data).slice(..count);
+        if self.info.version.is_some() {
+            // At most two 1 MiB spans. Never share them between player URLs.
+            if cache.len() == 2 {
+                cache.pop_front();
+            }
+            cache.push_back((offset, bytes.clone()));
+        }
+        Ok(bytes)
+    }
+
+    async fn chunk(&self, offset: u64, end: u64) -> Result<Bytes, std::io::Error> {
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(std::io::Error::other(CLOSED)),
+            result = self.read(offset,end) => match result {
+                Ok(bytes) => Ok(bytes),
+                Err(e) => {
+                    self.cache.lock().await.clear();
+                    Err(std::io::Error::other(e))
+                }
+            }
+        }
+    }
 }
 
 impl Sharing {
     pub async fn library_video(self: &Arc<Self>, link: &str, id: &str) -> Result<Video, String> {
-        let item = self.library_info(link, id).await?;
+        self.library_video_until(link, id, None).await
+    }
+
+    pub async fn library_video_until(
+        self: &Arc<Self>,
+        link: &str,
+        id: &str,
+        mut shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<Video, String> {
+        let (_, mut lifetime) = self.watch_connection(link).await.ok_or(CLOSED)?;
+        let info = self.library_info(link, id).await?;
+        let item = &info.item;
         if (!item.video && !is_video(&item.name)) || item.bytes == 0 {
             return Err(MISSING.into());
         }
@@ -58,22 +133,36 @@ impl Sharing {
             "http://{}{path}",
             listener.local_addr().map_err(|_| FAILED)?
         );
-        let active = Arc::new(());
+        let (active, closed) = watch::channel(());
         let source = Arc::new(Source {
-            active: Arc::downgrade(&active),
+            closed,
             peer: Arc::downgrade(self),
             link: link.into(),
-            item,
+            info,
+            cache: Mutex::default(),
         });
-        let router = Router::new().route(&path, get(stream)).with_state(source);
+        let router = Router::new()
+            .route(&path, get(stream))
+            .with_state(Arc::downgrade(&source));
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            // Closing playback must also wake already accepted HTTP streams.
+            // Their keep-alive connections hold only a weak reference.
+            let _active = (active, source);
+            let stopped = async {
+                match &mut shutdown {
+                    Some(stop) => {
+                        let _ = stop.wait_for(|v| *v).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = stopped => {}
+                _ = lifetime.changed() => {}
+                _ = axum::serve(listener, router) => {}
+            }
         });
-        Ok(Video {
-            url,
-            task,
-            _active: active,
-        })
+        Ok(Video { url, task })
     }
 }
 
@@ -93,14 +182,12 @@ fn bounds(range: &str, size: u64) -> Option<(u64, u64)> {
 }
 
 async fn stream(
-    State(source): State<Arc<Source>>,
+    State(source): State<Weak<Source>>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response<Body>, StatusCode> {
-    if source.active.upgrade().is_none() {
-        return Err(StatusCode::GONE);
-    }
-    let size = source.item.bytes;
+    let active = source.upgrade().ok_or(StatusCode::GONE)?;
+    let size = active.info.item.bytes;
     let range = headers.get("range");
     let (start, end) = match range {
         Some(r) => {
@@ -112,7 +199,7 @@ async fn stream(
         .header("Accept-Ranges", "bytes")
         .header(
             "Content-Type",
-            mime(&source.item.name).unwrap_or("video/mp4"),
+            mime(&active.info.item.name).unwrap_or("video/mp4"),
         )
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
@@ -127,29 +214,13 @@ async fn stream(
     }
     let chunks =
         futures_util::stream::try_unfold((source, start), move |(src, offset)| async move {
-            if offset > end || src.active.upgrade().is_none() {
+            if offset > end {
                 return Ok(None);
             }
-            let peer = src
-                .peer
-                .upgrade()
-                .ok_or_else(|| std::io::Error::other(CLOSED))?;
-            let mut bytes = peer
-                .query_library(
-                    &src.link,
-                    Query::Read {
-                        id: src.item.id.clone(),
-                        offset,
-                    },
-                )
-                .await
-                .map_err(std::io::Error::other)?;
-            if bytes.len() as u64 != (size - offset).min(BLOCK as u64) {
-                return Err(std::io::Error::other(FAILED));
-            }
-            bytes.truncate((end - offset + 1) as usize);
+            let active = src.upgrade().ok_or_else(|| std::io::Error::other(CLOSED))?;
+            let bytes = active.chunk(offset, end).await?;
             let next = offset + bytes.len() as u64;
-            Ok(Some((Bytes::from(bytes), (src, next))))
+            Ok::<_, std::io::Error>(Some((bytes, (src, next))))
         });
     Ok(response.body(Body::from_stream(chunks)).unwrap())
 }

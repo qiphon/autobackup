@@ -14,6 +14,7 @@ export type InputEvent =
 export function inputChannel(link: string, fail: (message: string) => void) {
   const pending: InputEvent[] = [];
   let sending = false;
+  let scheduled = false;
   let stopped = false;
   let resetSent = false;
 
@@ -58,7 +59,17 @@ export function inputChannel(link: string, fail: (message: string) => void) {
       return;
     }
     pending.push(event);
-    void flush();
+    // A tap or software shortcut emits both edges in one callback. Give
+    // them one packet without waiting for a timer or another frame.
+    if (event.type === "reset") {
+      void flush();
+    } else if (!sending && !scheduled) {
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (pending.length) void flush();
+      });
+    }
   }
 
   return {

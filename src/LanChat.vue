@@ -9,7 +9,7 @@ import PeerFiles from "./PeerFiles.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, useId, watch } from "vue";
 import { invoke } from "./diagnostics";
 
-const props = withDefaults(defineProps<{ link: string; name: string; active?: boolean; visible?: boolean }>(), { active: true, visible: true });
+const props = withDefaults(defineProps<{ link: string; name: string; active?: boolean; visible?: boolean; stamp?: [number, number] }>(), { active: true, visible: true });
 const emit = defineEmits<{ unread: [value: boolean] }>();
 const files = ref<InstanceType<typeof PeerFiles>>();
 const dragging = ref(false);
@@ -72,7 +72,7 @@ async function copyMessage(text: string) {
   }
   noticeTimer = setTimeout(() => { actionStatus.value = ""; }, 3000);
 }
-let loaded = false;
+const loaded = ref(false);
 function toggleHistory() {
   if (!television.value) historyOpen.value = !historyOpen.value;
 }
@@ -90,17 +90,24 @@ const sending = ref(false);
 const error = ref("");
 const offline = ref(false);
 const log = ref<HTMLElement>();
-let timer: ReturnType<typeof setInterval>;
+let timer: ReturnType<typeof setInterval> | undefined;
+let cursor = 0;
+type Page = { items:Message[]; revision:number; reset:boolean };
 let revision = 0;
 async function refresh(force = false) {
   const id = ++revision;
   try {
-    const items = await invoke<typeof messages.value>("lan_messages", {link:props.link});
+    const page = await invoke<Page | Message[]>("lan_messages", {
+      link:props.link, ...(cursor ? {after:cursor} : {}),
+    });
     if (id !== revision) return;
+    const items = Array.isArray(page) ? page : page.reset ? page.items
+      : [...messages.value, ...page.items].slice(-100);
+    if (!Array.isArray(page)) cursor = page.revision;
     offline.value = false;
     const el = log.value;
     const follow = force || !el || (!el.contains(document.activeElement) && el.scrollHeight - el.scrollTop - el.clientHeight < 32);
-    if ((!props.active || (loaded && !reading.value)) && !unread.value) {
+    if ((!props.active || (loaded.value && !reading.value)) && !unread.value) {
       // The server rolls the history at 100, so the length alone isn't enough.
       const incoming = (list: typeof items) => list.filter(m => !m.mine).map(m => [m.timestamp, m.text].join(":"));
       const before = incoming(messages.value);
@@ -108,7 +115,7 @@ async function refresh(force = false) {
       unread.value = after.length > before.length ||
         after.some((text, i) => text !== before[before.length - after.length + i]);
     }
-    loaded = true;
+    loaded.value = true;
     messages.value = items;
     if (!expanded.value) return;
     await nextTick();
@@ -127,11 +134,36 @@ async function send() {
     error.value = typeof e === "string" ? e : "发送失败，请检查设备连接。";
   } finally { sending.value = false; }
 }
+// The status snapshot carries only the newest revision and last incoming
+// revision. Hidden conversations can indicate unread mail without fetching it.
+function synchronize() {
+  const stamp = props.stamp;
+  if (!stamp) return;
+  const [latest, incoming] = stamp;
+  if (!reading.value || document.hidden) {
+    if (incoming > cursor) unread.value = true;
+    return;
+  }
+  unread.value = false;
+  if (!latest) loaded.value = true;
+  if (latest > cursor || offline.value) void refresh();
+}
+watch([() => props.stamp, reading], synchronize);
 onMounted(() => {
+  document.addEventListener("visibilitychange", synchronize);
+  if (props.stamp) return synchronize();
+  // A standalone chat may lack the parent session's status subscription.
   void refresh();
-  timer = setInterval(() => { if (!document.hidden && !sending.value) void refresh(); }, 1200);
+  timer = setInterval(() => {
+    if (!props.stamp && !document.hidden && !sending.value) void refresh();
+  }, 1200);
 });
-onUnmounted(() => { revision++; clearInterval(timer); clearTimeout(noticeTimer); });
+onUnmounted(() => {
+  document.removeEventListener("visibilitychange", synchronize);
+  revision++;
+  clearInterval(timer);
+  clearTimeout(noticeTimer);
+});
 </script>
 <template>
   <div class="conversation" :class="{ dragging }" @dragover="dragOver"

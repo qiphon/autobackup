@@ -87,6 +87,12 @@ impl Upload {
 }
 
 impl Sharing {
+    pub(crate) async fn sending_file(&self) -> bool {
+        self.room.staging_file() || self.peers.lock().await.values().any(|peer| {
+            peer.library.transferring() || peer.upload.as_ref().is_some_and(|upload| upload.active.elapsed() < STALL)
+        }) || Arc::strong_count(&self.commits) > 1
+    }
+
     pub async fn start_upload(
         &self,
         link: String,
@@ -167,6 +173,7 @@ impl Sharing {
     }
 
     pub async fn finish_upload(&self, id: &str, cancel: bool) -> Result<(), String> {
+        let _commit = self.commits.clone();
         let (pending, link, mut lifetime) = {
             let mut peers = self.peers.lock().await;
             peers

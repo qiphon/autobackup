@@ -22,8 +22,8 @@ use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGError, CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSTimer, ns_string,
+    NSActivityOptions, NSArray, NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSTimer, ns_string,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -110,6 +110,7 @@ define_class!(
                             self.orderOut(None);
                         } else if let Some(field) = &state.field {
                             state.key(event, field);
+                            self.sample(None);
                         }
                         return;
                     }
@@ -139,6 +140,8 @@ define_class!(
                         events.precise |= precise;
                         events.wheel -= event.scrollingDeltaY() / unit;
                         events.horizontal -= event.scrollingDeltaX() / unit;
+                        drop(events);
+                        self.sample(None);
                         return;
                     }
                     _ => {}
@@ -240,6 +243,7 @@ impl State {
 }
 
 struct Sampler {
+    idle: bool,
     coalescing: bool,
     timer: Retained<NSTimer>,
     activity: Retained<ProtocolObject<dyn NSObjectProtocol>>,
@@ -298,6 +302,7 @@ pub(super) fn attach(id: u32, stream: Stream) -> Result<Arc<Output>, String> {
         let coalescing = NSEvent::isMouseCoalescingEnabled();
         NSEvent::setMouseCoalescingEnabled(false);
         s.sampler = Some(Sampler {
+            idle: false,
             coalescing,
             timer,
             activity,
@@ -547,6 +552,17 @@ impl Session {
                 sampler.timer.invalidate();
             }
             self.release_motion();
+        } else if let Some(sampler) = &mut self.sampler {
+            // Mouse/key/scroll callbacks publish immediately, even during
+            // backoff. Restore the 8 ms watchdog on the first active event.
+            let idle = output.idle();
+            if idle || sampler.idle {
+                let period = if idle { PERIOD * 4 } else { PERIOD };
+                sampler
+                    .timer
+                    .setFireDate(&NSDate::dateWithTimeIntervalSinceNow(period.as_secs_f64()));
+            }
+            sampler.idle = idle;
         }
     }
 

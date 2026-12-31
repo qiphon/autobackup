@@ -207,14 +207,13 @@ pub async fn lan_web_begin(
 
 #[tauri::command]
 pub async fn lan_web_append(
-    app: AppHandle,
-    link: String,
-    id: String,
-    offset: u64,
-    data: String,
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let room = web_room(&app, &link).await?;
-    let bytes = STANDARD.decode(data).map_err(|_| "文件分片无效")?;
-    Ok(room.append(&id, offset, &bytes).await?)
+    if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
+    let link = request.headers().get("x-invitation").and_then(|v| v.to_str().ok())
+        .ok_or("网页分享已结束。")?;
+    let (id, offset, data) = crate::lan_sharing::binary_chunk(&request)?;
+    let room = web_room(window.app_handle(), link).await?;
+    Ok(room.append(id, offset, &data).await?)
 }

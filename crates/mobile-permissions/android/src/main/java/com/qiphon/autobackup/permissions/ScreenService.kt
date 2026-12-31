@@ -14,10 +14,40 @@ import android.util.Base64
 import java.io.ByteArrayOutputStream
 
 class ScreenService : Service() {
+    data class Frame(val seq: Long, val jpeg: String)
+
     companion object {
-        @Volatile var latest: String? = null
         @Volatile var ended = true
+            private set
+        @Volatile private var latest: Frame? = null
+        @Volatile private var pressure = 0
+        @Volatile private var generation = 0L
+
+        @Synchronized fun begin() {
+            generation++
+            pressure = 0
+            latest = null
+            ended = false
+        }
+
+        @Synchronized fun end() {
+            ended = true
+            latest = null
+        }
+
+        fun read(level: Int): Frame? {
+            pressure = level.coerceIn(0, 3)
+            return latest
+        }
+
+        @Synchronized private fun publish(session: Long, jpeg: String) {
+            if (session == generation && !ended) {
+                latest = Frame((latest?.seq ?: 0L) + 1, jpeg)
+            }
+        }
     }
+
+    private var session = generation
     private val thread = HandlerThread("LAN screen")
     private var projection: MediaProjection? = null
     private var virtual: VirtualDisplay? = null
@@ -34,6 +64,7 @@ class ScreenService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        session = generation
         try {
             val channel = "lan_screen"
             val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -64,12 +95,14 @@ class ScreenService : Service() {
             val images = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             reader = images
             val bytes = ByteArrayOutputStream(64 * 1024)
+            var previous: ByteArray? = null
             images.setOnImageAvailableListener({ source ->
                 if (closed) return@setOnImageAvailableListener
                 try {
                     source.acquireLatestImage()?.use { image ->
                         val now = SystemClock.elapsedRealtime()
-                        if (now - last < 64) return@use
+                        val level = pressure
+                        if (now - last < 64 + 32 * level) return@use
                         last = now
                         val plane = image.planes[0]
                         val stride = plane.rowStride / plane.pixelStride
@@ -77,7 +110,7 @@ class ScreenService : Service() {
                         raw.copyPixelsFromBuffer(plane.buffer)
                         val crop = if (stride == width) raw else Bitmap.createBitmap(raw, 0, 0, width, height)
                         bytes.reset()
-                        crop.compress(Bitmap.CompressFormat.JPEG, quality, bytes)
+                        crop.compress(Bitmap.CompressFormat.JPEG, (quality - level * 12).coerceAtLeast(45), bytes)
                         if (bytes.size() > 1_125_000) {
                             bytes.reset()
                             crop.compress(Bitmap.CompressFormat.JPEG, 45, bytes)
@@ -91,7 +124,13 @@ class ScreenService : Service() {
                             crop.compress(Bitmap.CompressFormat.JPEG, 9, bytes)
                         }
                         if (crop !== raw) crop.recycle()
-                        if (!closed && bytes.size() <= 1_125_000) latest = Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
+                        if (!closed && bytes.size() in 1..1_125_000) {
+                            val jpeg = bytes.toByteArray()
+                            if (!jpeg.contentEquals(previous)) {
+                                previous = jpeg
+                                publish(session, Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                            }
+                        }
                     }
                 } catch (_: Exception) { stopSelf() }
             }, handler)
@@ -103,8 +142,7 @@ class ScreenService : Service() {
 
     override fun onDestroy() {
         closed = true
-        ended = true
-        latest = null
+        if (session == generation) end()
         virtual?.release()
         projection?.stop()
         if (thread.isAlive) {

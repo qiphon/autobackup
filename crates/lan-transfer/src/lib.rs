@@ -2,6 +2,7 @@ use tokio_util::io::ReaderStream;
 pub mod beacon;
 #[cfg(not(target_os = "ios"))]
 pub mod discovery;
+pub mod history;
 pub mod network;
 pub mod sharing;
 pub mod web;
@@ -15,6 +16,7 @@ use axum::{
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post, put},
+    serve::ListenerExt,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,6 +60,7 @@ struct Receiver {
 }
 
 pub struct Session {
+    slots: Arc<Semaphore>,
     pub traffic: Arc<std::sync::atomic::AtomicU64>,
     pub url: String,
     pub sharing: Option<Arc<sharing::Sharing>>,
@@ -66,6 +69,14 @@ pub struct Session {
 }
 
 impl Session {
+    pub async fn transfer_active(&self) -> bool {
+        if self.slots.available_permits() < 4 { return true; }
+        if let Some(sharing) = &self.sharing {
+            return sharing.sending_file().await;
+        }
+        false
+    }
+
     pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
         self.stop.subscribe()
     }
@@ -113,15 +124,18 @@ impl Session {
         let room = expires.then(|| Arc::new(web::Room::new(directory.clone())));
         let web = room.as_ref().map(Arc::downgrade).unwrap_or_default();
         let traffic = sharing.as_ref().map(|s| s.traffic.clone()).unwrap_or_default();
+        let slots = Arc::new(Semaphore::new(4));
         let receiver = Receiver {
             traffic: traffic.clone(),
             web: room,
             token: token.clone(),
             directory,
             stop: stopped.clone(),
-            slots: Arc::new(Semaphore::new(4)),
+            slots: slots.clone(),
             sharing: sharing.clone(),
         };
+        // Small cumulative delays on ACKs directly limit the pointer window.
+        let listener = listener.tap_io(|stream| { let _ = stream.set_nodelay(true); });
         let app = receiver_routes(receiver);
         let signal = stop.clone();
         let mut stopped = stopped;
@@ -136,6 +150,7 @@ impl Session {
                 .await;
         });
         Ok(Self {
+            slots,
             traffic,
             url,
             sharing,
@@ -169,6 +184,7 @@ fn receiver_routes(receiver: Receiver) -> Router {
         .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
         .route("/room/upload/{name}", put(room::upload))
         .route("/room/download/{id}", post(room::download_file).layer(DefaultBodyLimit::max(256)))
+        .route("/pair/presence", post(sharing::trust::roam::presence).layer(DefaultBodyLimit::max(512)))
         .route("/pair/resume", post(sharing::resume_pair).layer(DefaultBodyLimit::max(2048)))
         .route(
             "/pair/request",
@@ -356,9 +372,10 @@ async fn store(
     mut body: Body,
 ) -> Result<(), HttpError> {
     use axum::body::HttpBody;
-    let mut file = fs::File::create(pending.join("data"))
+    let file = fs::File::create(pending.join("data"))
         .await
         .map_err(write_failed)?;
+    let mut file = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut count = 0;
     let mut stop = receiver.stop.clone();
     loop {
@@ -382,7 +399,8 @@ async fn store(
     if count != record.bytes {
         return Err((StatusCode::BAD_REQUEST, "文件不完整"));
     }
-    file.sync_all().await.map_err(write_failed)?;
+    file.flush().await.map_err(write_failed)?;
+    file.get_ref().sync_all().await.map_err(write_failed)?;
     drop(file);
     fs::write(
         pending.join("record.json"),

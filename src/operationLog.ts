@@ -96,7 +96,13 @@ export function observe(event: string, step?: Step, reason?: Reason) {
 // A source can disappear before the next chunk even reaches native code.
 export async function readChunk(file: File, offset: number, size: number, step: "web" | "peer") {
   try {
-    const data = await file.slice(offset, offset + size).arrayBuffer();
+    const part = file.slice(offset, offset + size);
+    const data = part.arrayBuffer ? await part.arrayBuffer() : await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(part);
+    });
     if (!data.byteLength) throw new Error("empty read");
     return data;
   } catch (error) {

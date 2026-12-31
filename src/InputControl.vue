@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { MousePointer2, X } from "@lucide/vue";
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { invoke } from "./diagnostics";
+import { castReader, frameDelay } from "./castStream";
 import { inputChannel, textChunks } from "./inputChannel";
 import { trackpad } from "./trackpad";
 import AirMouse from "./AirMouse.vue";
@@ -36,6 +36,7 @@ let composing = false;
 let disposed = false;
 let screenTimer: ReturnType<typeof setTimeout> | undefined;
 let revision = 0;
+let reader: ReturnType<typeof castReader> | undefined;
 
 function fail(message: string) {
   if (!disposed) emit("stop", message);
@@ -72,6 +73,7 @@ onUnmounted(() => {
   disposed = true;
   revision++;
   clearTimeout(screenTimer);
+  reader?.close();
   window.removeEventListener("blur", blur);
   window.removeEventListener("autobackup-back", back);
   document.removeEventListener("visibilitychange", hidden);
@@ -82,17 +84,26 @@ onUnmounted(() => {
 function toggleScreen() {
   const request = ++revision;
   clearTimeout(screenTimer);
+  reader?.close();
   watching.value = !watching.value;
   screen.value = status.value = "";
   if (!watching.value) return;
+  const stream = reader = castReader(props.peer.link);
   async function read() {
-    let frame = "", error = "";
-    try { frame = await invoke<string>("screen_read", { link: props.peer.link }); }
-    catch (e) { error = typeof e === "string" ? e : "暂时无法接收画面。"; }
-    if (request !== revision) return;
-    screen.value = frame ? "data:image/jpeg;base64," + frame : "";
-    status.value = frame ? "" : error || "等待对方投屏…";
-    screenTimer = setTimeout(read, frame ? 150 : 1100);
+    const start = performance.now();
+    try {
+      const frame = await stream.read();
+      if (request !== revision || !frame) return;
+      screen.value = frame.image;
+      status.value = "";
+      screenTimer = setTimeout(read, frameDelay(start, Math.max(150, frame.interval)));
+    } catch (e) {
+      if (request !== revision) return;
+      stream.clear();
+      screen.value = "";
+      status.value = typeof e === "string" ? e : "暂时无法接收画面。";
+      screenTimer = setTimeout(read, 1100);
+    }
   }
   void read();
 }

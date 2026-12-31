@@ -228,7 +228,7 @@ pub(super) async fn download(
         .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "传输繁忙，请重试"))?;
     let file = fs::File::open(&*path).await.map_err(|_| missing)?;
     let mut stop = receiver.stop;
-    let stream = ReaderStream::new(file).inspect(move |chunk| {
+    let stream = ReaderStream::with_capacity(file, 64 * 1024).inspect(move |chunk| {
         if let Ok(data) = chunk {
             receiver.traffic.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }

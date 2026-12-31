@@ -1,11 +1,26 @@
 // Persistent pairings are local to this installation. Names and addresses
 // are only discovery hints. Never include the credentials in a UI snapshot.
 use super::*;
+pub(crate) mod roam;
+#[cfg(test)]
+mod disconnect_tests;
+use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Mutex as FileMutex;
 
 static LOCK: FileMutex<()> = FileMutex::new(());
 const STORE_ERROR: &str = "无法读写本机自动配对设置。";
+
+// Interface replacements share the live pause set. A new, unrelated sharing
+// session starts with an empty set, even if it uses the same trust file.
+#[derive(Default)]
+pub(super) struct Pauses(Mutex<Arc<Mutex<HashSet<String>>>>);
+
+impl Pauses {
+    pub(super) async fn lock(&self) -> tokio::sync::OwnedMutexGuard<HashSet<String>> {
+        self.0.lock().await.clone().lock_owned().await
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Trusted {
@@ -134,6 +149,25 @@ pub fn clear_input(file: &FilePath) -> Result<(), String> {
             entry.input = None;
         }
     })
+}
+
+fn endpoints(saved: &Device, nearby: &[Device]) -> Vec<Device> {
+    // Try the last endpoint even if another device advertises the
+    // same name. Only a successful handshake may update that hint.
+    let mut candidates: Vec<_> = nearby
+        .iter()
+        .filter(|p| p.name == saved.name && lan_ip(p.ip) && p.port != 0)
+        .cloned()
+        .collect();
+    candidates.sort_by_key(|p| (p.ip != saved.ip, p.port != saved.port));
+    candidates.truncate(3);
+    if !candidates
+        .iter()
+        .any(|p| p.ip == saved.ip && p.port == saved.port)
+    {
+        candidates.push(saved.clone());
+    }
+    candidates
 }
 
 impl Sharing {
@@ -275,21 +309,7 @@ impl Sharing {
                 continue;
             }
             let saved = &entry.device;
-            // Try the last endpoint even if another device advertises the
-            // same name. Only a successful handshake may update that hint.
-            let mut candidates: Vec<_> = nearby
-                .iter()
-                .filter(|p| p.name == saved.name && lan_ip(p.ip) && p.port != 0)
-                .cloned()
-                .collect();
-            candidates.sort_by_key(|p| (p.ip != saved.ip, p.port != saved.port));
-            candidates.truncate(3);
-            if !candidates
-                .iter()
-                .any(|p| p.ip == saved.ip && p.port == saved.port)
-            {
-                candidates.push(saved.clone());
-            }
+            let candidates = endpoints(saved, nearby);
             if self.peers.lock().await.values().any(|p| {
                 p.missed < 2
                     && (p.trust_id.as_deref() == Some(&id)

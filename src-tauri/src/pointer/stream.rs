@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 pub(super) const PERIOD: Duration = Duration::from_millis(8);
 const MAX_PENDING: usize = 32;
 
-// One sender owns the challenge chain. Keep just the latest absolute position
+// One sender owns the ordered connection. Keep only the latest absolute position
 // during a slow reply, but preserve the position and order of discrete input.
 #[derive(Default)]
 pub(super) struct Feed {
@@ -33,7 +33,6 @@ struct Pending {
     buttons: u8,
     target: Option<[f64; 2]>,
     ended: Option<Result<(), String>>,
-    sending: Option<Instant>,
     confirmed: Option<(Swipe, Instant)>,
 }
 
@@ -105,12 +104,11 @@ fn merge_tail(prev: &mut Packet, next: &Packet) -> bool {
 }
 
 impl Feed {
-    // The HTTP response confirms queue admission, not execution by Windows.
-    pub fn confirm(&self, action: Swipe) {
+    // Each reply confirms queue admission. Windows executes on its own thread.
+    pub fn confirm(&self, action: Swipe, queued_at: Instant) {
         if let Ok(mut q) = self.pending.lock() {
-            // There is one in-flight request. Compare capture time with its
-            // queue time, never with the time a delayed reply arrived.
-            q.confirmed = q.sending.take().map(|at| (action, at));
+            // A delayed ACK must not confirm a newer swipe in the same direction.
+            q.confirmed = Some((action, queued_at));
         }
     }
 
@@ -191,13 +189,16 @@ impl Feed {
 
     #[cfg(test)]
     pub async fn next(&self) -> Result<Option<(Packet, Option<[f64; 2]>)>, String> {
-        self.next_timed(&Timing::default()).await
+        Ok(self
+            .next_timed(&Timing::default())
+            .await?
+            .map(|(p, t, _)| (p, t)))
     }
 
     pub async fn next_timed(
         &self,
         timing: &Timing,
-    ) -> Result<Option<(Packet, Option<[f64; 2]>)>, String> {
+    ) -> Result<Option<(Packet, Option<[f64; 2]>, Instant)>, String> {
         loop {
             {
                 let mut q = self.pending.lock().map_err(|_| "鼠标服务不可用")?;
@@ -208,7 +209,6 @@ impl Feed {
                     packet, queued_at, ..
                 }) = q.actions.pop_front()
                 {
-                    q.sending = Some(queued_at);
                     Some((packet, queued_at))
                 } else {
                     q.motion.take()
@@ -218,7 +218,7 @@ impl Feed {
                     let merged = std::mem::take(&mut q.merged_motion);
                     drop(q);
                     timing.queued(queued_at.elapsed(), merged);
-                    return Ok(Some((packet, target)));
+                    return Ok(Some((packet, target, queued_at)));
                 }
             }
             // notify_one retains a permit if the producer wins this race.
@@ -573,11 +573,12 @@ mod tests {
         let mut last = Instant::now();
         assert!(stream.publish(&feed, 0., 0., events, &mut last).unwrap());
         for phase in [Begin, Change, End] {
-            let (mut packet, _) = tokio::time::timeout(PERIOD, feed.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let (mut packet, _, at) =
+                tokio::time::timeout(PERIOD, feed.next_timed(&Timing::default()))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
             packet.prepare_gesture(false);
             assert_eq!(
                 packet.gesture,
@@ -585,7 +586,7 @@ mod tests {
             );
             assert!(!feed.confirmed(Swipe::SpaceRight, captured));
             if phase == End {
-                feed.confirm(packet.desktop_action().unwrap());
+                feed.confirm(packet.desktop_action().unwrap(), at);
             }
         }
         assert!(feed.confirmed(Swipe::SpaceRight, captured));
@@ -607,14 +608,14 @@ mod tests {
             stream.publish(&feed, 0., 0., events, &mut last).unwrap();
         };
         swipe();
-        feed.next().await.unwrap().unwrap();
+        let (_, _, first_at) = feed.next_timed(&Timing::default()).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
         let second = Instant::now();
         swipe();
-        feed.confirm(Swipe::Overview);
+        let (_, _, second_at) = feed.next_timed(&Timing::default()).await.unwrap().unwrap();
+        feed.confirm(Swipe::Overview, first_at);
         assert!(!feed.confirmed(Swipe::Overview, second));
-        feed.next().await.unwrap().unwrap();
-        feed.confirm(Swipe::Overview);
+        feed.confirm(Swipe::Overview, second_at);
         assert!(feed.confirmed(Swipe::Overview, second));
     }
 
@@ -659,7 +660,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(feed.push(first, None));
-        let (sent, _) = feed.next_timed(&timing).await.unwrap().unwrap();
+        let (sent, _, _) = feed.next_timed(&timing).await.unwrap().unwrap();
         // Simulate a delayed ACK while 64 more AppKit samples arrive.
         let delay = Duration::from_millis(512);
         for i in 0..64 {
@@ -672,7 +673,7 @@ mod tests {
                 feed.pending.lock().unwrap().motion.as_mut().unwrap().1 -= delay;
             }
         }
-        let (latest, _) = feed.next_timed(&timing).await.unwrap().unwrap();
+        let (latest, _, _) = feed.next_timed(&timing).await.unwrap().unwrap();
         assert_eq!((latest.x, latest.y), (sent.x + 64 * 102, sent.y + 64 * 61));
         assert!(
             tokio::time::timeout(PERIOD, feed.next_timed(&timing))
@@ -704,7 +705,7 @@ mod tests {
         }
         let mut lines = [0, 0];
         for (buttons, pixels) in [(0, [-128, 64]), (1, [-2, 1]), (1, [-126, 63])] {
-            let (p, _) = feed.next_timed(&timing).await.unwrap().unwrap();
+            let (p, _, _) = feed.next_timed(&timing).await.unwrap().unwrap();
             assert_eq!((p.buttons, p.pixels), (buttons, Some(pixels)));
             lines[0] += p.horizontal;
             lines[1] += p.wheel;

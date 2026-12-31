@@ -2,7 +2,8 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-const script=readFileSync(new URL('../crates/lan-transfer/src/room.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0];
+const castScript=readFileSync(new URL('../crates/lan-transfer/src/cast.js',import.meta.url),'utf8');
+const script=readFileSync(new URL('../crates/lan-transfer/src/room.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0].replace('/*cast.js*/',castScript);
 for(const [query,expected,status] of [['',null,200],['?code=bad',null,200],['?code=abcdef123456&code=abcdef123456',null,200],['?code=ABCDEF123456','abcdef123456',200],['?code=abcdef123456','abcdef123456',401]]){
  test('room link '+query+' '+status,async()=>{
   const nodes={},calls=[];
@@ -78,7 +79,7 @@ test('QR session survives refresh, receives files and clears on leave or expiry'
 });
 
 test('downloaded page starts capture and opens relay in one click',async()=>{
- const helper=readFileSync(new URL('../crates/lan-transfer/src/cast.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0];
+ const helper=readFileSync(new URL('../crates/lan-transfer/src/cast.html',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0].replace('/*cast.js*/',castScript);
  const nodes={},relay={postMessage:m=>sent.push(m)},sent=[];
  let message,opened;
  const track={stop(){}};
@@ -91,5 +92,6 @@ test('downloaded page starts capture and opens relay in one click',async()=>{
  message({source:relay,origin:'http://other',data:'ready'});
  assert.equal(sent.length,0);
  message({source:relay,origin:'http://__HOST__',data:'ready'});
+ await new Promise(setImmediate);
  assert.equal(sent[0].jpeg,'/9j/AAAA');
 });

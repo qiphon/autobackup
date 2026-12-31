@@ -51,7 +51,7 @@ impl PanelMotion {
     // A non-activating panel may temporarily stop receiving MouseMoved.
     // Never compete with the normal event stream or a detached cursor.
     pub fn needs_poll(&self, uptime: f64) -> bool {
-        uptime - self.last_event >= 0.032
+        uptime - self.last_event >= 0.016
     }
 
     pub fn poll(&mut self, uptime: f64, point: [f64; 2]) -> Sample {
@@ -178,10 +178,10 @@ mod tests {
         motion.rebase(1.);
         assert_eq!(motion.event(1.01, [3., 0.], [3., 0.]), ([3., 0.], false));
         assert!(!motion.needs_poll(1.025));
-        assert!(motion.needs_poll(1.06));
-        assert_eq!(motion.poll(1.06, [10., -3.]), ([7., -3.], false));
-        assert_eq!(motion.event(1.05, [10., -3.], [7., -3.]), STILL);
-        assert_eq!(motion.event(1.07, [11., -2.], [1., 1.]), ([1., 1.], false));
+        assert!(motion.needs_poll(1.026));
+        assert_eq!(motion.poll(1.026, [10., -3.]), ([7., -3.], false));
+        assert_eq!(motion.event(1.025, [10., -3.], [7., -3.]), STILL);
+        assert_eq!(motion.event(1.027, [11., -2.], [1., 1.]), ([1., 1.], false));
         assert_eq!(motion.poll(1.15, [11., -2.]), STILL);
     }
 

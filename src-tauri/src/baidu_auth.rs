@@ -403,6 +403,7 @@ pub async fn baidu_reset_auth(
         auth_storage::save(&handle, None).await?;
     }
     *state = AuthState::Idle;
+    crate::drive::clear_thumbnails(&handle);
     Ok(())
 }
 
@@ -505,6 +506,7 @@ pub async fn local_profile(
         return Err(error);
     }
     *state = AuthState::Idle;
+    crate::drive::clear_thumbnails(&handle);
     drop(state);
     if let Some(items) = settings.as_ref().and_then(|s| s.bookmarks.as_ref()) {
         crate::browser::browser_bookmarks(handle.clone(), "merge".into(), String::new(), String::new(), items.clone(), None).await

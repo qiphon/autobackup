@@ -2301,10 +2301,13 @@ it("网页分享向浏览器分片发送文件，支持多选和空文件", asyn
     new File([new Uint8Array(size), "x"], "图.bin"), new File([], "空.txt"),
   ] });
   await picker.trigger("change");
-  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("lan_web_append",
-    { link: peer.link, id: "空.txt", offset: 0, data: "" }));
+  const chunks = () => invoke.mock.calls.filter(([cmd]) => cmd === "lan_web_append");
+  await vi.waitFor(() => expect(chunks()).toHaveLength(3));
+  expect(chunks().map(([,data,options]) => [data.byteLength, options.headers["x-file-offset"]]))
+    .toEqual([[size, "0"], [1, String(size)], [0, "0"]]);
+  expect(chunks()[2][2].headers).toMatchObject({"x-invitation":peer.link, "x-file-id":"空.txt"});
   expect(invoke).toHaveBeenCalledWith("lan_web_begin", { link: peer.link, name: "图.bin", bytes: size + 1 });
-  expect(invoke).toHaveBeenCalledWith("lan_web_append", { link: peer.link, id: "图.bin", offset: size, data: "eA==" });
+  expect(new Uint8Array(chunks()[1][1])[0]).toBe(120);
 });
 
 it("恢复默认浮动按钮外观保留 UA，并应用到当前网页", async () => {

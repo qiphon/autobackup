@@ -5,9 +5,11 @@ use autobackup_lan::{
 use serde::Serialize;
 use crate::known_devices;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
+
+mod roaming;
 
 struct Reconnector(tokio::task::JoinHandle<()>);
 impl Drop for Reconnector {
@@ -16,6 +18,7 @@ impl Drop for Reconnector {
 
 struct Active {
     _reconnector: Reconnector,
+    check_network: Option<std::sync::Arc<tokio::sync::Notify>>,
     automatic: bool,
     session: Session,
     ip: std::net::Ipv4Addr,
@@ -34,8 +37,12 @@ pub struct Snapshot {
     browser_code: Option<String>,
     browser_cast: Option<String>,
     browser_entries: Vec<autobackup_lan::room::Entry>,
+    browser_revision: u64,
+    browser_delta: bool,
+    message_versions: std::collections::HashMap<String, (u64, u64)>,
     interfaces: Vec<network::Interface>,
     network_changed: bool,
+    auto_rebind: bool,
     enabled: bool,
     name: Option<String>,
     invitation: Option<autobackup_lan::sharing::Invitation>,
@@ -110,6 +117,26 @@ pub(crate) async fn native<T: serde::de::DeserializeOwned>(
         .run_mobile_plugin_async(command, payload)
         .await
         .map_err(|_| "无法操作系统的局域网发现。".into())
+}
+
+// Native plugins return an owned file descriptor. Even if a range read or a
+// transfer is cancelled, consume the callback and drop the file on this task.
+#[cfg(mobile)]
+pub(crate) async fn open_descriptor(
+    app: &AppHandle, command: &'static str, args: serde_json::Value,
+) -> Result<tokio::fs::File, String> {
+    use std::os::fd::FromRawFd;
+    #[derive(serde::Deserialize)]
+    struct Descriptor {
+        fd: i32,
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let file: Descriptor = native(&app, command, args).await?;
+        if file.fd < 0 { return Err("无权访问文件。".into()); }
+        // SAFETY: the private plugin transfers sole ownership (detachFd/open).
+        Ok(tokio::fs::File::from_std(unsafe { std::fs::File::from_raw_fd(file.fd) }))
+    }).await.map_err(|_| "无法打开共享文件。")?
 }
 
 #[tauri::command]
@@ -196,6 +223,22 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
     if let Some(beacon) = &beacon {
         beacon.set_known(known_devices::saved(app)?.into_iter().map(|d| d.ip).filter(|i| *i!=ip).collect());
     }
+    let messages = sharing.message_changed.clone();
+    let chat_host = app.clone();
+    let mut stopped = session.shutdown_signal();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => break,
+                _ = messages.notified() => {
+                    // Coalesce bursts. Never emit a link, text, or file metadata.
+                    let _ = chat_host.emit_to("main", "lan-chat-changed", ());
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+            }
+        }
+    });
     let host = app.clone();
     let reconnect = std::sync::Arc::clone(sharing);
     let worker = tokio::spawn(async move {
@@ -203,19 +246,25 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
         // Never hold the session lock during network requests.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         loop {
+            #[cfg(target_os = "ios")]
+            let native_devices = ios_discovery(&host).await;
             let devices = {
                 let state = host.state::<Nearby>();
                 let slot = state.0.lock().await;
                 let Some(active) = slot.as_ref() else { break };
-                let (devices, _) = discover(&host, active).await;
+                let (devices, _) = discover(active, #[cfg(target_os = "ios")] native_devices);
                 devices
             };
             reconnect.reconnect_saved(&devices).await;
             tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         }
     });
+    let check_network = automatic.then(|| roaming::monitor(
+        app.clone(), interface.clone(), sharing.clone(), session.shutdown_signal(),
+    ));
     Ok(Active {
         _reconnector: Reconnector(worker),
+        check_network,
         automatic,
         ip,
         beacon,
@@ -256,21 +305,25 @@ pub(crate) async fn stop_session(app: AppHandle, expected: Option<&str>) -> Resu
     saved
 }
 
-async fn discover(_app: &AppHandle, active: &Active) -> (Vec<Device>, Option<String>) {
+#[cfg(target_os = "ios")]
+async fn ios_discovery(app: &AppHandle) -> (Vec<Device>, Option<String>) {
+    #[derive(serde::Deserialize)]
+    struct NativeSnapshot {
+        devices: Vec<Device>,
+        error: Option<String>,
+    }
+    match native::<NativeSnapshot>(app, "discoveryStatus", ()).await {
+        Ok(snapshot) => (snapshot.devices, snapshot.error),
+        Err(error) => (vec![], Some(error)),
+    }
+}
+
+fn discover(
+    active: &Active,
+    #[cfg(target_os = "ios")] (devices, error): (Vec<Device>, Option<String>),
+) -> (Vec<Device>, Option<String>) {
     #[cfg(not(target_os = "ios"))]
     let (devices, error) = (active.discovery.as_ref().map(|d| d.devices()).unwrap_or_default(), None);
-    #[cfg(target_os = "ios")]
-    let (devices, error) = {
-        #[derive(serde::Deserialize)]
-        struct NativeSnapshot {
-            devices: Vec<Device>,
-            error: Option<String>,
-        }
-        match native::<NativeSnapshot>(_app, "discoveryStatus", ()).await {
-            Ok(snapshot) => (snapshot.devices, snapshot.error),
-            Err(error) => (vec![], Some(error)),
-        }
-    };
     let mut devices = devices;
     if let Some(beacon) = &active.beacon {
         beacon.append(&mut devices);
@@ -283,7 +336,7 @@ async fn discover(_app: &AppHandle, active: &Active) -> (Vec<Device>, Option<Str
 }
 
 #[tauri::command]
-pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
+pub async fn lan_sharing_status(app: AppHandle, browser_code: Option<String>, after: Option<u64>) -> Result<Snapshot, String> {
     let name = saved_name(&app)?;
     let known = known_devices::saved(&app)?;
     let (auto_paired, trust_error) = match autobackup_lan::sharing::trust::enabled(&known_devices::trust_path(&app)?) {
@@ -292,6 +345,12 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
     };
     let interfaces = network::interfaces();
     let state = app.state::<Nearby>();
+    #[cfg(target_os = "ios")]
+    let native_devices = if state.0.lock().await.is_some() {
+        ios_discovery(&app).await
+    } else {
+        (Vec::new(), None)
+    };
     let lock = state.0.lock().await;
     let Some(active) = lock.as_ref() else {
         return Ok(Snapshot {
@@ -303,17 +362,28 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
             ..Snapshot::default()
         });
     };
-    let sharing = active.session.sharing.as_ref().ok_or("共享尚未开启。")?;
+    let sharing = active.session.sharing.clone().ok_or("共享尚未开启。")?;
     if let Some(beacon) = &active.beacon {
         beacon.set_known(known.iter().map(|d| d.ip).filter(|ip| *ip != active.ip).collect());
     }
-    let (devices, error) = discover(&app, active).await;
+    let (devices, error) = discover(active, #[cfg(target_os = "ios")] native_devices);
+    let auto_rebind = active.check_network.is_some() && !auto_paired.is_empty();
+    let network_changed = !interfaces.iter().any(|i| i.ip == active.ip);
+    if network_changed && let Some(wake) = &active.check_network {
+        wake.notify_one();
+    }
+    let address = active.address.clone();
+    let discovery_error = active.discovery_error.clone();
+    drop(lock);
+    let cursor = after.filter(|_| browser_code.as_ref() == Some(&sharing.room.code));
+    let page = sharing.room.page(cursor).await;
     #[cfg(desktop)]
     let input_preferences = sharing.input_preferences().await;
     #[cfg(desktop)]
     let trust_error = trust_error.or_else(|| input_preferences.as_ref().err().cloned());
     Ok(Snapshot {
-        network_changed: !interfaces.iter().any(|i| i.ip == active.ip),
+        network_changed,
+        auto_rebind,
         interfaces,
         enabled: true,
         name,
@@ -321,8 +391,11 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         pin: Some(sharing.pin().await),
         browser_code: Some(sharing.room.code.clone()),
         browser_cast: sharing.room.cast_source().await,
-        browser_entries: sharing.room.list().await,
-        address: Some(active.address.clone()),
+        browser_entries: page.items,
+        browser_revision: page.revision,
+        browser_delta: !page.reset,
+        message_versions: sharing.message_versions().await,
+        address: Some(address),
         known,
         auto_paired,
         #[cfg(desktop)]
@@ -330,7 +403,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         scanner: cfg!(mobile),
         reconnecting: sharing.reconnecting().await,
         devices,
-        error: trust_error.or(error).or_else(|| active.discovery_error.clone()),
+        error: trust_error.or(error).or(discovery_error),
         keyboard_request: sharing.keyboard_request().await,
         connections: sharing.connections().await,
         clipboard: sharing.received_clipboard().await,
@@ -362,18 +435,37 @@ pub async fn lan_sharing_connect(
         if let Some(interface) = network::route_ip(device.ip)
             .and_then(|ip| interfaces.iter().find(|i| i.ip == ip)) {
             let state = app.state::<Nearby>();
-            let mut slot = state.0.lock().await;
+            let slot = state.0.lock().await;
             let current = slot.as_ref().ok_or("共享已关闭。")?;
             if current.automatic && current.ip != interface.ip && sharing.connections().await.is_empty()
                 && current.session.sharing.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s,&sharing)) {
+                if current.session.transfer_active().await {
+                    return Err("正在传输文件，请稍后再切换网络。".into());
+                }
+                let mut closed = current.session.shutdown_signal();
+                drop(slot);
                 let name = saved_name(&app)?.ok_or("请先设置本机名称。")?;
                 let session = Session::share(crate::lan::directory(&app)?, interface.ip, name.clone())
                     .await.map_err(|_| "无法在目标网络开启共享。")?;
                 let alternate = session.sharing.as_ref().ok_or("共享未开启")?;
                 alternate.set_trust_file(known_devices::trust_path(&app)?);
-                let enrolled = alternate.connect_preference(device, pin, auto_pair).await?;
-                if !sharing.connections().await.is_empty() { return Err("已有新连接，请重试。".into()); }
-                if let Some(old) = slot.as_mut() { old.beacon.take(); }
+                alternate.inherit_paused(&sharing).await;
+                let enrolled = tokio::select! {
+                    biased;
+                    _ = closed.changed() => return Err("共享已关闭。".into()),
+                    result = alternate.connect_preference(device, pin, auto_pair) => result?,
+                };
+                let mut slot = state.0.lock().await;
+                if !slot.as_ref().is_some_and(|a| a.automatic && a.session.sharing.as_ref()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s,&sharing)))
+                    || !sharing.connections().await.is_empty() {
+                    return Err("共享会话已变化，请重试。".into());
+                }
+                let old = slot.as_mut().ok_or("共享已关闭。")?;
+                if old.session.transfer_active().await {
+                    return Err("正在传输文件，请稍后再切换网络。".into());
+                }
+                if let Some(beacon) = old.beacon.take() { beacon.shutdown().await; }
                 *slot = Some(advertise(&app, session, interface, name, true).await?);
                 return Ok(enrolled);
             }
@@ -430,13 +522,14 @@ pub async fn lan_sharing_clipboard(
     link: String,
     text: String,
 ) -> Result<(), String> {
-    let state = app.state::<Nearby>();
-    let active = state.0.lock().await;
-    let sharing = active
-        .as_ref()
-        .and_then(|active| active.session.sharing.as_ref())
-        .ok_or("请先开启共享。")?;
-    sharing.send_clipboard(&link, text).await
+    let (sharing, mut stop) = session_files(&app).await?;
+    let (_, mut disconnected) = sharing.watch_connection(&link).await.ok_or("设备已断开。")?;
+    tokio::select! {
+        biased;
+        _ = stop.changed() => Err("共享已关闭。".into()),
+        _ = disconnected.changed() => Err("设备已断开。".into()),
+        sent = sharing.send_clipboard(&link, text) => sent,
+    }
 }
 
 #[tauri::command]
@@ -495,8 +588,10 @@ pub(crate) async fn shared(app: &AppHandle) -> Result<std::sync::Arc<autobackup_
 
 
 #[tauri::command]
-pub async fn lan_messages(app: AppHandle, link: String) -> Result<Vec<autobackup_lan::sharing::Message>,String> {
-    Ok(shared(&app).await?.messages(&link).await)
+pub async fn lan_messages(
+    app: AppHandle, link: String, after: Option<u64>,
+) -> Result<autobackup_lan::history::Page<autobackup_lan::sharing::Message>, String> {
+    shared(&app).await?.message_page(&link, after).await.ok_or("设备已断开。".into())
 }
 
 #[tauri::command]
@@ -515,9 +610,14 @@ pub async fn browser_room(app: AppHandle, text: Option<String>) -> Result<(), St
 }
 
 #[tauri::command]
-pub async fn browser_cast_frame(window: tauri::WebviewWindow, stop: bool) -> Result<Option<String>, String> {
+pub async fn browser_cast_frame(window: tauri::WebviewWindow, stop: bool, after: Option<u64>) -> Result<Option<(u64, Option<String>)>, String> {
     if window.label() != "main" { return Err("仅主界面可接收浏览器投屏".into()); }
-    Ok(shared(window.app_handle()).await?.room.read_cast(stop).await)
+    let (sharing, mut closed) = session_files(window.app_handle()).await?;
+    tokio::select! {
+        biased;
+        _ = closed.changed() => Ok(None),
+        frame = sharing.room.next_cast(stop, after) => Ok(frame),
+    }
 }
 
 #[tauri::command]
@@ -553,27 +653,35 @@ pub async fn library_file_chunk(
     append_chunk(window, request, Destination::Library).await
 }
 
+pub(crate) fn binary_chunk<'a>(
+    request: &'a tauri::ipc::Request<'_>,
+) -> Result<(&'a str, u64, std::borrow::Cow<'a, [u8]>), String> {
+    use std::borrow::Cow;
+    let headers = request.headers();
+    let id = headers.get("x-file-id").and_then(|v| v.to_str().ok()).ok_or("缺少文件标识。")?;
+    let offset = headers.get("x-file-offset").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok()).ok_or("缺少分片位置。")?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) if bytes.len() <= 1024 * 1024 => Cow::Borrowed(bytes.as_slice()),
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(values)) if values.len() <= 1024 * 1024 => {
+            // Some WebViews use the JSON postMessage fallback for binary IPC.
+            let decoded = values.iter().map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect::<Option<Vec<_>>>().ok_or("文件分片无效。")?;
+            Cow::Owned(decoded)
+        }
+        _ => return Err("不支持的文件分片。".into()),
+    };
+    Ok((id, offset, bytes))
+}
+
 enum Destination { Room, Peer, Library }
 
 async fn append_chunk(
     window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>, target: Destination,
 ) -> Result<(), String> {
     if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
-    let headers = request.headers();
-    let id = headers.get("x-file-id").and_then(|v| v.to_str().ok()).ok_or("缺少文件标识。")?;
-    let offset = headers.get("x-file-offset").and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok()).ok_or("缺少分片位置。")?;
-    let decoded;
-    let bytes: &[u8] = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
-        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(values)) if values.len() <= 1024 * 1024 => {
-            // Some WebViews use the JSON postMessage fallback for binary IPC.
-            decoded = values.iter().map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
-                .collect::<Option<Vec<_>>>().ok_or("文件分片无效。")?;
-            &decoded
-        }
-        _ => return Err("不支持的文件分片。".into()),
-    };
+    let (id, offset, data) = binary_chunk(&request)?;
+    let bytes = data.as_ref();
     let sharing = shared(window.app_handle()).await?;
     match target {
         Destination::Peer => sharing.upload_chunk(id, offset, bytes).await,

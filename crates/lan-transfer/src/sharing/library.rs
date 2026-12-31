@@ -5,6 +5,7 @@ mod live;
 pub(crate) use live::Saved;
 pub use live::{Child, Listing, PAGE, Page, Provider, Root};
 use live::{Content, Pages};
+mod read;
 mod video;
 use crate::{MAX_BYTES, Record, safe_name, valid_id};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -20,6 +21,7 @@ const LIMIT: usize = 512;
 const CLOSED: &str = "连接或共享已关闭。";
 const MISSING: &str = "文件已移除或对方已停止同步。";
 const FAILED: &str = "无法读取共享内容，请检查连接。";
+const BUSY: &str = "对方正忙，请稍后重试。";
 const STORAGE: &str = "无法保存文件，请检查剩余空间。";
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -55,8 +57,25 @@ struct Entry {
 }
 
 struct Pending {
+    active: Instant,
     kind: Kind,
     entry: Entry,
+}
+
+// A copy borrows one strong reference for its entire lifetime, including
+// while waiting for a permit. Dropping the future releases both automatically.
+struct Transfers {
+    reads: tokio::sync::Semaphore,
+    retry: Mutex<()>,
+}
+
+impl Default for Transfers {
+    fn default() -> Self {
+        Self {
+            reads: tokio::sync::Semaphore::new(2),
+            retry: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -66,6 +85,9 @@ pub(super) struct Library {
     files: Option<Vec<Entry>>,
     pending: Option<Pending>,
     pages: Pages,
+    handles: read::Handles,
+    transfers: Arc<Transfers>,
+    busy: Option<Instant>,
 }
 
 pub fn is_video(name: &str) -> bool {
@@ -93,6 +115,14 @@ fn photo(name: &str) -> bool {
 }
 
 impl Library {
+    pub(super) fn transferring(&self) -> bool {
+        Arc::strong_count(&self.transfers) > 1
+            || self.pending.as_ref().is_some_and(|item| {
+                item.active.elapsed() < Duration::from_secs(40)
+                    || matches!(&item.entry.content, Content::Staged(file) if Arc::strong_count(file) > 1)
+            })
+    }
+
     fn section(&mut self, kind: Kind) -> &mut Option<Vec<Entry>> {
         match kind {
             Kind::Photos => &mut self.photos,
@@ -196,6 +226,7 @@ impl Sharing {
         }
         let id = random_token();
         library.pending = Some(Pending {
+            active: Instant::now(),
             kind,
             entry: Entry {
                 meta: Item {
@@ -213,15 +244,16 @@ impl Sharing {
     }
 
     async fn pending_item(&self, id: &str) -> Result<(Arc<Mutex<File>>, u64), String> {
-        let peers = self.peers.lock().await;
+        let mut peers = self.peers.lock().await;
         let item = peers
-            .values()
-            .filter_map(|peer| peer.library.pending.as_ref())
+            .values_mut()
+            .filter_map(|peer| peer.library.pending.as_mut())
             .find(|p| p.entry.meta.id == id)
             .ok_or(CLOSED)?;
         let Content::Staged(file) = &item.entry.content else {
             return Err(CLOSED.into());
         };
+        item.active = Instant::now();
         Ok((file.clone(), item.entry.meta.bytes))
     }
 
@@ -272,8 +304,49 @@ enum Query {
     List(Option<u64>),
     Info(String),
     Thumbnail(String),
-    Page { id: String, offset: u32 },
-    Read { id: String, offset: u64 },
+    Page {
+        id: String,
+        offset: u32,
+    },
+    Read {
+        id: String,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<read::Version>,
+    },
+}
+
+// Additional fields are inside the encrypted Info reply. Older clients see
+// an Item. Peers without the exact flag use the original offset-only protocol.
+#[derive(Serialize, Deserialize)]
+struct Info {
+    #[serde(flatten)]
+    item: Item,
+    #[serde(default)]
+    version: Option<read::Version>,
+    #[serde(default)]
+    serial: bool,
+    #[serde(default)]
+    exact: bool,
+}
+
+fn read_count(size: u64, offset: u64, length: Option<u32>) -> Option<usize> {
+    let available = size.checked_sub(offset)?.min(BLOCK as u64);
+    let count = length.map(u64::from).unwrap_or(available);
+    (count > 0 && count <= available).then_some(count as usize)
+}
+
+impl Info {
+    fn request(&self, offset: u64, count: usize) -> Query {
+        Query::Read {
+            id: self.item.id.clone(),
+            offset,
+            length: self.exact.then_some(count as u32),
+            version: self.version,
+        }
+    }
 }
 
 // Separate keys per grant and direction. Bind each answer to the exact
@@ -392,42 +465,50 @@ pub(crate) async fn serve(
             data
         }
         Query::Info(id) => {
-            serde_json::to_vec(&library.find(&id).ok_or(gone)?.meta).map_err(|_| gone)?
-        }
-        Query::Read { id, offset } => {
             let entry = library.find(&id).ok_or(gone)?;
-            let count = entry
-                .meta
-                .bytes
-                .checked_sub(offset)
-                .ok_or(gone)?
-                .min(BLOCK as u64);
-            if entry.meta.folder {
-                return Err(gone);
-            }
-            let staged = match &entry.content {
-                Content::Staged(f) => Some(f.clone()),
-                _ => None,
-            };
-            let location = library.location(entry);
+            let item = entry.meta.clone();
+            let source = read::Source::new(entry, library, sharing).ok_or(gone)?;
+            let serial = sharing.interactive() || receiver.slots.available_permits() < 2;
             let link = link.clone();
             drop(peers);
-            let mut bytes = vec![0; count as usize];
-            let file = if let Some((_, root, item)) = location {
-                let file = sharing
-                    .library_provider
-                    .get()
-                    .ok_or(gone)?
-                    .open(root, item)
-                    .await
-                    .map_err(|_| gone)?;
-                Arc::new(Mutex::new(file))
+            let version = if source.stable_identity() {
+                Some(source.version(&item, &secret).await.ok_or(gone)?)
             } else {
-                staged.ok_or(gone)?
+                None
             };
-            let mut file = file.lock().await;
-            file.seek(SeekFrom::Start(offset)).await.map_err(|_| gone)?;
-            file.read_exact(&mut bytes).await.map_err(|_| gone)?;
+            authorized(&receiver, &receiver.token)?;
+            sharing
+                .peers
+                .lock()
+                .await
+                .get(&link)
+                .filter(|p| p.grant == token)
+                .and_then(|p| p.library.find(&id))
+                .ok_or(gone)?;
+            serde_json::to_vec(&Info {
+                item,
+                version,
+                exact: true,
+                serial: serial || version.is_none(),
+            })
+            .map_err(|_| gone)?
+        }
+        Query::Read {
+            id,
+            offset,
+            length,
+            version,
+        } => {
+            let entry = library.find(&id).ok_or(gone)?;
+            let item = entry.meta.clone();
+            let count = read_count(item.bytes, offset, length).ok_or(gone)?;
+            let source = read::Source::new(entry, library, sharing).ok_or(gone)?;
+            let link = link.clone();
+            drop(peers);
+            let bytes = source
+                .read(&item, &secret, version, offset, count)
+                .await
+                .ok_or(gone)?;
             // Recheck after waiting for disk I/O. No more blocks after revocation.
             authorized(&receiver, &receiver.token)?;
             sharing
@@ -435,11 +516,12 @@ pub(crate) async fn serve(
                 .lock()
                 .await
                 .get(&link)
+                .filter(|p| p.grant == token)
                 .and_then(|p| p.library.find(&id))
                 .ok_or(gone)?;
             receiver
                 .traffic
-                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
             bytes
         }
     };
@@ -449,10 +531,50 @@ pub(crate) async fn serve(
 
 impl Sharing {
     async fn query_library(&self, link: &str, request: Query) -> Result<Vec<u8>, String> {
-        let secret = self.screen_key(link).await?;
+        let (secret, mut lifetime) = {
+            let peers = self.peers.lock().await;
+            let peer = peers.get(link).ok_or(CLOSED)?;
+            (peer.key, peer.lifetime.subscribe())
+        };
+        let send = async {
+            // Never retry denial, bad authentication or I/O failure. Each busy
+            // retry uses a new nonce and disables speculative work on this peer.
+            let mut result = self.query_once(link, &secret, &request).await;
+            if !matches!(&result, Err(e) if e == BUSY) {
+                return result;
+            }
+            let transfers = {
+                let mut peers = self.peers.lock().await;
+                let library = &mut peers.get_mut(link).ok_or(CLOSED)?.library;
+                library.busy = Some(Instant::now());
+                library.transfers.clone()
+            };
+            let _retry = transfers.retry.lock().await;
+            for delay in [40, 120] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                result = self.query_once(link, &secret, &request).await;
+                if !matches!(&result, Err(e) if e == BUSY) {
+                    break;
+                }
+            }
+            result
+        };
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => Err(CLOSED.into()),
+            result = send => result,
+        }
+    }
+
+    async fn query_once(
+        &self,
+        link: &str,
+        secret: &[u8; 32],
+        request: &Query,
+    ) -> Result<Vec<u8>, String> {
         let grant = link.rsplit('/').next().ok_or(CLOSED)?;
-        let data = serde_json::to_vec(&request).map_err(|_| FAILED)?;
-        let sealed = seal(key(&secret, grant, false), &[], data).ok_or(FAILED)?;
+        let data = serde_json::to_vec(request).map_err(|_| FAILED)?;
+        let sealed = seal(key(secret, grant, false), &[], data).ok_or(FAILED)?;
         let mut response = self
             .client()?
             .post(format!("{link}/library"))
@@ -465,19 +587,30 @@ impl Sharing {
             200 => (),
             404 | 405 => return Err("对方版本暂不支持相册和文件同步。".into()),
             403 | 410 => return Err(MISSING.into()),
+            429 | 503 => return Err(BUSY.into()),
             _ => return Err(FAILED.into()),
         }
-        let mut bytes = Vec::new();
+        let capacity = response.content_length().unwrap_or(0);
+        if capacity > (BLOCK + 28) as u64 {
+            return Err(FAILED.into());
+        }
+        let mut bytes = Vec::with_capacity(capacity as usize);
         while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
             if bytes.len() + chunk.len() > BLOCK + 28 {
                 return Err(FAILED.into());
             }
             bytes.extend_from_slice(&chunk);
         }
-        if !self.peers.lock().await.contains_key(link) {
+        if self
+            .peers
+            .lock()
+            .await
+            .get(link)
+            .is_none_or(|p| &p.key != secret)
+        {
             return Err(CLOSED.into());
         }
-        open(key(&secret, grant, true), &sealed, bytes).ok_or_else(|| FAILED.into())
+        open(key(secret, grant, true), &sealed, bytes).ok_or_else(|| FAILED.into())
     }
 
     pub async fn remote_library(
@@ -497,44 +630,84 @@ impl Sharing {
         Ok(catalog)
     }
 
-    async fn library_info(&self, link: &str, id: &str) -> Result<Item, String> {
+    async fn library_info(&self, link: &str, id: &str) -> Result<Info, String> {
         if !valid_id(id) {
             return Err(MISSING.into());
         }
         let bytes = self.query_library(link, Query::Info(id.into())).await?;
-        let meta: Item = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
-        if !meta.valid() || meta.id != id || meta.folder {
+        let info: Info = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
+        if !info.item.valid() || info.item.id != id || info.item.folder {
             return Err(FAILED.into());
         }
-        Ok(meta)
+        Ok(info)
+    }
+
+    async fn prefetch_allowed(&self, link: &str) -> bool {
+        if self.interactive() {
+            return false;
+        }
+        let peers = self.peers.lock().await;
+        peers.get(link).is_some_and(|p| {
+            p.missed == 0
+                && p.library
+                    .busy
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        }) && peers.iter().all(|(key, p)| {
+            p.upload.is_none()
+                && Arc::strong_count(&p.library.transfers) <= if key == link { 2 } else { 1 }
+        })
     }
 
     async fn copy_library(
         &self,
         link: &str,
-        item: &Item,
+        info: &Info,
         output: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> Result<(), String> {
-        let mut offset = 0;
-        while offset < item.bytes {
-            let data = self
-                .query_library(
-                    link,
-                    Query::Read {
-                        id: item.id.clone(),
-                        offset,
-                    },
-                )
-                .await?;
-            if data.len() as u64 != (item.bytes - offset).min(BLOCK as u64) {
-                return Err(FAILED.into());
+        use futures_util::{StreamExt, stream::FuturesOrdered};
+        let (transfer, mut lifetime) = {
+            let peers = self.peers.lock().await;
+            let peer = peers.get(link).ok_or(CLOSED)?;
+            (peer.library.transfers.clone(), peer.lifetime.subscribe())
+        };
+        let reads = &transfer.reads;
+        let size = info.item.bytes;
+        // Ordered futures own all pending reads. Cancellation or a failed block
+        // drops both, including the second response if it finished first.
+        let copy = async {
+            let mut pending = FuturesOrdered::new();
+            let (mut offset, mut requested) = (0, 0);
+            let mut parallel = info.version.is_some() && !info.serial;
+            while offset < size {
+                if parallel {
+                    parallel = self.prefetch_allowed(link).await;
+                }
+                let window = if parallel { 2 } else { 1 };
+                while requested < size && pending.len() < window {
+                    let count = read_count(size, requested, None).ok_or(FAILED)?;
+                    let query = info.request(requested, count);
+                    pending.push_back(async move {
+                        let _permit = reads.acquire().await.map_err(|_| CLOSED)?;
+                        self.query_library(link, query).await
+                    });
+                    requested += count as u64;
+                }
+                let data = pending.next().await.ok_or(FAILED)??;
+                if Some(data.len()) != read_count(size, offset, None) {
+                    return Err(FAILED.into());
+                }
+                output.write_all(&data).await.map_err(|_| STORAGE)?;
+                offset += data.len() as u64;
+                self.traffic
+                    .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
-            output.write_all(&data).await.map_err(|_| STORAGE)?;
-            offset += data.len() as u64;
-            self.traffic
-                .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            output.flush().await.map_err(|_| STORAGE.into())
+        };
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => Err(CLOSED.into()),
+            result = copy => result,
         }
-        output.flush().await.map_err(|_| STORAGE.into())
     }
 
     pub async fn library_thumbnail(&self, link: &str, id: &str) -> Result<Vec<u8>, String> {
@@ -552,10 +725,10 @@ impl Sharing {
 
     pub async fn library_preview(&self, link: &str, id: &str) -> Result<Vec<u8>, String> {
         let meta = self.library_info(link, id).await?;
-        if meta.bytes > 20 * 1024 * 1024 {
+        if meta.item.bytes > 20 * 1024 * 1024 {
             return Err("文件超过 20 MiB，请保存后查看。".into());
         }
-        let mut bytes = Vec::with_capacity(meta.bytes as usize);
+        let mut bytes = Vec::with_capacity(meta.item.bytes as usize);
         self.copy_library(link, &meta, &mut bytes).await?;
         Ok(bytes)
     }
@@ -566,8 +739,8 @@ impl Sharing {
         id: &str,
         directory: &FsPath,
     ) -> Result<Record, String> {
-        let item = self.library_info(link, id).await?;
-        if item.bytes > MAX_BYTES {
+        let info = self.library_info(link, id).await?;
+        if info.item.bytes > MAX_BYTES {
             return Err("单个文件不能保存超过 10 GiB。".into());
         }
         tokio::fs::create_dir_all(directory)
@@ -577,7 +750,8 @@ impl Sharing {
         let mut file = File::create(temp.path().join("data"))
             .await
             .map_err(|_| STORAGE)?;
-        self.copy_library(link, &item, &mut file).await?;
+        self.copy_library(link, &info, &mut file).await?;
+        let item = info.item;
         file.sync_all().await.map_err(|_| STORAGE)?;
         drop(file);
         let record = Record {
@@ -609,3 +783,6 @@ impl Item {
             && self.bytes < (1 << 53)
     }
 }
+
+#[cfg(test)]
+mod tests;

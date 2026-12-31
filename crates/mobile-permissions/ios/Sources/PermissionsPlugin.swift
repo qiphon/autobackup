@@ -48,6 +48,21 @@ final class PermissionsPlugin: Plugin {
     @objc func libraryThumbnail(_ invoke: Invoke) { library.thumbnail(invoke) }
     @objc func openLibrary(_ invoke: Invoke) { library.open(invoke) }
     private var castFrame = ""
+    private var castSeq: UInt64 = 0
+    // The ReplayKit callback runs outside the main queue.
+    private let castPressure = NSLock()
+    private var pressure = 0
+    private func readPressure() -> Int {
+        castPressure.lock()
+        defer { castPressure.unlock() }
+        return pressure
+    }
+
+    private func setPressure(_ level: Int) {
+        castPressure.lock()
+        pressure = min(3, max(0, level))
+        castPressure.unlock()
+    }
     private var casting = false
     private var castGeneration = 0
     private let castContext = CIContext()
@@ -64,8 +79,12 @@ final class PermissionsPlugin: Plugin {
             }
             self.castGeneration += 1
             let generation = self.castGeneration
+            self.castFrame = ""
+            self.castSeq = 0
+            self.setPressure(0)
             recorder.isMicrophoneEnabled = false
             var last = 0.0
+            var previous: Data?
             recorder.startCapture(handler: { buffer, kind, error in
                 if error != nil {
                     DispatchQueue.main.async {
@@ -74,18 +93,24 @@ final class PermissionsPlugin: Plugin {
                     return
                 }
                 let now = ProcessInfo.processInfo.systemUptime
-                guard kind == .video, now - last > 0.14,
+                let level = self.readPressure()
+                guard kind == .video, now - last > 0.14 + Double(level) * 0.035,
                       let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
                 last = now
                 let image = CIImage(cvPixelBuffer: pixels)
                 let scale = min(1, CGFloat(edge) / max(image.extent.width, image.extent.height))
                 let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 guard let cg = self.castContext.createCGImage(scaled, from: scaled.extent),
-                      let data = [quality, 0.45, 0.2, 0.09].lazy.compactMap({ level in
+                      let data = [max(0.45, quality - CGFloat(level) * 0.12), 0.45, 0.2, 0.09].lazy.compactMap({ level in
                           UIImage(cgImage: cg).jpegData(compressionQuality: level)
                       }).first(where: { $0.count <= 1_125_000 }) else { return }
+                guard data != previous else { return }
+                previous = data
+                let jpeg = data.base64EncodedString()
                 DispatchQueue.main.async {
-                    if generation == self.castGeneration { self.castFrame = data.base64EncodedString() }
+                    guard generation == self.castGeneration else { return }
+                    self.castSeq += 1
+                    self.castFrame = jpeg
                 }
             }, completionHandler: { error in
                 DispatchQueue.main.async {
@@ -101,9 +126,17 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
+    private struct FrameRequest: Decodable {
+        let after: UInt64
+        let pressure: Int
+    }
     @objc func screenFrame(_ invoke: Invoke) {
+        let request = try? invoke.parseArgs(FrameRequest.self)
+        setPressure(request?.pressure ?? 0)
         DispatchQueue.main.async {
-            invoke.resolve(["jpeg": self.castFrame, "ended": !self.casting || !RPScreenRecorder.shared().isRecording])
+            let ended = !self.casting || !RPScreenRecorder.shared().isRecording
+            let jpeg = request?.after == self.castSeq ? "" : self.castFrame
+            invoke.resolve(["seq": self.castSeq, "jpeg": jpeg, "ended": ended])
         }
     }
 

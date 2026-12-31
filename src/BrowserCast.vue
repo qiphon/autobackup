@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from "vue";
 import { invoke } from "./diagnostics";
+import { frameDelay } from "./castStream";
 defineProps<{ source: string }>();
 const image = ref("");
 const watching = ref(false);
@@ -17,13 +18,18 @@ async function watchCast() {
   const id = ++generation;
   watching.value = true;
   error.value = "";
+  let after = 0;
   async function read() {
+    const start = performance.now();
     try {
-      const jpeg = await invoke<string | null>("browser_cast_frame", { stop: false });
+      const reply = await invoke<[number, string | null] | string | null>("browser_cast_frame",
+        after ? { stop: false, after } : { stop: false });
       if (generation !== id) return;
-      if (!jpeg) return pause();
-      image.value = "data:image/jpeg;base64," + jpeg;
-      timer = setTimeout(read, 90);
+      if (!reply) return pause();
+      const [seq, jpeg] = typeof reply === "string" ? [0, reply] : reply;
+      after = seq;
+      if (jpeg) image.value = "data:image/jpeg;base64," + jpeg;
+      timer = setTimeout(read, frameDelay(start, 90));
     } catch {
       if (generation === id) { pause(); error.value = "无法读取画面，请重试。"; }
     }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
 import { flushPromises } from "@vue/test-utils";
+import castScript from "../crates/lan-transfer/src/cast.js?raw";
 import html from "../crates/lan-transfer/src/room.html?raw";
 import { isPhoto } from "../src/photo";
 
@@ -13,7 +14,7 @@ const response = (size = 3) => ({
 
 async function room(files, download = async () => response()) {
   sessionStorage.clear();
-  document.body.innerHTML = html;
+  document.body.innerHTML = html.replace("/*cast.js*/", castScript);
   const dialog = document.querySelector("dialog");
   if (dialog) {
     dialog.showModal = () => { dialog.open = true; };

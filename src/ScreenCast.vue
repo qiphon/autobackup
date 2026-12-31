@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
+import { captureJpeg, castReader, frameDelay } from "./castStream";
 import { record, reasonFor } from "./operationLog";
 import { ExternalLink, Monitor, ScreenShare, X } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
 type Peer = { name: string; link: string };
-type View = { name: string; image: string; state: string; timer?: ReturnType<typeof setTimeout> };
+type View = { reader: ReturnType<typeof castReader>; name: string; image: string; state: string; timer?: ReturnType<typeof setTimeout> };
 const props = defineProps<{ peers: Peer[]; standalone?: boolean }>();
 const connected = ref<Peer[]>([]);
 const devices = computed(() => props.standalone ? connected.value : props.peers);
@@ -99,35 +100,35 @@ async function refreshViewer() {
 }
 
 function closeView(link: string) {
-  clearTimeout(views.get(link)?.timer);
+  const view = views.get(link);
+  clearTimeout(view?.timer);
+  view?.reader.close();
   views.delete(link);
-}
-
-// Include IPC, encoding and network time in the frame budget. Never queue reads.
-function frameDelay(start: number, count = 1) {
-  const budget = Math.max(67, 33 * count);
-  return Math.max(5, budget - (performance.now() - start));
 }
 
 function watchPeer(peer: Peer) {
   if (views.has(peer.link)) return;
-  const view = reactive<View>({ name: peer.name, image: "", state: "正在连接…" });
+  const view = reactive<View>({ reader: castReader(peer.link), name: peer.name, image: "", state: "正在连接…" });
   views.set(peer.link, view);
   let misses = 0;
   async function read() {
     const started = performance.now();
+    let interval = 0;
     try {
-      const frame = await invoke<string>("screen_read", { link: peer.link });
-      if (!frame) throw "等待对方投屏…";
+      const frame = await view.reader.read(views.size);
+      if (!frame) return;
       misses = 0;
-      view.image = "data:image/jpeg;base64," + frame;
+      interval = frame.interval;
+      view.image = frame.image;
       view.state = "";
     } catch (e) {
-      if (++misses >= 3) view.image = "";
+      if (++misses >= 3) { view.reader.clear(); view.image = ""; }
       view.state = typeof e === "string" ? e : "暂时无法接收画面";
     }
-    if (views.get(peer.link) === view)
-      view.timer = setTimeout(read, misses ? Math.min(1100, 150 * misses) : frameDelay(started, views.size));
+    if (views.get(peer.link) === view) {
+      const budget = Math.max(67, 33 * views.size, interval);
+      view.timer = setTimeout(read, misses ? Math.min(1100, 150 * misses) : frameDelay(started, budget));
+    }
   }
   void read();
 }
@@ -157,7 +158,7 @@ async function start(peer: Peer) {
     const canvas = document.createElement("canvas");
     if (platform.value !== "android" && platform.value !== "ios") {
       if (!navigator.mediaDevices?.getDisplayMedia) throw "当前系统不支持屏幕采集，仍可观看其他设备。";
-      const source = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const source = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 15 } }, audio: false });
       if (id !== generation) { source.getTracks().forEach(track => track.stop()); return; }
       stream = source;
       source.getVideoTracks()[0].onended = () => { if (id === generation) void stop(); };
@@ -167,29 +168,39 @@ async function start(peer: Peer) {
       await video.play();
     }
     if (id !== generation) return;
-    await invoke("screen_start", { link: peer.link, edge: quality.value });
+    const session = await invoke<string>("screen_start", { link: peer.link, edge: quality.value });
     if (id !== generation) return;
     pending.value = false;
     record("screen_capture", "ok", { step:"stream" });
+    let pressure = 0, lastCount = 0, lastEdge = 0, lastPulse = -Infinity;
     async function tick() {
       const started = performance.now();
       if (id !== generation) return;
       try {
-        if (video && video.videoWidth) {
-          const scale = Math.min(1, quality.value / Math.max(video.videoWidth, video.videoHeight));
-          const width = Math.round(video.videoWidth * scale);
-          const height = Math.round(video.videoHeight * scale);
-          if (canvas.width !== width) canvas.width = width;
-          if (canvas.height !== height) canvas.height = height;
-          canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
-          const encode = (q: number) => canvas.toDataURL("image/jpeg", q).split(",")[1];
-          let frame = encode(quality.value === 960 ? 0.65 : quality.value === 1440 ? 0.8 : 0.9);
-          if (frame.length > 1500000) frame = encode(0.45);
-          if (frame.length > 1500000) frame = encode(0.2);
-          if (frame.length > 1500000) frame = encode(0.09);
-          if (frame.length <= 1500000) await invoke("screen_frame", { frame });
+        if (video && video.videoWidth && video.videoHeight) {
+          const count = video.getVideoPlaybackQuality?.().totalVideoFrames ?? 0;
+          let frame: Uint8Array | undefined;
+          if (!count || count !== lastCount || lastEdge !== quality.value) {
+            lastCount = count;
+            lastEdge = quality.value;
+            const edge = Math.round(lastEdge * (1 - pressure * 0.12));
+            const scale = Math.min(1, edge / Math.max(video.videoWidth, video.videoHeight));
+            const width = Math.max(1, Math.round(video.videoWidth * scale));
+            const height = Math.max(1, Math.round(video.videoHeight * scale));
+            if (canvas.width !== width) canvas.width = width;
+            if (canvas.height !== height) canvas.height = height;
+            canvas.getContext("2d")!.drawImage(video, 0, 0, width, height);
+            frame = await captureJpeg(canvas, lastEdge, pressure);
+          }
+          if (id !== generation) return;
+          if (frame || started - lastPulse >= 1000) {
+            lastPulse = started;
+            pressure = await invoke<number>("screen_frame", frame ?? new Uint8Array(), {
+              headers: { "x-cast-id": session },
+            });
+          }
         } else if (!await invoke<boolean>("screen_active")) throw "投屏已结束。";
-        if (id === generation) timer = setTimeout(tick, video ? frameDelay(started) : 1000);
+        if (id === generation) timer = setTimeout(tick, video ? frameDelay(started, 67 + 30 * pressure) : 1000);
       } catch (e) {
         if (id === generation) {
           record("screen_capture", "error", { step:"stream", reason:reasonFor(e) });

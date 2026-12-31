@@ -2,6 +2,7 @@
 import { Clipboard, Copy, Download, Paperclip, Send } from "@lucide/vue";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { androidPicker, androidSender, pickDocuments } from "./androidLan";
+import { readChunk } from "./operationLog";
 import { invoke } from "./diagnostics";
 
 type Message = {
@@ -90,15 +91,6 @@ async function choose() {
   finally { progress.value = ""; }
 }
 
-function encode(chunk: Blob) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1]);
-    reader.onerror = () => reject("无法读取所选文件。");
-    reader.readAsDataURL(chunk);
-  });
-}
-
 async function upload(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = Array.from(input.files ?? []);
@@ -114,11 +106,12 @@ async function upload(event: Event) {
       // Empty files also need a final chunk to publish them.
       let offset = 0;
       do {
-        const chunk = file.slice(offset, offset + chunkSize);
-        const data = await encode(chunk);
-        if (disposed) return;
-        await invoke("lan_web_append", { link, id, offset, data });
-        offset += chunk.size;
+        const data = file.size ? await readChunk(file, offset, chunkSize, "web") : new ArrayBuffer(0);
+        if (disposed || props.link !== link) return;
+        await invoke("lan_web_append", data, {
+          headers: { "x-invitation": link, "x-file-id": id, "x-file-offset": String(offset) },
+        });
+        offset += data.byteLength;
         progress.value = file.name + " · " + Math.round(100 * offset / (file.size || 1)) + "%";
       } while (offset < file.size);
       await refresh();

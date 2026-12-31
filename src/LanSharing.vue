@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { listen } from "@tauri-apps/api/event";
 import LanPhoto from "./LanPhoto.vue";
 import { useSentPhotos } from "./lanPhoto";
 import LanCamera from "./LanCamera.vue";
@@ -24,9 +25,12 @@ type Device = { name: string; ip: string; port: number };
 type Connection = { name: string; link: string };
 type Snapshot = {
   browser_code?: string;
+  browser_revision?: number;
+  browser_delta?: boolean;
+  message_versions?: Record<string, [number, number]>;
   browser_cast?: string;
   browser_entries?: {sender:string; text:string; file?: {id:string; name:string; bytes:number} | null}[];
-  interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
+  interfaces?: { name: string; ip: string }[]; network_changed?: boolean; auto_rebind?: boolean;
   known?: Known[];
   auto_paired?: Device[];
   input_preferences?: InputPreferences;
@@ -210,8 +214,16 @@ function disconnect(connection: Connection) {
 
 async function refresh(mutation = false) {
   const request = ++revision;
-  const fresh = await invoke<Snapshot>("lan_sharing_status");
+  const previousRoom = snapshot.value;
+  const fresh = await invoke<Snapshot>("lan_sharing_status", previousRoom?.browser_revision == null ? undefined : {
+    browserCode: previousRoom.browser_code, after: previousRoom.browser_revision,
+  });
   if (request !== revision || (busy.value && !mutation)) return;
+  if (fresh.browser_delta && previousRoom && previousRoom.browser_code === fresh.browser_code) {
+    fresh.browser_entries = fresh.browser_entries?.length
+      ? [...(previousRoom.browser_entries ?? []), ...fresh.browser_entries].slice(-100)
+      : previousRoom.browser_entries;
+  }
   if (fresh.pin !== snapshot.value?.pin) qrVisible.value = false;
   if (!fresh.interfaces?.some(i => i.ip === localIp.value)) localIp.value = "";
   if (fresh.network_changed || (snapshot.value?.enabled && fresh.address !== snapshot.value.address)) {
@@ -368,18 +380,27 @@ watch(() => props.visible, visible => {
   if (visible && !busy.value) void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
   if (!visible) qrVisible.value = false;
 });
+let stopChat: Promise<() => void> | undefined;
+let polling = false;
+async function pollStatus() {
+  if (busy.value || polling) return;
+  polling = true;
+  try { await refresh(); }
+  catch { if (!busy.value && !problem.value) problem.value = "暂时无法获取设备状态，请检查局域网权限或重新开启共享。"; }
+  finally { polling = false; }
+}
 onMounted(() => {
+  if ("__TAURI_INTERNALS__" in window)
+    stopChat = listen("lan-chat-changed", pollStatus).catch(() => () => {});
   void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
   timer = setInterval(() => {
     // A trusted desktop may reconnect after startup while the app is
     // minimized. Reconcile both new sessions and revoked grants in that case.
     const persistent = snapshot.value?.enabled && snapshot.value.input_preferences !== undefined;
-    if (!busy.value && (!document.hidden || persistent)) void refresh().catch(() => {
-      if (!busy.value && !problem.value) problem.value = "暂时无法获取设备状态，请检查局域网权限或重新开启共享。";
-    });
+    if (!document.hidden || persistent) void pollStatus();
   }, 1800);
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => { clearInterval(timer); void stopChat?.then(stop => stop()); });
 </script>
 
 <template>
@@ -453,7 +474,7 @@ onUnmounted(() => clearInterval(timer));
         </li>
       </ul>
     </FeaturePanel>
-    <p v-if="snapshot?.network_changed" role="alert" class="error">原网络已断开。请关闭共享，选择新网络后重新开启，使用新地址和配对码连接。</p>
+    <p v-if="snapshot?.network_changed" role="alert" class="error">原网络已断开。<template v-if="snapshot.auto_rebind">正在尝试通过已配对设备验证新网络，传输结束后会自动重连。若无法验证，请手动选择网络并重新连接。</template><template v-else>请关闭共享，选择新网络后重新开启，使用新地址和配对码连接。</template></p>
     <template v-else-if="snapshot?.enabled">
       <div class="local-endpoint">
         <strong>本机地址</strong><code>{{ snapshot.address }}</code>
@@ -573,7 +594,7 @@ onUnmounted(() => clearInterval(timer));
                 <LanLibrary v-if="peer" :key="'library-' + peer.link" :link="peer.link" :name="peer.name"
                   :visible="visible && expanded && !settingsOpen && !snapshot.reconnecting?.includes(peer.link)" />
                 <LanChat v-for="connection in snapshot.connections" v-show="peer?.link === connection.link"
-                  :key="connection.link" :link="connection.link" :name="connection.name" :active="peer?.link === connection.link" :visible="visible && expanded"
+                  :key="connection.link" :link="connection.link" :name="connection.name" :stamp="snapshot.message_versions?.[connection.link]" :active="peer?.link === connection.link" :visible="visible && expanded"
                   @unread="markUnread(connection.link, $event)" />
                 <InlineDetails v-if="peer" class="paired" :key="peer.link">
                   <template #title><Clipboard :size="15"/>共享剪贴板文字</template>

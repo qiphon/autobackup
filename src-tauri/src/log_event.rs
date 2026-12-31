@@ -24,14 +24,60 @@ pub(crate) struct Details {
     reason: Option<String>,
     line: Option<u32>,
     column: Option<u32>,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     #[serde(skip)]
     timing: Option<Box<MouseTiming>>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+// One fixed histogram per stage. No event contents, raw timestamps or
+// per-packet allocations. Quantiles use bucket upper bounds in microseconds.
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Default)]
+pub(crate) struct Latency {
+    counts: [u64; 32],
+    total: u64,
+    max_us: u64,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl Latency {
+    const EDGES: [u64; 31] = [
+        100, 250, 500, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000,
+        13000, 14000, 15000, 16000, 18000, 20000, 24000, 28000, 32000, 36000, 40000, 48000, 64000,
+        80000, 100000, 150000,
+    ];
+
+    pub(crate) fn observe(&mut self, elapsed: std::time::Duration) {
+        let us = elapsed.as_nanos().div_ceil(1000) as u64;
+        self.counts[Self::EDGES.partition_point(|&edge| edge < us)] += 1;
+        self.total += 1;
+        self.max_us = self.max_us.max(us);
+    }
+
+    fn quantile_ms(&self, percent: u64) -> f64 {
+        let rank = (self.total * percent).div_ceil(100);
+        let mut sum = 0;
+        for (&edge, count) in Self::EDGES.iter().zip(self.counts) {
+            sum += count;
+            if sum >= rank {
+                return edge.min(self.max_us).div_ceil(10) as f64 / 100.;
+            }
+        }
+        self.max_us.div_ceil(10) as f64 / 100.
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Default)]
 pub(crate) struct MouseTiming {
+    pub native_gap: Latency,
+    pub panel_gap: Latency,
+    pub send_queue: Latency,
+    pub round_trip: Latency,
+    pub receive_queue: Latency,
+    pub injection: Latency,
+    pub failures: u64,
+    pub streaming: bool,
     pub entered_active: Option<bool>,
     pub mouse_tap: Option<bool>,
     pub pinned: Option<bool>,
@@ -60,8 +106,13 @@ pub(crate) struct MouseTiming {
     pub longest: std::time::Duration,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 impl MouseTiming {
+    #[cfg(windows)]
+    pub(crate) fn received(&self) -> bool {
+        self.receive_queue.total > 0
+    }
+
     pub(crate) fn record(self, dir: &Path) {
         let _ = append(
             dir,
@@ -107,9 +158,9 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
     }
     parts.push(status.to_owned());
     if event == "mouse_timing" {
-        #[cfg(not(any(target_os = "macos", test)))]
+        #[cfg(not(any(target_os = "macos", windows, test)))]
         return None;
-        #[cfg(any(target_os = "macos", test))]
+        #[cfg(any(target_os = "macos", windows, test))]
         {
             let s = details.timing.as_ref()?;
             if let Some(active) = s.entered_active {
@@ -145,10 +196,20 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
             if s.qos_failures > 0 {
                 parts.push(format!("交互优先级设置失败 {} 次", s.qos_failures));
             }
-            parts.push(format!(
-                "原生位移 {}，面板位移 {}，回中 {}",
-                s.native, s.panel, s.warps
-            ));
+            if s.receive_queue.total > 0 {
+                parts.push(format!(
+                    "接收 {} 包，执行 {} 包，执行失败或受阻 {} 包",
+                    s.receive_queue.total, s.injection.total, s.failures
+                ));
+            } else {
+                parts.push(format!(
+                    "原生位移 {}，面板位移 {}，回中 {}",
+                    s.native, s.panel, s.warps
+                ));
+                if s.streaming {
+                    parts.push("有序输入流".into());
+                }
+            }
             if let Some(active) = s.mouse_tap {
                 parts.push(
                     if active {
@@ -207,6 +268,23 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
                     s.longest_queue.as_millis(),
                     s.merged_motion
                 ));
+            }
+            for (stage, latency) in [
+                ("原生采集间隔", &s.native_gap),
+                ("面板采集间隔", &s.panel_gap),
+                ("发送排队", &s.send_queue),
+                ("确认往返", &s.round_trip),
+                ("接收排队", &s.receive_queue),
+                ("输入执行", &s.injection),
+            ] {
+                if latency.total > 0 {
+                    parts.push(format!(
+                        "{stage} P50/P95/P99 上限 {:.2}/{:.2}/{:.2} ms",
+                        latency.quantile_ms(50),
+                        latency.quantile_ms(95),
+                        latency.quantile_ms(99)
+                    ));
+                }
             }
             if s.requests > 0 {
                 parts.push(format!(
@@ -379,6 +457,33 @@ impl DownloadTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_reports_only_local_queue_and_injection_histograms() {
+        let mut stats = MouseTiming::default();
+        for i in 1..=100 {
+            stats
+                .receive_queue
+                .observe(std::time::Duration::from_millis(i));
+            stats
+                .injection
+                .observe(std::time::Duration::from_micros(120));
+        }
+        stats.failures = 2;
+        let line = format_entry(
+            "mouse_timing",
+            "stop",
+            &Details {
+                timing: Some(Box::new(stats)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(line.contains("接收 100 包，执行 100 包，执行失败或受阻 2 包"));
+        assert!(line.contains("接收排队 P50/P95/P99 上限 64.00/100.00/100.00 ms"));
+        assert!(line.contains("输入执行 P50/P95/P99 上限 0.12/0.12/0.12 ms"));
+        assert!(!line.contains("原生位移"));
+    }
 
     #[test]
     fn only_native_session_totals_can_reach_the_mouse_timing_log() {

@@ -59,6 +59,11 @@ pub struct Beacon {
 }
 
 impl Beacon {
+    pub async fn shutdown(mut self) {
+        self.worker.abort();
+        let _ = (&mut self.worker).await;
+    }
+
     pub async fn start(interface: &Interface, name: &str, port: u16) -> io::Result<Self> {
         let local = interface.ip;
         let target = (1..=30)

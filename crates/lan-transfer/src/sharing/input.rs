@@ -208,6 +208,9 @@ impl Sharing {
         };
         let body = seal(&key, link, &challenge, events)?;
         let next_challenge = read_challenge(http.put(url).body(body)).await?;
+        if !events.is_empty() {
+            self.note_input();
+        }
         *next = Some((Instant::now(), next_challenge));
         Ok(())
     }
@@ -283,6 +286,9 @@ pub(crate) async fn receive(
             return Err(STALE);
         }
         let events = open(&key, &sharing.issue(&token).link, &grant.challenge, &packet)?;
+        if !events.is_empty() {
+            sharing.note_input();
+        }
         let (ack, done) = oneshot::channel();
         grant
             .inbox

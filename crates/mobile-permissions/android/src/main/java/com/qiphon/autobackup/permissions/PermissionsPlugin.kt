@@ -245,7 +245,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             return
         }
         try {
-            ScreenService.ended = false
+            ScreenService.begin()
             val intent = Intent(host, ScreenService::class.java).putExtra("permission", result.data)
                 .putExtra("edge", screenEdge)
             if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent) else host.startService(intent)
@@ -255,9 +255,12 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     @Command
     fun screenFrame(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val frame = ScreenService.read(args.optInt("pressure", 0))
         invoke.resolve(JSObject().apply {
             put("ended", ScreenService.ended)
-            put("jpeg", ScreenService.latest.orEmpty())
+            put("seq", frame?.seq ?: 0L)
+            if (frame != null && frame.seq != args.optLong("after", 0L)) put("jpeg", frame.jpeg)
         })
     }
 
@@ -265,6 +268,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     fun screenStop(invoke: Invoke) {
         host.runOnUiThread {
             pendingScreen = false
+            ScreenService.end()
             host.stopService(Intent(host, ScreenService::class.java))
             invoke.resolve(JSObject())
         }
@@ -703,7 +707,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
-    fun saveBrowserDownload(invoke: Invoke) = backupWork(invoke) {
+    fun saveBrowserDownload(invoke: Invoke) = lanWork(invoke, export = true) {
         val args = invoke.parseArgs(BackupSaveArgs::class.java)
         val source = File(args.path)
         val location = if (Build.VERSION.SDK_INT >= 29) {
@@ -716,7 +720,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
             try {
                 source.inputStream().use { input ->
-                    checkNotNull(resolver.openOutputStream(uri)).use { output -> input.copyTo(output) }
+                    checkNotNull(resolver.openOutputStream(uri)).use { output -> input.copyTo(output, 64 * 1024) }
                 }
                 check(resolver.update(uri, ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
@@ -913,7 +917,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
-    fun openLibrary(invoke: Invoke) = backupWork(invoke) {
+    fun openLibrary(invoke: Invoke) = lanWork(invoke) {
         val args = invoke.parseArgs(LibraryArgs::class.java)
         if (args.root == "album") check(mediaStatus() in listOf("granted", "limited"))
         val uri = library.source(args.root, args.key)
@@ -939,7 +943,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @ActivityCallback
-    fun lanFilesResult(invoke: Invoke, result: ActivityResult) = backupWork(invoke) {
+    fun lanFilesResult(invoke: Invoke, result: ActivityResult) = lanWork(invoke) {
         val items = JSONArray()
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
@@ -969,11 +973,22 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
-    fun openLanSource(invoke: Invoke) = backupWork(invoke) {
+    fun openLanSource(invoke: Invoke) = lanWork(invoke) {
         val id = invoke.parseArgs(LanDocumentArgs::class.java).id
         val uri = checkNotNull(lanSources[id])
         val file = checkNotNull(host.contentResolver.openFileDescriptor(uri, "r"))
         file.use { invoke.resolve(JSObject().apply { put("fd", file.detachFd()) }) }
+    }
+
+    private fun lanWork(invoke: Invoke, export: Boolean = false, action: () -> Unit) {
+        val accepted = LanIo.submit(export) {
+            try {
+                action()
+            } catch (_: Exception) {
+                invoke.reject("无法读取或保存文件，请检查系统权限及剩余存储空间")
+            }
+        }
+        if (!accepted) invoke.reject("传输任务过多，请稍后重试")
     }
 
     private val backupWorker = Executors.newSingleThreadExecutor()

@@ -110,12 +110,14 @@ pub async fn drive_manage(
         return Err("仅主窗口可管理网盘文件。".into());
     }
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         request.execute(browse_client()?, &tokens.access_token)
     })
     .await
     .map_err(|_| "操作中断，请刷新目录确认结果。")?
-    .map_err(describe)
+    .map_err(describe);
+    super::clear_thumbnails(&app);
+    result
 }
 
 #[tauri::command]

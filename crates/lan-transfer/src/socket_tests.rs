@@ -4,6 +4,8 @@
 use super::*;
 use sharing::Device;
 use std::cell::Cell;
+mod web_performance;
+mod cast_stream;
 
 thread_local! { pub(super) static FIXTURE: Cell<bool> = const { Cell::new(false) }; }
 
@@ -259,11 +261,14 @@ async fn input_requires_independent_consent_and_preserves_order() {
     timeout(Duration::from_secs(3), async {
         tokio::join!(
             async {
+                sender.send_input(link, &[]).await.unwrap();
+                assert!(!sender.interactive() && !receiver.interactive());
                 sender.send_input(link, &first).await.unwrap();
+                assert!(sender.interactive() && receiver.interactive());
                 sender.send_input(link, &last).await.unwrap();
             },
             async {
-                for batch in [&first, &last] {
+                for batch in [&vec![], &first, &last] {
                     let delivery = inbox.recv().await.unwrap();
                     assert_eq!(&delivery.events, batch);
                     delivery.finish(true);
@@ -619,7 +624,9 @@ async fn app_files_are_atomic_downloadable_only_in_the_current_room_and_temporar
     assert!(room.begin_file(&cache, "../bad", 0).await.is_err());
     assert!(room.begin_file(&cache, "big", MAX_BYTES + 1).await.is_err());
     let id = room.begin_file(&cache, "cancel.txt", 1).await.unwrap();
+    assert!(session.transfer_active().await);
     room.finish_file(&id, true).await.unwrap();
+    assert!(!session.transfer_active().await);
     assert!(room.list().await.is_empty());
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     let id = room.begin_file(&cache, "partial.txt", 3).await.unwrap();
@@ -1228,6 +1235,7 @@ async fn library_is_read_only_scoped_to_one_pair_and_revoked_on_disconnect() {
         .await
         .unwrap();
     owner.library_append(&photo, 0, b"pic").await.unwrap();
+    assert!(b.transfer_active().await);
     let before = viewer
         .remote_library(&to_owner, None)
         .await
@@ -1519,4 +1527,228 @@ async fn live_library_restores_only_with_trust_and_streams_revocable_ranges() {
             .photos
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn library_video_reads_short_ranges_once_and_revalidates_cached_data() {
+    use sharing::library::Kind::Photos;
+    use std::sync::atomic::Ordering::SeqCst;
+    let fixture = Fixture::new();
+    let (a, _) = fixture.device(2).await;
+    let (b, target) = fixture.device(3).await;
+    let owner = b.sharing.as_ref().unwrap();
+    let viewer = a.sharing.as_ref().unwrap();
+    viewer.connect(target, owner.pin().await).await.unwrap();
+    let remote = viewer.connections().await[0].link.clone();
+    let local = owner.connections().await[0].link.clone();
+    owner.library_set(&local, Photos, true).await.unwrap();
+    const BLOCK: usize = 1024 * 1024;
+    let data: Vec<_> = (0..BLOCK + 31).map(|i| (i % 239) as u8).collect();
+    let id = owner
+        .library_begin(&local, Photos, &fixture.0, "clip.mp4", data.len() as u64)
+        .await
+        .unwrap();
+    for (i, bytes) in data.chunks(BLOCK).enumerate() {
+        owner
+            .library_append(&id, (i * BLOCK) as u64, bytes)
+            .await
+            .unwrap();
+    }
+    owner.library_finish(&id, false).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let video = viewer.library_video(&remote, &id).await.unwrap();
+    let get = |range: &'static str| client.get(&video.url).header("range", range).send();
+    let read = || b.traffic.load(SeqCst);
+    let baseline = read();
+    assert_eq!(client.head(&video.url).send().await.unwrap().status(), 200);
+    for range in [
+        "bytes=-0",
+        "bytes=7-4",
+        "bytes=0-1,4-5",
+        "bytes=18446744073709551615-",
+    ] {
+        assert_eq!(get(range).await.unwrap().status(), 416);
+    }
+    assert_eq!(read(), baseline);
+    let probe = get("bytes=0-1").await.unwrap();
+    assert_eq!(probe.status(), 206);
+    assert_eq!(&probe.bytes().await.unwrap()[..], &data[..2]);
+    assert_eq!(read() - baseline, 2);
+    let (first, second) = tokio::join!(get("bytes=0-16383"), get("bytes=0-16383"));
+    for res in [first, second] {
+        let res = res.unwrap();
+        assert_eq!(res.status(), 206);
+        assert_eq!(&res.bytes().await.unwrap()[..], &data[..16384]);
+    }
+    assert_eq!(read() - baseline, 16384);
+    let suffix = get("bytes=-5").await.unwrap();
+    assert_eq!(&suffix.bytes().await.unwrap()[..], &data[data.len() - 5..]);
+    assert_eq!(read() - baseline, 16389);
+    drop(video);
+    let fresh = viewer.library_video(&remote, &id).await.unwrap();
+    let before = read();
+    let res = client
+        .get(&fresh.url)
+        .header("range", "bytes=10-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(&res.bytes().await.unwrap()[..], &data[10..]);
+    assert_eq!(read() - before, (data.len() - 10) as u64);
+    owner.library_remove(&local, &id).await.unwrap();
+    if let Ok(res) = client
+        .get(&fresh.url)
+        .header("range", "bytes=-5")
+        .send()
+        .await
+    {
+        assert!(!res.status().is_success() || res.bytes().await.is_err());
+    }
+    assert_eq!(read() - before, (data.len() - 10) as u64);
+}
+
+#[tokio::test]
+async fn library_live_prefetch_is_bounded_revocable_and_rejects_file_replacement() {
+    use futures_util::future::BoxFuture;
+    use sharing::library::{Child, Kind, Listing, Provider, Root};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct Local {
+        path: PathBuf,
+        opens: AtomicUsize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        hold: AtomicBool,
+        entered: Semaphore,
+        release: Semaphore,
+    }
+    impl Provider for Local {
+        fn list(&self, _: Root, _: String, _: u32) -> BoxFuture<'_, Result<Listing, String>> {
+            Box::pin(async move {
+                Ok(Listing {
+                    items: vec![Child {
+                        key: "local".into(),
+                        name: "a.mp4".into(),
+                        bytes: std::fs::metadata(&self.path).unwrap().len(),
+                        video: true,
+                        thumbnail: false,
+                        folder: false,
+                    }],
+                    next: None,
+                })
+            })
+        }
+        fn open(&self, _: Root, _: String) -> BoxFuture<'_, Result<tokio::fs::File, String>> {
+            Box::pin(async move {
+                self.opens.fetch_add(1, SeqCst);
+                tokio::fs::File::open(&self.path)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        }
+        fn metadata(
+            &self,
+            _: Root,
+            _: String,
+        ) -> Option<BoxFuture<'_, Result<std::fs::Metadata, String>>> {
+            Some(Box::pin(async move {
+                let active = self.active.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(active, SeqCst);
+                if self.hold.load(SeqCst) {
+                    self.entered.add_permits(1);
+                    self.release.acquire().await.unwrap().forget();
+                } else {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+                self.active.fetch_sub(1, SeqCst);
+                tokio::fs::metadata(&self.path)
+                    .await
+                    .map_err(|e| e.to_string())
+            }))
+        }
+    }
+    let fixture = Fixture::new();
+    let (a, _) = fixture.device(2).await;
+    let (b, target) = fixture.device(3).await;
+    let owner = b.sharing.as_ref().unwrap();
+    let viewer = a.sharing.as_ref().unwrap();
+    viewer.connect(target, owner.pin().await).await.unwrap();
+    let remote = viewer.connections().await[0].link.clone();
+    let local = owner.connections().await[0].link.clone();
+    let provider = Arc::new(Local {
+        path: fixture.0.join("source"),
+        opens: AtomicUsize::new(0),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        hold: AtomicBool::new(false),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    let data = vec![17; 3 * 1024 * 1024 + 7];
+    std::fs::write(&provider.path, &data).unwrap();
+    owner.set_library_provider(provider.clone());
+    let root = owner
+        .library_add_root(
+            &local,
+            Root {
+                kind: Kind::Files,
+                name: "root".into(),
+                key: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .files
+        .unwrap()
+        .pop()
+        .unwrap();
+    let id = viewer
+        .library_page(&remote, &root.id, 0)
+        .await
+        .unwrap()
+        .items
+        .pop()
+        .unwrap()
+        .id;
+    let saved = fixture.0.join("saved");
+    let record = viewer.library_save(&remote, &id, &saved).await.unwrap();
+    assert_eq!(
+        std::fs::read(saved.join(record.id).join("data")).unwrap(),
+        data
+    );
+    assert_eq!(provider.peak.swap(0, SeqCst), 2);
+    assert_eq!(provider.opens.load(SeqCst), 1);
+    viewer.note_input();
+    assert_eq!(viewer.library_preview(&remote, &id).await.unwrap(), data);
+    assert_eq!(provider.peak.swap(0, SeqCst), 1);
+
+    let video = viewer.library_video(&remote, &id).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = || client.get(&video.url).header("range", "bytes=0-1").send();
+    assert_eq!(&get().await.unwrap().bytes().await.unwrap()[..], &[17, 17]);
+    // Same size, new inode. Neither cached bytes nor an old open descriptor
+    // may be used by a request pinned to the previous version.
+    let replacement = fixture.0.join("replacement");
+    std::fs::write(&replacement, vec![29; data.len()]).unwrap();
+    std::fs::rename(&replacement, &provider.path).unwrap();
+    if let Ok(res) = get().await {
+        assert!(!res.status().is_success() || res.bytes().await.is_err());
+    }
+    assert_eq!(
+        viewer.library_preview(&remote, &id).await.unwrap(),
+        vec![29; data.len()]
+    );
+
+    let cancelled = fixture.0.join("cancelled");
+    provider.hold.store(true, SeqCst);
+    let revoke = async {
+        provider.entered.acquire().await.unwrap().forget(); // Info
+        provider.release.add_permits(1);
+        provider.entered.acquire().await.unwrap().forget(); // first block
+        owner.library_remove(&local, &root.id).await.unwrap();
+        provider.release.add_permits(2);
+    };
+    let (result, ()) = tokio::join!(viewer.library_save(&remote, &id, &cancelled), revoke);
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_dir(cancelled).unwrap().count(), 0);
 }

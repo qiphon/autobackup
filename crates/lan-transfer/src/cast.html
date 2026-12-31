@@ -19,9 +19,10 @@ function encodeCast(canvas,edge){
  }
  throw Error('投屏画面过大');
 }
+/*cast.js*/
 const host='http://__HOST__',key='__KEY__',find=s=>document.querySelector(s);
 const video=find('video'),connect=find('#connect'),share=find('#share'),stop=find('#stop'),note=find('p[role]');
-const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
+const canvas=document.createElement('canvas'),pace={};
 let ready=false,playing=false,relay,stream,timer,watchdog,ended=false;
 function send(jpeg){relay?.postMessage({key,jpeg},host)}
 function finish(message){
@@ -32,16 +33,15 @@ function finish(message){
  send('');
 }
 function timeout(){clearTimeout(watchdog);watchdog=setTimeout(()=>finish('连接中断，请重新下载投屏页。'),9000)}
-function frame(){
+async function frame(){
  if(ended || !stream)return;
- const w=video.videoWidth,h=video.videoHeight;
- if(!w||!h){timer=setTimeout(frame,100);return}
- const edge=Number(document.querySelector('#castQuality').value);
- const scale=Math.min(1,edge/Math.max(w,h));
- const width=Math.round(w*scale),height=Math.round(h*scale);
- if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
- ctx.drawImage(video,0,0,width,height);
- send(encodeCast(canvas,edge));
+ if(!video.videoWidth||!video.videoHeight){timer=setTimeout(frame,100);return}
+ try{
+  const jpeg=await captureCast(pace,video,canvas);
+  if(ended)return;
+  if(jpeg===null)timer=setTimeout(frame,castDelay(pace));
+  else send(jpeg);
+ }catch{finish('画面采集失败')}
 }
 if(!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia){
  share.disabled=connect.disabled=true;note.textContent='请用支持屏幕共享的桌面浏览器打开本地文件。';
@@ -55,7 +55,7 @@ connect.onclick=()=>{
 window.addEventListener('message',e=>{
  if(ended||e.source!==relay||e.origin!==host)return;
  if(e.data==='ready'&&!ready&&!ended){ready=true;clearTimeout(watchdog);if(playing){timeout();frame()}}
- if(e.data==='next'&&stream){timeout();clearTimeout(timer);timer=setTimeout(frame,80);note.textContent='正在投屏 · 仅画面'}
+ if(e.data==='next'&&stream){timeout();clearTimeout(timer);timer=setTimeout(frame,castDelay(pace));note.textContent='正在投屏 · 仅画面'}
  if(e.data==='failed')finish('设备拒绝或连接过期，请重新下载投屏页。');
 });
 share.onclick=async()=>{

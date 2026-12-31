@@ -47,6 +47,20 @@ pub trait Provider: Send + Sync {
     fn thumbnail(&self, _root: Root, _item: String) -> BoxFuture<'_, Result<Vec<u8>, String>> {
         Box::pin(async { Err(MISSING.into()) })
     }
+    /// Some document providers return a fresh temporary file on every open.
+    /// Those files may be read but never cached, prefetched or kept open.
+    fn stable_identity(&self, _root: &Root) -> bool {
+        true
+    }
+    /// Opt in to short-lived descriptor reuse only if this rechecks the
+    /// root boundary, current permissions and stable identity on every read.
+    fn metadata(
+        &self,
+        _root: Root,
+        _item: String,
+    ) -> Option<BoxFuture<'_, Result<std::fs::Metadata, String>>> {
+        None
+    }
     fn open(&self, root: Root, item: String) -> BoxFuture<'_, Result<File, String>>;
 }
 
@@ -98,6 +112,7 @@ impl Library {
             }
         }
         self.pages.0.retain(|p| active.contains(&&p.root));
+        self.handles = Default::default();
         if let Some(id) = id {
             sharing.remember_library(
                 id,

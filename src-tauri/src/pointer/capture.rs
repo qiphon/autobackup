@@ -73,6 +73,10 @@ impl Output {
         })
     }
 
+    pub fn idle(&self) -> bool {
+        self.lock().last.elapsed() >= Duration::from_millis(100)
+    }
+
     // Report the lock with the existing heartbeat, away from the movement path.
     pub fn renew(&self, now: Instant) -> Option<bool> {
         let mut state = self.active()?;
@@ -177,6 +181,24 @@ mod tests {
     fn crossing() -> std::sync::Arc<Output> {
         let route = serde_json::from_str(r#"{"display":[0,0,1920,1080,2],"vertical":false,"forward":true,"x":512,"y":30368,"keyboard":true}"#).unwrap();
         std::sync::Arc::new(Output::new(Stream::new(route).unwrap(), 2., Instant::now()))
+    }
+
+    #[test]
+    fn idle_backoff_ends_immediately_on_panel_or_native_input() {
+        let out = crossing();
+        for native in [false, true] {
+            out.lock().last = Instant::now() - Duration::from_millis(101);
+            assert!(out.idle());
+            assert!(out.panel(0., 0., Events::default()));
+            assert!(out.idle());
+            if native {
+                assert!(out.enable_native());
+                assert!(out.movement([1., 0.]));
+            } else {
+                assert!(out.panel(1., 0., Events::default()));
+            }
+            assert!(!out.idle());
+        }
     }
 
     #[tokio::test]

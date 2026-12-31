@@ -28,7 +28,8 @@ pub(crate) struct Registration {
     sessions: bool,
 }
 
-type Screen = Option<(String, Instant, Bytes)>;
+mod screen;
+pub(crate) use screen::serve as screen;
 
 pub const SERVICE: &str = "_autobackup._tcp.local.";
 pub const CLIPBOARD_LIMIT: usize = 65536;
@@ -157,12 +158,23 @@ struct Peer {
     key: [u8; 32],
     missed: u32,
     input: input::Channel,
-    history: std::collections::VecDeque<Message>,
+    history: crate::history::History<Message>,
+    last_incoming: u64,
+    message_changed: Arc<tokio::sync::Notify>,
     sent: u64,
     received: u64,
 }
 
 type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
+
+struct PairingTrust<'a> {
+    dial: bool,
+    secret: &'a str,
+    resumed: Option<&'a str>,
+}
+
+const CONNECTIONS_FULL: &str = "连接数量已满。";
+const DISCONNECTED: &str = "已断开连接。";
 
 pub mod library;
 mod outgoing;
@@ -170,9 +182,13 @@ pub mod trust;
 
 pub struct Sharing {
     pub(crate) traffic: Arc<std::sync::atomic::AtomicU64>,
+    pub message_changed: Arc<tokio::sync::Notify>,
+    commits: Arc<()>,
+    input_until: std::sync::atomic::AtomicU64,
+    started: Instant,
     library_provider: std::sync::OnceLock<Arc<dyn library::Provider>>,
     trust_file: std::sync::OnceLock<std::path::PathBuf>,
-    paused: Mutex<std::collections::HashSet<String>>,
+    paused: trust::Pauses,
     pub room: crate::room::Room,
     on_pair: std::sync::OnceLock<OnPair>,
     http: std::sync::OnceLock<reqwest::Client>,
@@ -180,9 +196,10 @@ pub struct Sharing {
     request: Mutex<Option<Request>>,
     requests: Mutex<(Instant, u32)>,
     resume_requests: Mutex<(Instant, u32)>,
+    presence_requests: Mutex<(Instant, u32)>,
     own: Connection,
     peers: Mutex<HashMap<String, Peer>>,
-    screen: Mutex<Screen>,
+    screen: screen::Screen,
     pointer: Mutex<Option<Pointer>>,
     clips: Mutex<Option<Pointer>>,
     attempts: Mutex<(Instant, u32)>,
@@ -194,6 +211,20 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Sharing {
+    // A short priority window covers bursts and drag keepalives. An idle
+    // grant must not throttle another device for the remainder of a session.
+    pub fn note_input(&self) {
+        self.input_until.fetch_max(
+            self.started.elapsed().as_millis() as u64 + 750,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.input_until.load(std::sync::atomic::Ordering::Relaxed)
+            > self.started.elapsed().as_millis() as u64
+    }
+
     pub fn browser_address(&self) -> &str {
         self.own.link.trim_start_matches("http://").split('/').next().unwrap_or_default()
     }
@@ -205,6 +236,10 @@ impl Sharing {
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
             traffic: Default::default(),
+            message_changed: Default::default(),
+            commits: Arc::new(()),
+            input_until: Default::default(),
+            started: Instant::now(),
             library_provider: Default::default(),
             trust_file: Default::default(),
             paused: Default::default(),
@@ -215,9 +250,10 @@ impl Sharing {
             request: Mutex::default(),
             requests: Mutex::new((Instant::now(), 0)),
             resume_requests: Mutex::new((Instant::now(), 0)),
+            presence_requests: Mutex::new((Instant::now(), 0)),
             own: Connection { name, link: url },
             peers: Mutex::default(),
-            screen: Mutex::default(),
+            screen: Default::default(),
             pointer: Mutex::default(),
             clips: Mutex::default(),
             attempts: Mutex::new((Instant::now(), 0)),
@@ -316,7 +352,7 @@ impl Sharing {
         grant: String,
         key: [u8; 32],
         sessions: bool,
-        trust_id: Option<String>,
+        trust: Option<PairingTrust<'_>>,
     ) -> Result<(), String> {
         let link = device.link.clone();
         let mut peers = self.peers.lock().await;
@@ -326,8 +362,17 @@ impl Sharing {
                 .keys()
                 .any(|k| k.rsplit_once('/').unwrap().0 == endpoint)
         {
-            return Err("连接数量已满。".into());
+            return Err(CONNECTIONS_FULL.into());
         }
+        // A disconnect can win while registration is in flight. Serialize the
+        // final check and insertion with remove_peer, including across a roam.
+        let paused = self.paused.lock().await;
+        let trust_id = if let Some(trust) = trust {
+            if trust.resumed.is_some_and(|id| paused.contains(id)) {
+                return Err(DISCONNECTED.into());
+            }
+            Some(self.save_trust(&device, trust.dial, trust.secret, trust.resumed)?)
+        } else { None };
         peers.retain(|k, p| k.rsplit_once('/').unwrap().0 != endpoint
             && (trust_id.is_none() || p.trust_id != trust_id));
         peers.insert(
@@ -344,11 +389,14 @@ impl Sharing {
                 missed: 0,
                 input: input::Channel::default(),
                 history: Default::default(),
+                last_incoming: 0,
+                message_changed: self.message_changed.clone(),
                 sent: 0,
                 received: 0,
             },
         );
         let connected = peers[&link].device.clone();
+        drop(paused);
         drop(peers);
         if let Some(handler) = self.on_pair.get() {
             handler(&connected);
@@ -392,9 +440,11 @@ impl Sharing {
     }
 
     async fn remove_peer(&self, link: &str) -> Result<(), String> {
-        let peer = self.peers.lock().await.remove(link).ok_or("设备已断开。")?;
+        let mut peers = self.peers.lock().await;
+        let mut paused = self.paused.lock().await;
+        let peer = peers.remove(link).ok_or("设备已断开。")?;
         if let Some(id) = peer.trust_id {
-            self.paused.lock().await.insert(id);
+            paused.insert(id);
         }
         Ok(())
     }
@@ -553,10 +603,20 @@ impl Sharing {
             .finalize()
             .into_bytes()
             .into();
-        let trust_id = if enroll || resume.is_some() {
-            Some(self.save_trust(&connection, true, &pin, resume.map(|s| s.id()).as_deref())?)
-        } else { None };
-        self.remember(connection, grant, key, paired.sessions, trust_id).await?;
+        let resumed = resume.map(|s| s.id());
+        let trust = (enroll || resumed.is_some()).then_some(PairingTrust {
+            dial: true, secret: &pin, resumed: resumed.as_deref(),
+        });
+        let link = connection.link.clone();
+        if let Err(error) = self.remember(connection, grant, key, paired.sessions, trust).await {
+            // The remote may already have replaced the grant named by the
+            // user's original DELETE. Revoke just the newly issued grant.
+            if error == DISCONNECTED {
+                let _ = client.delete(format!("{link}/session"))
+                    .timeout(Duration::from_secs(2)).send().await;
+            }
+            return Err(error);
+        }
         Ok(enroll)
     }
 
@@ -567,14 +627,6 @@ impl Sharing {
             .get(link)
             .map(|peer| peer.key)
             .ok_or_else(|| "请先配对设备。".into())
-    }
-
-    pub async fn publish_screen(&self, link: String, encrypted: Vec<u8>) {
-        *self.screen.lock().await = Some((link, Instant::now(), encrypted.into()));
-    }
-
-    pub async fn clear_screen(&self) {
-        self.screen.lock().await.take();
     }
 
     pub async fn send_clipboard(&self, link: &str, text: String) -> Result<(), String> {
@@ -783,19 +835,15 @@ pub(crate) async fn register_peer(
         .finalize()
         .into_bytes()
         .into();
-    let trust_id = if enroll || resumed.is_some() {
-        if let Some(id) = resumed && sharing.paused.lock().await.contains(id) {
-            return Err((StatusCode::FORBIDDEN, "已断开连接"));
-        }
-        Some(sharing.save_trust(&device, false, secret, resumed)
-            .map_err(|_| (StatusCode::FORBIDDEN, "无法恢复自动配对"))?)
-    } else { None };
     let was_resume = resumed.is_some();
+    let trust = (enroll || was_resume).then_some(PairingTrust { dial: false, secret, resumed });
+    let result = sharing.remember(device, token.clone(), key, registration.sessions, trust).await;
     pairing.approved.remove(&token);
-    sharing
-        .remember(device, token, key, registration.sessions, trust_id)
-        .await
-        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "连接数量已满"))?;
+    result.map_err(|e| match e.as_str() {
+        CONNECTIONS_FULL => (StatusCode::TOO_MANY_REQUESTS, "连接数量已满"),
+        DISCONNECTED => (StatusCode::FORBIDDEN, "已断开连接"),
+        _ => (StatusCode::FORBIDDEN, "无法恢复自动配对"),
+    })?;
     if !was_resume {
         pairing.pin = random_token()[..12].to_owned();
         pairing.pending = None;
@@ -828,6 +876,8 @@ pub(crate) async fn leave(
 /// whatever permission the same peer may have when the native thread wakes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InputFrame {
+    /// Local monotonic clock. Never sent on the wire.
+    pub admitted_at: Instant,
     pub challenge: String,
     pub body: Bytes,
     pub keyboard: bool,
@@ -836,6 +886,7 @@ pub struct InputFrame {
 }
 
 struct Pointer {
+    stream: Option<tokio::sync::oneshot::Sender<()>>,
     requested_keyboard: Option<Instant>,
     channel: Channel,
     swipes: bool,
@@ -930,6 +981,7 @@ impl Sharing {
     ) -> tokio::sync::mpsc::Receiver<InputFrame> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         *slot.lock().await = Some(Pointer {
+            stream: None,
             requested_keyboard: None,
             channel,
             swipes,
@@ -941,23 +993,8 @@ impl Sharing {
     }
 }
 
-pub(crate) async fn pointer(
-    State(receiver): State<Receiver>,
-    ConnectInfo(source): ConnectInfo<SocketAddr>,
-    Path(token): Path<String>,
-    body: Bytes,
-) -> Result<String, HttpError> {
-    deliver(receiver, source, token, body, Channel::Mouse).await
-}
-
-pub(crate) async fn keyboard(
-    State(receiver): State<Receiver>,
-    ConnectInfo(source): ConnectInfo<SocketAddr>,
-    Path(token): Path<String>,
-    body: Bytes,
-) -> Result<String, HttpError> {
-    deliver(receiver, source, token, body, Channel::Keyboard).await
-}
+pub mod pointer_stream;
+pub(crate) use pointer_stream::{keyboard, pointer};
 
 pub(crate) async fn typing(
     State(receiver): State<Receiver>,
@@ -981,12 +1018,23 @@ pub(crate) async fn clips(
 enum Channel { Mouse, Keyboard, Typing, Clipboard }
 
 async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: Bytes, channel: Channel) -> Result<String, HttpError> {
+    admit(&receiver, source, &token, body, channel, None).await
+}
+
+async fn admit(
+    receiver: &Receiver,
+    source: SocketAddr,
+    token: &str,
+    body: Bytes,
+    channel: Channel,
+    stream: Option<(&str, u64)>,
+) -> Result<String, HttpError> {
     use tokio::sync::mpsc::error::TrySendError;
 
-    crate::authorize_data(&receiver, &token).await?;
+    crate::authorize_data(receiver, token).await?;
     let denied = (StatusCode::FORBIDDEN, "未允许鼠标共享");
     let sharing = receiver.sharing.as_ref().ok_or(denied)?;
-    let link = sharing.granted_link(&token).await?;
+    let link = sharing.granted_link(token).await?;
     let subscription = match channel {
         Channel::Clipboard => &sharing.clips,
         _ => &sharing.pointer,
@@ -1010,25 +1058,27 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
     if body.is_empty() {
         return Ok(session.challenge.clone());
     }
+    if stream.is_some_and(|(id, _)| session.stream.is_none() || id != session.challenge) {
+        return Err(denied);
+    }
     let tx = session.tx.clone();
     let challenge = session.challenge.clone();
     let swipes = session.swipes;
     let permit = match tx.try_reserve() {
         Ok(permit) => permit,
         Err(TrySendError::Full(_)) if matches!(channel, Channel::Mouse | Channel::Keyboard) => {
-            // A trackpad burst can briefly outrun native input injection. Let the
-            // sender's single outstanding request absorb that delay, well inside
-            // its 450 ms deadline. Never block a new grant or skip a challenge.
+            // Backpressure stays within the sender's 450 ms deadline. Never
+            // block a new grant or skip an action while waiting for space.
             drop(slot);
             let permit = tokio::time::timeout(Duration::from_millis(120), tx.reserve())
                 .await
                 .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "接收端输入繁忙"))?
                 .map_err(|_| denied)?;
             slot = subscription.lock().await;
-            if sharing.granted_link(&token).await? != link {
+            if sharing.granted_link(token).await? != link {
                 return Err(denied);
             }
-            authorized(&receiver, &receiver.token)?;
+            authorized(receiver, &receiver.token)?;
             permit
         }
         Err(_) => return Err(denied),
@@ -1036,37 +1086,28 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
     let session = slot.as_mut().filter(|s| {
         s.tx.same_channel(&tx) && !tx.is_closed() && s.challenge == challenge
     }).ok_or(denied)?;
+    authorized(receiver, &receiver.token)?;
+    if matches!(channel, Channel::Mouse | Channel::Keyboard | Channel::Typing) {
+        sharing.note_input();
+    }
     permit.send(InputFrame {
-        challenge,
+        admitted_at: Instant::now(),
+        challenge: match stream {
+            Some((id, seq)) => pointer_stream::challenge(id, channel == Channel::Keyboard, seq),
+            None => challenge,
+        },
         body,
         keyboard: matches!(channel, Channel::Keyboard | Channel::Typing),
         // A blocked request must still have permission when space becomes
         // available and cannot inherit a grant made while it was waiting.
         swipes: swipes && session.swipes,
     });
+    if stream.is_some() {
+        return Ok(String::new());
+    }
+    session.stream.take();
     session.challenge = uuid::Uuid::new_v4().to_string();
     Ok(session.challenge.clone())
-}
-
-pub(crate) async fn screen(
-    State(receiver): State<Receiver>,
-    ConnectInfo(source): ConnectInfo<SocketAddr>,
-    Path(token): Path<String>,
-) -> Result<impl axum::response::IntoResponse, HttpError> {
-    crate::authorize_data(&receiver, &token).await?;
-    let sharing = receiver
-        .sharing
-        .as_ref()
-        .ok_or((StatusCode::NOT_FOUND, "未开启共享"))?;
-    let current = sharing.screen.lock().await;
-    let (target, time, bytes) = current.as_ref().ok_or((StatusCode::NOT_FOUND, "未投屏"))?;
-    if sharing.granted_link(&token).await? != *target
-        || time.elapsed() > Duration::from_secs(3)
-        || !matches!(invite_url(target).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
-    {
-        return Err((StatusCode::NOT_FOUND, "未投屏"));
-    }
-    Ok(([("cache-control", "no-store")], bytes.clone()))
 }
 
 pub(crate) async fn clipboard(
@@ -1115,16 +1156,17 @@ impl Peer {
     }
 
     fn record(&mut self, mine: bool, text: String, file: Option<(u64, String)>) {
-        if self.history.len() >= 100 {
-            self.history.pop_front();
-        }
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let (file_bytes, local_id) = file.unzip();
         let (file_id, sent_id) = if mine { (None, local_id) } else { (local_id, None) };
-        self.history.push_back(Message { mine, text, timestamp, file_id, sent_id, file_bytes });
+        self.history.push(Message { mine, text, timestamp, file_id, sent_id, file_bytes });
+        if !mine {
+            self.last_incoming = self.history.revision;
+            self.message_changed.notify_one();
+        }
     }
 }
 
@@ -1140,12 +1182,22 @@ fn chat_key(secret: &[u8; 32], grant: &str) -> LessSafeKey {
 }
 
 impl Sharing {
+    pub async fn message_versions(&self) -> HashMap<String, (u64, u64)> {
+        self.peers.lock().await.iter()
+            .map(|(link, p)| (link.clone(), (p.history.revision, p.last_incoming)))
+            .collect()
+    }
+
+    pub async fn message_page(&self, link: &str, after: Option<u64>) -> Option<crate::history::Page<Message>> {
+        self.peers.lock().await.get(link).map(|p| p.history.page(after))
+    }
+
     pub async fn messages(&self, link: &str) -> Vec<Message> {
         self.peers
             .lock()
             .await
             .get(link)
-            .map(|p| p.history.iter().cloned().collect())
+            .map(|p| p.history.page(None).items)
             .unwrap_or_default()
     }
 
@@ -1239,7 +1291,7 @@ mod tests {
         sync::{Semaphore, watch},
     };
 
-    async fn input_pair() -> (Receiver, SocketAddr, String, String) {
+    pub(super) async fn input_pair() -> (Receiver, SocketAddr, String, String) {
         let token = random_token();
         let grant = random_token();
         let source = "192.168.1.3:8081".parse().unwrap();
@@ -1413,24 +1465,31 @@ mod tests {
             let mut inbox = sharing.allow_input(link.clone(), channel == Channel::Keyboard).await;
             let send = |body| deliver(receiver.clone(), source, grant.clone(), body, channel);
             let mut expected = std::collections::VecDeque::new();
+            let verify = |frame: InputFrame, (challenge, body)| {
+                assert!(frame.admitted_at <= Instant::now());
+                assert_eq!(frame.challenge, challenge);
+                assert_eq!(frame.body, body);
+                assert_eq!(frame.keyboard, channel == Channel::Keyboard);
+                assert_eq!(frame.swipes, channel == Channel::Keyboard);
+            };
             let mut challenge = send(Bytes::new()).await.unwrap();
             while inbox.capacity() > 0 {
                 let body = Bytes::from(vec![inbox.capacity() as u8]);
-                expected.push_back(InputFrame { challenge, body: body.clone(), keyboard: channel == Channel::Keyboard, swipes: channel == Channel::Keyboard });
+                expected.push_back((challenge, body.clone()));
                 challenge = send(body).await.unwrap();
             }
             // Poll the next request while the queue is full, then make room.
             let body = Bytes::from_static(b"scroll");
             let (reply, ()) = tokio::join!(biased; send(body.clone()), async {
                 assert_eq!(send(Bytes::new()).await.unwrap(), challenge);
-                assert_eq!(inbox.try_recv().unwrap(), expected.pop_front().unwrap());
+                verify(inbox.try_recv().unwrap(), expected.pop_front().unwrap());
             });
             let next = reply.unwrap();
             assert_ne!(next, challenge);
             assert_eq!(send(Bytes::new()).await.unwrap(), next);
-            expected.push_back(InputFrame { challenge, body, keyboard: channel == Channel::Keyboard, swipes: channel == Channel::Keyboard });
+            expected.push_back((challenge, body));
             for packet in expected {
-                assert_eq!(inbox.try_recv().unwrap(), packet);
+                verify(inbox.try_recv().unwrap(), packet);
             }
             assert!(inbox.is_empty());
         }
@@ -1511,12 +1570,7 @@ mod tests {
             .into();
         assert_eq!(sharing.screen_key(&link).await.unwrap(), expected);
         let send = |ip, bytes| {
-            pointer(
-                State(receiver.clone()),
-                ConnectInfo(ip),
-                Path(token.clone()),
-                bytes,
-            )
+            deliver(receiver.clone(), ip, token.clone(), bytes, Channel::Mouse)
         };
         assert!(send(source, Bytes::new()).await.is_err());
         let mut inbox = sharing.allow_pointer(link.clone()).await;
@@ -1531,7 +1585,7 @@ mod tests {
         assert_eq!(inbox.recv().await.unwrap().challenge, challenge);
         drop(inbox);
         assert!(send(source, Bytes::new()).await.is_err());
-        let keys = || keyboard(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::new());
+        let keys = || deliver(receiver.clone(), source, token.clone(), Bytes::new(), Channel::Keyboard);
         let clip = || clips(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::new());
         let _mouse = sharing.allow_pointer(link.clone()).await;
         assert!(keys().await.is_err());
@@ -1563,6 +1617,7 @@ mod tests {
                 State(receiver.clone()),
                 ConnectInfo(ip),
                 Path(token.clone()),
+                Default::default(),
             )
         };
         assert!(read(source).await.is_ok());

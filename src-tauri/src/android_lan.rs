@@ -6,7 +6,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    os::fd::FromRawFd,
     sync::{Arc, LazyLock, Mutex},
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -35,23 +34,10 @@ pub async fn pick_lan_files(window: WebviewWindow, images: bool) -> Result<Value
     .map_err(|_| "无法读取选择的文件，请选择有明确大小的本地文件，每次最多 512 个。".into())
 }
 
-#[derive(Deserialize)]
-struct Descriptor {
-    fd: i32,
-}
-
 async fn open(app: &AppHandle, key: &str) -> Result<File, String> {
-    let source: Descriptor = lan_sharing::native(app, "openLanSource", json!({"id":key}))
+    lan_sharing::open_descriptor(app, "openLanSource", json!({"id":key}))
         .await
-        .map_err(|_| READ_ERROR)?;
-    if source.fd < 0 {
-        return Err(READ_ERROR.into());
-    }
-    // SAFETY: the private plugin's ParcelFileDescriptor.detachFd() transfers
-    // sole ownership. The UI supplies only a random picker ID, never an fd.
-    Ok(File::from_std(unsafe {
-        std::fs::File::from_raw_fd(source.fd)
-    }))
+        .map_err(|_| READ_ERROR.to_owned())
 }
 
 #[tauri::command]

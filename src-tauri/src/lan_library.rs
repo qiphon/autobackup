@@ -192,10 +192,14 @@ pub async fn lan_library_video(
         active.take_if(|v| v.url == url);
         return Ok(None);
     }
-    let sharing = lan_sharing::shared(app).await?;
-    let video = sharing
-        .library_video(&link, &id.ok_or("缺少视频编号。")?)
-        .await?;
+    let id = id.ok_or("缺少视频编号。")?;
+    active.take();
+    let (sharing, mut stopped) = lan_sharing::session_files(app).await?;
+    let shutdown = stopped.clone();
+    let video = tokio::select! {
+        _ = stopped.wait_for(|v| *v) => return Err("共享已关闭。".into()),
+        result = sharing.library_video_until(&link, &id, Some(shutdown)) => result?,
+    };
     let url = video.url.clone();
     *active = Some(video);
     Ok(Some(url))

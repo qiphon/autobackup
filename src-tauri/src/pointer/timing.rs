@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
     Native,
     Panel,
@@ -14,7 +15,7 @@ const FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Default)]
 struct Session {
-    last_motion: Option<Instant>,
+    last_motion: Option<(Instant, Source)>,
     totals: MouseTiming,
 }
 
@@ -42,18 +43,24 @@ impl Timing {
                 Source::Native => totals.native += 1,
                 Source::Panel => totals.panel += 1,
             }
-            if let Some(last) = session.last_motion {
+            if let Some((last, previous)) = session.last_motion {
                 if at <= last {
                     return;
                 }
                 // A pause between bursts is not evidence of a missed frame.
                 let gap = at - last;
                 if gap <= Duration::from_millis(100) {
+                    if previous == kind {
+                        match kind {
+                            Source::Native => totals.native_gap.observe(gap),
+                            Source::Panel => totals.panel_gap.observe(gap),
+                        }
+                    }
                     totals.intervals += 1;
                     totals.slow_intervals += u64::from(gap > FRAME);
                 }
             }
-            session.last_motion = Some(at);
+            session.last_motion = Some((at, kind));
         });
     }
 
@@ -108,6 +115,7 @@ impl Timing {
     pub(super) fn queued(&self, elapsed: Duration, merged_motion: u64) {
         self.update(|session| {
             let totals = &mut session.totals;
+            totals.send_queue.observe(elapsed);
             totals.dequeued += 1;
             totals.slow_queue += u64::from(elapsed > FRAME);
             totals.longest_queue = totals.longest_queue.max(elapsed);
@@ -118,11 +126,16 @@ impl Timing {
     pub(super) fn reply(&self, elapsed: Duration) {
         self.update(|session| {
             let totals = &mut session.totals;
+            totals.round_trip.observe(elapsed);
             totals.requests += 1;
             totals.slow_requests += u64::from(elapsed > FRAME);
             totals.total += elapsed;
             totals.longest = totals.longest.max(elapsed);
         });
+    }
+
+    pub(super) fn streaming(&self) {
+        self.update(|s| s.totals.streaming = true);
     }
 
     pub(super) fn warp(&self) {

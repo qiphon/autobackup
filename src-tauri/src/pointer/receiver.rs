@@ -59,6 +59,7 @@ pub(super) struct Playback {
     windows: bool,
     pub(super) allow_swipes: bool,
     pub(super) notice: Option<SwipeStatus>,
+    pub(super) blocked: bool,
     held: u8,
     position: Option<(u16, u16)>,
     gesture: gesture::Playback,
@@ -140,6 +141,7 @@ impl Playback {
         keyboard: bool,
     ) -> InputResult<()> {
         self.notice = None;
+        self.blocked = true;
         if packet.stroke.is_some() && !keyboard {
             return Err(InputError::InvalidInput("keyboard not authorized"));
         }
@@ -177,7 +179,10 @@ impl Playback {
                 self.interrupt(mouse);
                 Ok(())
             }
-            result => result,
+            result => {
+                self.blocked = false;
+                result
+            }
         }
     }
 
@@ -333,6 +338,7 @@ mod tests {
             receive(&mut state, &mut mouse, dock(End, 1, 0.)),
             Some(Blocked)
         );
+        assert!(state.blocked);
         assert_eq!(mouse.actions, [SpaceRight, Overview, SpaceLeft]);
     }
 
