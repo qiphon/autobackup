@@ -192,3 +192,12 @@ it("identifies an edge handshake failure on macOS without logging peer details o
     expect(JSON.stringify(logs())).not.toMatch(/private|192\.168/);
   } finally { view.unmount(); }
 });
+
+it("网盘操作只记录动作类型，不记录文件名或路径", async () => {
+  for (const action of ["copy", "move", "rename", "mkdir"]) {
+    await invoke("drive_manage", {request:{action, name:"private.txt", destination:"/private", newName:"private"}});
+  }
+  expect(logs().filter(entry => entry.state === "ok").map(entry => entry.details.step))
+    .toEqual(["copy", "driveMove", "rename", "mkdir"]);
+  expect(JSON.stringify(logs())).not.toContain("private");
+});

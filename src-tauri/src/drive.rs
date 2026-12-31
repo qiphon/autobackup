@@ -1,3 +1,5 @@
+pub mod manage;
+
 use crate::baidu_auth::AuthSession;
 use baidu_netdisk::{
     BaiduClient, DriveItem, DriveSource, Error, Playback, Quality, Thumbnail, Tokens,
@@ -147,28 +149,6 @@ pub async fn drive_text(
     .map_err(|_| "文本读取中断")?
     .map(tauri::ipc::Response::new)
     .map_err(|_| "无法读取文本，请刷新目录或下载原文件。".to_owned())
-}
-
-#[tauri::command]
-pub async fn drive_delete(
-    app: AppHandle,
-    auth: State<'_, AuthSession>,
-    directory: String,
-    id: String,
-    name: String,
-    folder: bool,
-) -> Result<(), String> {
-    let id = id.parse::<u64>().map_err(|_| "文件编号无效")?;
-    let (tokens, _) = auth.config_backup_credentials(&app).await?;
-    tauri::async_runtime::spawn_blocking(move || {
-        BaiduClient::new()?.delete_drive_item(&tokens.access_token, &directory, id, &name, folder)
-    })
-    .await
-    .map_err(|_| "删除任务中断，请刷新目录确认结果。")?
-    .map_err(|e| match e {
-        Error::InvalidInput(_) => "文件或文件夹已变化，或路径无效，请刷新目录后再试。".to_owned(),
-        _ => format!("未能确认删除结果，请刷新目录并检查网盘文件管理权限（{e}）。"),
-    })
 }
 
 #[tauri::command]

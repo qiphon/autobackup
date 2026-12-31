@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reasonFor } from "./operationLog";
-import { HardDrive, Folder, Image, Film, Music, File, FileText, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
+import { HardDrive, Folder, Image, Film, Music, File, FileText, ArrowLeft, RefreshCw, Download, Trash2, Ellipsis, FolderPlus } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { Channel } from "@tauri-apps/api/core";
 import { invoke, record, convertFileSrc } from "./diagnostics";
@@ -11,12 +11,13 @@ import { preference, previewKind, rendition, savePreference } from "./drivePrevi
 import { acquireThumbnail } from "./driveThumbnail";
 import { decodeText } from "./driveText";
 import DriveText from "./DriveText.vue";
+import DriveManager from "./DriveManager.vue";
+import { child, parent, readPage, type Entry, type DriveChange } from "./driveFiles";
 import PhotoPreview from "./PhotoPreview.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
-type Entry = { id: string; name: string; folder: boolean; size: number };
 const props = defineProps<{ gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
 const emit = defineEmits<{ dismiss: [] }>();
 function dismiss() {
@@ -30,40 +31,39 @@ const more = ref(false);
 const loading = ref(false);
 const message = ref("");
 const saving = ref("");
-const removal = ref<Entry>();
-const confirmBox = ref<HTMLDialogElement>();
-const deleting = ref(false);
+const manager = ref<InstanceType<typeof DriveManager>>();
+type Action = "menu" | "delete" | "mkdir" | "rename";
+const operation = ref<{ initial: Action; file?: Entry }>();
+const destination = ref("");
 
-async function askDelete(file: Entry) {
-  if (saving.value || loading.value || removal.value) return;
-  removal.value = file;
-  await nextTick();
-  confirmBox.value?.showModal();
+function manage(initial: Action, file?: Entry) {
+  if (saving.value || loading.value || operation.value || props.gallery) return;
+  operation.value = { initial, file };
 }
 
-function cancelDelete() {
-  if (deleting.value) return;
-  confirmBox.value?.close();
-  removal.value = undefined;
+function cancelManagement(refresh: boolean) {
+  operation.value = undefined;
+  if (refresh) void load(directory.value);
 }
 
-async function confirmDelete() {
-  const file = removal.value;
-  if (!file || deleting.value) return;
-  deleting.value = true;
-  try {
-    await invoke("drive_delete", { directory: directory.value, id: file.id, name: file.name, folder: !!file.folder });
-    if (disposed) return;
-    items.value = items.value.filter(item => item.id !== file.id);
+async function changed(event: DriveChange) {
+  operation.value = undefined;
+  const { action } = event;
+  // Keep confirmed changes visible even if the subsequent directory read fails.
+  if (action === "delete" || action === "move") {
+    items.value = items.value.filter(item => item.id !== event.file.id);
     offset = Math.max(0, offset - 1);
-    await load(directory.value);
-    message.value = "已删除 " + file.name + (message.value ? "。刷新失败，请重新加载目录。" : "");
-  } catch (error) {
-    message.value = String(error);
-  } finally {
-    deleting.value = false;
-    cancelDelete();
+  } else if (action === "rename") {
+    event.file.name = event.newName;
   }
+  await load(directory.value);
+  if (disposed) return;
+  const notice = { mkdir: "已新建文件夹", rename: "已重命名", copy: "已复制", move: "已移动", delete: "已删除" };
+  const name = action === "mkdir" ? event.name : action === "copy" || action === "rename" ? event.newName : event.file.name;
+  if ((action === "copy" || action === "move") && event.destination !== directory.value) {
+    destination.value = event.destination;
+  }
+  message.value = notice[action] + " " + name + (message.value ? "。刷新失败，请重新加载目录。" : "");
 }
 const cache = ref<{ done: number; total: number }>();
 const preview = ref<Stream & { file: Entry; text?: ReturnType<typeof decodeText> }>();
@@ -154,18 +154,18 @@ async function load(path: string, append = false) {
   loading.value = true;
   message.value = "";
   try {
-    const start = append ? offset : 0;
-    const page = await invoke<{items: Entry[]; more: boolean}>("drive_list", { directory: path, offset: start });
-    const merged = append ? items.value.concat(page.items) : page.items;
-    items.value = [...new Map(merged.map(file => [file.id, file])).values()];
+    destination.value = "";
+    const page = await readPage(path, append ? { items: items.value, offset, more: more.value } : undefined);
+    items.value = page.items;
     directory.value = path;
-    offset = start + 100;
+    offset = page.offset;
     more.value = page.more;
   } catch (error) { message.value = String(error); }
   finally { loading.value = false; }
 }
 async function download(file: Entry) {
   if (saving.value) return;
+  destination.value = "";
   saving.value = file.name;
   message.value = "";
   try { message.value = await invoke<string>("drive_download", { id: file.id, directory: directory.value }); }
@@ -382,7 +382,7 @@ async function playHls(current: number) {
 
 async function open(file: Entry, options: { retry?: boolean; automatic?: boolean; original?: boolean } = {}) {
   const { retry, automatic, original } = options;
-  if (file.folder) return load((directory.value === "/" ? "" : directory.value) + "/" + file.name);
+  if (file.folder) return load(child(directory.value, file.name));
   if (kind(file) === "file") return;
   close();
   const current = attempt;
@@ -469,10 +469,10 @@ async function open(file: Entry, options: { retry?: boolean; automatic?: boolean
   }
 }
 function back() {
-  if (removal.value) { cancelDelete(); return true; }
+  if (operation.value) { manager.value?.cancel(); return true; }
   if (currentFile.value) dismiss();
   else if (directory.value !== "/") {
-    if (!loading.value) void load(directory.value.slice(0, directory.value.lastIndexOf("/")) || "/");
+    if (!loading.value) void load(parent(directory.value));
   } else return false;
   return true;
 }
@@ -501,9 +501,13 @@ onUnmounted(() => { disposed = true; close(); });
           <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
             @click="back"><ArrowLeft :size="18"/></button>
           <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
+          <button aria-label="新建文件夹" title="新建文件夹" :disabled="loading || !!saving" @click="manage('mkdir')">
+            <FolderPlus :size="18" aria-hidden="true" /><span class="create-label">新建文件夹</span>
+          </button>
           <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
         </header>
         <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+        <button v-if="destination" class="open-destination" @click="load(destination)"><Folder :size="16"/>打开目标文件夹</button>
         <div v-if="photos.length || hasVideo" class="quality-settings">
           <DriveQuality v-if="hasVideo" video :mode="videoMode" @change="changeQuality(true, $event)" />
           <DriveQuality v-if="photos.length" :video="false" :mode="photoMode" @change="changeQuality(false, $event)" />
@@ -511,7 +515,8 @@ onUnmounted(() => { disposed = true; close(); });
         <button v-if="photos.length" class="secondary gallery" :disabled="loading" @click="open(photos[0])">
           <Image :size="17" aria-hidden="true" />浏览图片 · {{ photos.length }} 张{{ more ? "（已加载）" : "" }}
         </button>
-        <article v-for="file in items" :key="file.id">
+        <article v-for="file in items" :key="file.id" @contextmenu.prevent="manage('menu', file)"
+          @keydown.f2.prevent="manage('rename', file)">
           <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
             <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
             <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, text: FileText, file: File}[kind(file)]" :size="23"/>
@@ -520,8 +525,10 @@ onUnmounted(() => { disposed = true; close(); });
           </button>
           <button v-if="!file.folder" class="file-action" :disabled="!!saving"
             :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
-          <button class="file-action remove" :disabled="loading || !!saving || deleting"
-            :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
+          <button class="file-action" :disabled="loading || !!saving" aria-haspopup="dialog"
+            :aria-label="'更多操作 ' + file.name" title="更多操作" @click="manage('menu', file)"><Ellipsis :size="18" aria-hidden="true"/></button>
+          <button class="file-action remove" :disabled="loading || !!saving"
+            :aria-label="'删除 ' + file.name" title="删除" @click="manage('delete', file)"><Trash2 :size="14" aria-hidden="true"/></button>
         </article>
         <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
       </div>
@@ -580,16 +587,8 @@ onUnmounted(() => { disposed = true; close(); });
         <button :disabled="!!saving" @click="download(currentFile); if (!gallery) close()">下载原文件</button>
       </footer>
     </div>
-    <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
-      <strong id="remove-title">删除百度网盘{{ removal.folder ? "文件夹" : "文件" }}？</strong>
-      <p>{{ directory === "/" ? "" : directory }}/{{ removal.name }}</p>
-      <p v-if="removal.folder">将同时删除此文件夹内的所有文件和子文件夹。本地文件会保留。</p>
-      <p v-else>仅删除网盘中的文件，本地文件会保留。</p>
-      <footer>
-        <button autofocus :disabled="deleting" @click="cancelDelete">取消</button>
-        <button class="remove" :disabled="deleting" @click="confirmDelete">{{ deleting ? "正在删除…" : removal.folder ? "确认删除文件夹" : "确认删除" }}</button>
-      </footer>
-    </dialog>
+    <DriveManager v-if="operation" ref="manager" v-bind="operation" :directory="directory" :listing="{ items, more, offset }"
+      @cancel="cancelManagement" @changed="changed" @failed="operation = undefined; message = $event" />
   </section>
 </template>
 
@@ -597,9 +596,12 @@ onUnmounted(() => { disposed = true; close(); });
 .quality-settings { display:flex; align-items:center; gap:8px 18px; flex-wrap:wrap; }
 .listing { display: flex; flex-direction: column; gap: 10px; }
 .remove { color: var(--destructive); background: var(--danger-muted); }
-dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
-dialog::backdrop { background: #0008; }
-dialog footer button { margin-left: 0; }
+.open-destination { align-self: flex-start; }
+@media (max-width: 520px) {
+  .create-label, .file-action.remove { display: none; }
+  .listing header { gap: 6px; }
+  .listing header button { width: 42px; padding: 0; }
+}
 .entry-info { flex: 1 1 0%; width: 0; min-width: 0; overflow: hidden; }
 .entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }

@@ -193,7 +193,8 @@ pub fn run() {
             drive::drive_list,
             drive::drive_thumbnail,
             drive::drive_text,
-            drive::drive_delete,
+            drive::manage::drive_delete,
+            drive::manage::drive_manage,
             drive::drive_download,
             drive::drive_preview,
             #[cfg(target_os = "android")]

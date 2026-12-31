@@ -1,17 +1,19 @@
-//! Backup destinations are relative to the Netdisk application's /apps namespace.
+//! Directory creation for both the drive browser and app-scoped backups.
 use crate::{BaiduClient, Error, endpoint, netdisk_response};
 
 const FILE_API: &str = "/rest/2.0/xpan/file";
 
+pub(crate) fn valid_new_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.trim() == name
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
+}
+
 pub fn backup_directory(folder: &str) -> Result<String, Error> {
     let folder = folder.trim();
-    if folder.split('/').any(|part| {
-        matches!(part, "" | "." | "..")
-            || part.trim() != part
-            || part
-                .chars()
-                .any(|c| c.is_control() || r#"\:*?"<>|"#.contains(c))
-    }) {
+    if !folder.split('/').all(valid_new_name) {
         return Err(Error::InvalidInput("backup directory"));
     }
     Ok(format!("/apps/{folder}"))
@@ -78,28 +80,36 @@ impl BaiduClient {
             current = parent;
         }
         for path in missing.into_iter().rev() {
-            let result = netdisk_response(
-                self.http
-                    .post(endpoint(&self.netdisk, FILE_API)?)
-                    .query(&[("method", "create"), ("access_token", token)])
-                    .form(&[
-                        ("path", path),
-                        ("size", "0"),
-                        ("isdir", "1"),
-                        ("rtype", "0"),
-                        ("block_list", "[]"),
-                    ]),
-                "mkdir",
-            );
-            match result {
-                Ok(value) if value["path"] == path && value["isdir"] == 1 => {}
-                Ok(_) => return Err(Error::Protocol("created directory")),
+            match self.mkdir(token, path) {
+                Ok(()) => {}
                 // A concurrent upload may have created it since the lookup.
                 Err(Error::Api {
                     code: -8 | 31061, ..
                 }) if self.directory_exists(token, path)? => {}
                 Err(e) => return Err(e),
             }
+        }
+        Ok(())
+    }
+
+    // rtype=0 rejects conflicts. Only backup provisioning treats a
+    // concurrently created directory as success after verifying its type.
+    pub(crate) fn mkdir(&self, token: &str, path: &str) -> Result<(), Error> {
+        let value = netdisk_response(
+            self.http
+                .post(endpoint(&self.netdisk, FILE_API)?)
+                .query(&[("method", "create"), ("access_token", token)])
+                .form(&[
+                    ("path", path),
+                    ("size", "0"),
+                    ("isdir", "1"),
+                    ("rtype", "0"),
+                    ("block_list", "[]"),
+                ]),
+            "mkdir",
+        )?;
+        if value["path"] != path || value["isdir"] != 1 {
+            return Err(Error::Protocol("created directory"));
         }
         Ok(())
     }

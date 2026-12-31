@@ -3,7 +3,7 @@ mod directory;
 pub use directory::backup_directory;
 mod download;
 pub use download::{
-    DriveItem, DriveSource, Thumbnail,
+    DriveAction, DriveItem, DriveSource, Thumbnail,
     playback::{Playback, Quality},
 };
 pub mod loopback;

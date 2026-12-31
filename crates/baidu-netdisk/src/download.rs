@@ -1,3 +1,5 @@
+mod manage;
+pub use manage::DriveAction;
 pub mod playback;
 use crate::{BaiduClient, Error, decode, endpoint, netdisk_response, send};
 use serde::Deserialize;
@@ -149,78 +151,6 @@ impl BaiduClient {
             })
             .collect();
         Ok((items, has_more))
-    }
-
-    pub fn delete_drive_file(
-        &self,
-        token: &str,
-        directory: &str,
-        id: u64,
-        name: &str,
-    ) -> Result<(), Error> {
-        self.delete_drive_item(token, directory, id, name, false)
-    }
-
-    pub fn delete_drive_item(
-        &self,
-        token: &str,
-        directory: &str,
-        id: u64,
-        name: &str,
-        folder: bool,
-    ) -> Result<(), Error> {
-        validate_directory(directory)?;
-        let path = format!("{}/{}", directory.trim_end_matches('/'), name);
-        if id == 0
-            || !within_directory(&path, directory)
-            || name.contains('\\')
-            || name.chars().any(char::is_control)
-        {
-            return Err(Error::InvalidInput("file"));
-        }
-        // Baidu deletes by path. Recheck the selected ID before issuing the POST.
-        let metadata: FileList<Entry> = decode(
-            netdisk_response(
-                self.http
-                    .get(endpoint(&self.netdisk, "/rest/2.0/xpan/multimedia")?)
-                    .query(&[
-                        ("method", "filemetas"),
-                        ("access_token", token),
-                        ("fsids", &format!("[{id}]")),
-                    ]),
-                "filemetas",
-            )?,
-            "filemetas",
-        )?;
-        if !matches!(metadata.list.as_slice(), [f] if f.fs_id == id && f.isdir == u8::from(folder) && f.path == path)
-        {
-            return Err(Error::InvalidInput("file changed"));
-        }
-        let files = serde_json::json!([path]).to_string();
-        let response = netdisk_response(
-            self.http
-                .post(endpoint(&self.netdisk, "/rest/2.0/xpan/file")?)
-                .query(&[
-                    ("method", "filemanager"),
-                    ("opera", "delete"),
-                    ("access_token", token),
-                ])
-                .form(&[("async", "0"), ("filelist", files.as_str())]),
-            "delete",
-        )?;
-        if response["errno"].as_i64() != Some(0)
-            || response["info"].as_array().map(Vec::len) != Some(1)
-        {
-            return Err(Error::Protocol("delete"));
-        }
-        match response["info"][0]["errno"].as_i64() {
-            Some(0) => Ok(()),
-            Some(code) => Err(Error::Api {
-                operation: "delete",
-                code,
-            }),
-            None => Err(Error::Protocol("delete")),
-        }
     }
 
     pub fn thumbnail(&self, token: &str, directory: &str, id: u64) -> Result<Vec<u8>, Error> {
@@ -484,6 +414,7 @@ impl BaiduClient {
 fn validate_directory(directory: &str) -> Result<(), Error> {
     if directory != "/"
         && (!directory.starts_with('/')
+            || directory.contains('\\')
             || directory[1..]
                 .split('/')
                 .any(|part| matches!(part, "" | "." | "..") || part.chars().any(char::is_control)))

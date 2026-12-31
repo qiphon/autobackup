@@ -1,4 +1,4 @@
-use baidu_netdisk::{BaiduClient, Error, OAuthApp};
+use baidu_netdisk::{BaiduClient, DriveAction, Error, OAuthApp};
 use mockito::{Matcher, Server};
 use std::io::Cursor;
 use url::Url;
@@ -1033,5 +1033,218 @@ fn config_prepares_the_exact_folder_and_reuses_it_on_subsequent_saves() {
     }
     for request in requests {
         request.assert();
+    }
+}
+
+const DRIVE_ID: u64 = 9_007_199_254_740_993;
+
+fn drive_metadata(server: &mut Server, id: u64, path: &str, folder: bool) -> mockito::Mock {
+    let item = serde_json::json!({"fs_id": id, "path": path, "size": 0, "isdir": u8::from(folder)});
+    server
+        .mock("GET", "/rest/2.0/xpan/multimedia")
+        .match_query(form(&[
+            ("method", "filemetas"),
+            ("access_token", TOKEN),
+            ("fsids", "[9007199254740993]"),
+        ]))
+        .with_body(serde_json::json!({"errno": 0, "list": [item]}).to_string())
+        .create()
+}
+
+fn copy_to<'a>(destination: &'a str, new_name: &'a str) -> DriveAction<'a> {
+    DriveAction::Copy {
+        destination,
+        new_name,
+    }
+}
+
+#[test]
+fn filemanager_uses_sync_non_overwriting_operations_and_exact_remote_names() {
+    let mut server = Server::new();
+    let client = client(&server);
+    let name = "原件 + #1";
+    let path = "/照片/原件 + #1";
+    let new_name = "副本 & 说明";
+    let sibling = "/照片/原件 + #12";
+    for (action, operation, folder, item) in [
+        (
+            copy_to("/照片", new_name),
+            "copy",
+            false,
+            serde_json::json!({"path": path, "dest": "/照片", "newname": new_name}),
+        ),
+        (
+            copy_to(sibling, name),
+            "copy",
+            true,
+            serde_json::json!({"path": path, "dest": sibling, "newname": name}),
+        ),
+        (
+            DriveAction::Move { destination: "/" },
+            "move",
+            true,
+            serde_json::json!({"path": path, "dest": "/", "newname": name}),
+        ),
+        (
+            DriveAction::Rename { new_name },
+            "rename",
+            true,
+            serde_json::json!({"path": path, "newname": new_name}),
+        ),
+    ] {
+        let meta = drive_metadata(&mut server, DRIVE_ID, path, folder);
+        let request = server
+            .mock("POST", "/rest/2.0/xpan/file")
+            .match_query(form(&[
+                ("method", "filemanager"),
+                ("opera", operation),
+                ("access_token", TOKEN),
+            ]))
+            .match_body(form(&[
+                ("async", "0"),
+                ("filelist", &serde_json::json!([item]).to_string()),
+                ("ondup", "fail"),
+            ]))
+            .with_body(r#"{"errno":0,"info":[{"errno":0}]}"#)
+            .create();
+        client
+            .manage_drive_item(TOKEN, "/照片", DRIVE_ID, name, folder, action)
+            .unwrap();
+        meta.assert();
+        request.assert();
+        meta.remove();
+        request.remove();
+    }
+}
+
+#[test]
+fn management_rejects_invalid_names_unsafe_destinations_and_noops_locally() {
+    let server = Server::new();
+    let client = client(&server);
+    let reject = |action| {
+        let result = client.manage_drive_item(TOKEN, "/", DRIVE_ID, "资料", true, action);
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{action:?}");
+    };
+    for new_name in [
+        "", ".", "..", "/test", "a/b", r"a\b", "a?", " a", "b ", "x\ny",
+    ] {
+        assert!(matches!(
+            client.create_drive_folder(TOKEN, "/", new_name),
+            Err(Error::InvalidInput("file name"))
+        ));
+        reject(DriveAction::Rename { new_name });
+        reject(copy_to("/外", new_name));
+    }
+    for destination in [
+        "",
+        "relative",
+        "//a",
+        "/a/",
+        "/a/../b",
+        r"/a\b",
+        "/资料",
+        "/资料/子目录",
+    ] {
+        reject(DriveAction::Move { destination });
+        reject(copy_to(destination, "新资料"));
+    }
+    reject(DriveAction::Move { destination: "/" });
+    reject(copy_to("/", "资料"));
+    reject(DriveAction::Rename { new_name: "资料" });
+}
+
+#[test]
+fn filemanager_never_mutates_a_moved_or_replaced_item() {
+    let mut server = Server::new();
+    let client = client(&server);
+    let no_write = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(Matcher::Any)
+        .expect(0)
+        .create();
+    let destination = "/归档";
+    for (id, path, folder, action) in [
+        (
+            DRIVE_ID + 1,
+            "/资料",
+            true,
+            DriveAction::Move { destination },
+        ),
+        (DRIVE_ID, "/移走/资料", true, copy_to(destination, "资料")),
+        (
+            DRIVE_ID,
+            "/资料",
+            false,
+            DriveAction::Rename { new_name: "其它" },
+        ),
+    ] {
+        let meta = drive_metadata(&mut server, id, path, folder);
+        assert!(matches!(
+            client.manage_drive_item(TOKEN, "/", DRIVE_ID, "资料", true, action),
+            Err(Error::InvalidInput("file changed"))
+        ));
+        meta.assert();
+        meta.remove();
+    }
+    no_write.assert();
+}
+
+#[test]
+fn filemanager_requires_one_confirmed_item_and_propagates_conflicts() {
+    let mut server = Server::new();
+    let client = client(&server);
+    let action = DriveAction::Rename { new_name: "b" };
+    for (response, code) in [
+        (r#"{"errno":31061}"#, Some(31061)),
+        (r#"{"errno":0,"info":[{"errno":-8}]}"#, Some(-8)),
+        (r#"{"errno":0,"taskid":12}"#, None),
+        (r#"{"errno":0,"info":[{}]}"#, None),
+        (r#"{"errno":0,"info":[{"errno":0},{"errno":0}]}"#, None),
+    ] {
+        let meta = drive_metadata(&mut server, DRIVE_ID, "/a", false);
+        let request = server
+            .mock("POST", "/rest/2.0/xpan/file")
+            .match_query(Matcher::Any)
+            .with_body(response)
+            .create();
+        let error = client
+            .manage_drive_item(TOKEN, "/", DRIVE_ID, "a", false, action)
+            .unwrap_err();
+        match code {
+            Some(expected) => assert!(
+                matches!(error, Error::Api { operation:"rename", code } if code == expected)
+            ),
+            None => assert!(matches!(error, Error::Protocol("rename"))),
+        }
+        meta.assert();
+        request.assert();
+        meta.remove();
+        request.remove();
+    }
+}
+
+#[test]
+fn manual_directory_creation_only_accepts_the_exact_new_folder() {
+    let mut server = Server::new();
+    let client = client(&server);
+    let request = mkdir(
+        &mut server,
+        "/相册 & 备份",
+        r#"{"errno":0,"isdir":1,"path":"/相册 & 备份"}"#,
+    );
+    client
+        .create_drive_folder(TOKEN, "/", "相册 & 备份")
+        .unwrap();
+    request.assert();
+    request.remove();
+    for response in [
+        r#"{"errno":-8}"#,
+        r#"{"errno":0,"isdir":0,"path":"/相册/新建"}"#,
+        r#"{"errno":0,"isdir":1,"path":"/相册/新建(1)"}"#,
+    ] {
+        let request = mkdir(&mut server, "/相册/新建", response);
+        assert!(client.create_drive_folder(TOKEN, "/相册", "新建").is_err());
+        request.assert();
+        request.remove();
     }
 }
