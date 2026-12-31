@@ -32,9 +32,13 @@ foreach ($case in "normal", "switch", "none", "admin", "admin-only", "admin-from
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib windows_admin::tests
 ```
 
-Windows 构建也使用安装包相同的 x86 Unicode 模板执行上述 7 种组合。自动测试将 Shell 操作从 `runas` 换为 `open`，检查管理员启动只收到 `--require-admin`，且不会再调用普通启动。
+Windows CI 使用与安装包相同的 x86 Unicode 模板，检查三种启动方式互斥、切换选择和独立创建桌面快捷方式。测试副本只接受一次 `--setup-admin` 启动。已具备管理员权限的 Windows 构建机还会单独运行新编译的应用，验证启动程序在确认子进程已提权后退出，且只留下一个带 `--require-admin` 的应用进程。
 
-在启用 UAC 的 Windows 上，从普通权限的旧版应用发起升级。在安装完成页选择管理员启动，分别验证同意和取消授权。同意后应只打开一个窗口。检查应用设置中的「Windows 管理员权限」与任务管理器「详细信息」中 autobackup.exe 的「已提升」列，两处都应显示已提权。取消授权时保留安装并提示原因，不打开普通窗口。再次从桌面快捷方式启动应使用普通权限。
+在启用 UAC 的 Windows 上进行以下手工验证。
+
+1. 从普通权限的旧版应用发起升级。分别用 Release、Actions 通道，覆盖原安装目录后再测试安装到另一个目录。安装程序启动后旧进程应退出。安装程序无法启动时，旧应用应保留并可重试。
+2. 选择「以管理员身份运行 AutoBackup」，确认其余两个选项未选中。点击「完成」并同意系统授权，确认安装器不会等待应用退出。应只打开一个窗口，设置中的「Windows 管理员权限」和任务管理器中该进程的「已提升」列都应显示已提权。
+3. 重新安装并选择管理员运行，取消 UAC。应提示启动未完成，不打开普通权限窗口。桌面快捷方式仍按普通权限启动。
 
 ## Windows 管理员程序与跨屏
 

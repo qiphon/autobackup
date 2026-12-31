@@ -592,7 +592,16 @@ pub async fn install_update(
             app.exit(0);
             Ok("已安装新版，正在重启 AutoBackup。".into())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            // Leave setup interactive and release the old executable only after setup starts.
+            std::process::Command::new(path)
+                .spawn()
+                .map_err(|_| "无法启动 Windows 安装程序，AutoBackup 将继续运行。")?;
+            app.exit(0);
+            Ok("已启动 Windows 安装程序。".into())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             use tauri_plugin_opener::OpenerExt;
             #[cfg(target_os = "linux")]

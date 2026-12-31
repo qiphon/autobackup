@@ -2,7 +2,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HWND, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, HWND, WAIT_TIMEOUT},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
     UI::{
@@ -18,13 +18,17 @@ use windows_sys::Win32::{
 use windows_sys::w;
 
 pub fn is_admin() -> bool {
+    // Always check the application process, even on a WebView command thread.
+    unsafe { process_elevation(GetCurrentProcess()) == Some(true) }
+}
+
+fn process_elevation(process: HANDLE) -> Option<bool> {
     let mut token = null_mut();
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0;
-    // Query this process, even when called from a webview command thread.
     unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
         }
         let ok = GetTokenInformation(
             token,
@@ -34,18 +38,24 @@ pub fn is_admin() -> bool {
             &mut size,
         );
         CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
+        (ok != 0 && size as usize == size_of::<TOKEN_ELEVATION>())
+            .then_some(elevation.TokenIsElevated != 0)
     }
 }
 
-// The installer requests elevation once. The runas child can only verify it,
-// never request it again or fall back to a regular application window.
+// Setup waits for a short-lived launcher. Even if the installer itself was
+// elevated, the launcher must never become the long-lived application.
+// The runas child checks its own token and cannot request elevation again.
 fn startup(
     arg: Option<&str>,
     elevated: bool,
     request: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<bool, &'static str> {
     match arg {
+        Some("--setup-admin") => {
+            request()?;
+            Ok(false)
+        }
         Some("--run-as-admin") if !elevated => {
             request()?;
             Ok(false)
@@ -57,9 +67,12 @@ fn startup(
 
 pub fn start_app() -> bool {
     let arg = std::env::args_os().nth(1);
-    let result = startup(arg.as_ref().and_then(|s| s.to_str()), is_admin(), || {
-        launch_elevated(null_mut())
-    });
+    let arg = arg.as_deref().and_then(|s| s.to_str());
+    let result = startup(arg, is_admin(), || launch_elevated(null_mut()));
+    if arg == Some("--setup-admin") {
+        // Report failure to the finish page, which owns the error dialog.
+        std::process::exit(if matches!(result, Ok(false)) { 0 } else { 1 });
+    }
     match result {
         Ok(start) => start,
         Err(error) => {
@@ -128,10 +141,17 @@ fn launch_elevated(owner: HWND) -> Result<(), &'static str> {
         if process.is_null() {
             return Err("无法确认管理员进程。");
         }
+        // ShellExecuteExW success alone says nothing about the privilege of
+        // the new process. Check the exact handle returned by runas, never
+        // a process found by image name or a previously opened window.
         let running = WaitForSingleObject(process, 500) == WAIT_TIMEOUT;
+        let elevated = process_elevation(process);
         CloseHandle(process);
         if !running {
             return Err("管理员进程未正常启动。");
+        }
+        if elevated != Some(true) {
+            return Err("未能确认新进程的管理员权限。请在应用设置中检查运行权限。");
         }
     }
     Ok(())
@@ -140,6 +160,25 @@ fn launch_elevated(owner: HWND) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::startup;
+
+    #[test]
+    fn setup_waits_only_for_a_verified_child_even_when_setup_is_elevated() {
+        for elevated in [false, true] {
+            let mut requested = false;
+            let opened = startup(Some("--setup-admin"), elevated, || {
+                requested = true;
+                Ok(())
+            });
+            assert!(requested);
+            assert_eq!(opened, Ok(false));
+            for error in ["cancelled", "not elevated", "exited"] {
+                assert_eq!(
+                    startup(Some("--setup-admin"), elevated, || Err(error)),
+                    Err(error)
+                );
+            }
+        }
+    }
 
     #[test]
     fn normal_and_already_elevated_launches_do_not_prompt() {

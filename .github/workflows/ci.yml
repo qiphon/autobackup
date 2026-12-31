@@ -246,6 +246,31 @@ jobs:
             $result = Start-Process -FilePath $testExe -ArgumentList $case -Wait -PassThru
             if ($result.ExitCode) { throw "Launch test $case failed ($($result.ExitCode))" }
           }
+          # The fixture checks the page. Also run the freshly built executable
+          # on elevated Windows runners, where runas needs no interactive UAC.
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "Admin launch $([guid]::NewGuid())")
+            $exe = Join-Path $folder.FullName 'autobackup.exe'
+            Copy-Item "src-tauri\target\$env:TAURI_BUILD_TARGET\release\autobackup.exe" $exe
+            try {
+              # -Wait would also wait for the GUI. Only the launcher must exit.
+              $launcher = Start-Process -FilePath $exe -ArgumentList '--setup-admin' -PassThru
+              if (!$launcher.WaitForExit(20000) -or $launcher.ExitCode -ne 0) {
+                throw "Setup launcher did not confirm the elevated process"
+              }
+              $children = @(Get-CimInstance Win32_Process -Filter "Name='autobackup.exe'" |
+                Where-Object { $_.ExecutablePath -eq $exe })
+              if ($children.Count -ne 1 -or $children[0].CommandLine -notmatch ' --require-admin$') {
+                throw "Expected exactly one administrator instance of AutoBackup"
+              }
+            } finally {
+              Get-Process -Name autobackup -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+            }
+          } else {
+            Write-Warning "An interactive UAC session is needed for the live administrator launch test."
+          }
       - name: Package and check macOS in-app update
         if: runner.os == 'macOS'
         shell: bash

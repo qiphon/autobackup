@@ -7,8 +7,6 @@ RequestExecutionLevel user
 OutFile "${OUTPUT}"
 !include MUI2.nsh
 !include FileFunc.nsh
-; Use the same shell dispatch without asking the test machine for UAC.
-!define AUTOBACKUP_ADMIN_VERB "open"
 !include "..\src-tauri\nsis\installer-hooks.nsh"
 !define PRODUCTNAME "AutoBackup"
 !define MAINBINARYNAME "autobackup"
@@ -22,6 +20,9 @@ Var actions
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "Create desktop shortcut"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcut
 !insertmacro NSIS_HOOK_PREFINISHPAGE
+!ifdef MUI_FINISHPAGE_RUN
+  !error "MUI must not have a second path to launch a normal instance"
+!endif
 !define ShowOptions "${MUI_PAGE_CUSTOMFUNCTION_SHOW}"
 !define /redef MUI_PAGE_CUSTOMFUNCTION_SHOW VerifyLaunchOptions
 !insertmacro MUI_PAGE_FINISH
@@ -32,9 +33,11 @@ Function .onInit
   ${GetParameters} $scenario
   ${If} $EXEFILE == "${MAINBINARYNAME}.exe"
     ; Record what actually reached the installed process, without invoking UAC.
-    FileOpen $0 "$EXEDIR\args.txt" w
+    FileOpen $0 "$EXEDIR\args.txt" a
+    FileSeek $0 0 END
     FileWrite $0 "args=$scenario"
     FileClose $0
+    SetErrorLevel 0
     Quit
   ${EndIf}
 FunctionEnd
@@ -47,11 +50,12 @@ Function CreateOrUpdateDesktopShortcut
   StrCpy $actions "$actions|shortcut"
 FunctionEnd
 
-!macro CheckOptions normal admin shortcut
-  ${NSD_GetState} $mui.FinishPage.Run $0
+!macro CheckOptions normal admin skip shortcut
+  ${NSD_GetState} $RunNormal $0
   ${NSD_GetState} $RunAsAdmin $1
+  ${NSD_GetState} $SkipLaunch $3
   ${NSD_GetState} $mui.FinishPage.ShowReadme $2
-  ${If} "$0$1$2" != "${normal}${admin}${shortcut}"
+  ${If} "$0$1$3$2" != "${normal}${admin}${skip}${shortcut}"
     SetErrorLevel ${__LINE__}
     Quit
   ${EndIf}
@@ -59,28 +63,28 @@ FunctionEnd
 
 Function VerifyLaunchOptions
   Call ${ShowOptions}
-  !insertmacro CheckOptions 1 0 1
+  !insertmacro CheckOptions 1 0 0 1
   ${If} $scenario != "normal"
     ${If} $scenario == "admin-from-off"
-      SendMessage $mui.FinishPage.Run ${BM_CLICK} 0 0
-      !insertmacro CheckOptions 0 0 1
+      SendMessage $SkipLaunch ${BM_CLICK} 0 0
+      !insertmacro CheckOptions 0 0 1 1
     ${EndIf}
     SendMessage $RunAsAdmin ${BM_CLICK} 0 0
-    !insertmacro CheckOptions 1 1 1
+    !insertmacro CheckOptions 0 1 0 1
     ${If} $scenario == "switch"
-      SendMessage $RunAsAdmin ${BM_CLICK} 0 0
-      !insertmacro CheckOptions 1 0 1
+      SendMessage $RunNormal ${BM_CLICK} 0 0
+      !insertmacro CheckOptions 1 0 0 1
     ${ElseIf} $scenario == "none"
     ${OrIf} $scenario == "nothing"
-      SendMessage $mui.FinishPage.Run ${BM_CLICK} 0 0
-      !insertmacro CheckOptions 0 0 1
+      SendMessage $SkipLaunch ${BM_CLICK} 0 0
+      !insertmacro CheckOptions 0 0 1 1
       ${If} $scenario == "nothing"
         SendMessage $mui.FinishPage.ShowReadme ${BM_CLICK} 0 0
-        !insertmacro CheckOptions 0 0 0
+        !insertmacro CheckOptions 0 0 1 0
       ${EndIf}
     ${ElseIf} $scenario == "admin-only"
       SendMessage $mui.FinishPage.ShowReadme ${BM_CLICK} 0 0
-      !insertmacro CheckOptions 1 1 0
+      !insertmacro CheckOptions 0 1 0 0
     ${EndIf}
   ${EndIf}
   GetDlgItem $0 $HWNDPARENT 1
@@ -106,17 +110,11 @@ Function .onInstSuccess
     Sleep 500
     IfFileExists "$INSTDIR\args.txt" failed passed
   verifyAdmin:
-    StrCpy $1 100
-    ${Do}
-      Sleep 50
-      ${If} ${FileExists} "$INSTDIR\args.txt"
-        FileOpen $0 "$INSTDIR\args.txt" r
-        FileRead $0 $2
-        FileClose $0
-        StrCmp $2 "args=--require-admin" passed
-      ${EndIf}
-      IntOp $1 $1 - 1
-    ${LoopUntil} $1 == 0
+    ; ExecWait must finish the short launcher, never wait for the UI process.
+    FileOpen $0 "$INSTDIR\args.txt" r
+    FileRead $0 $2
+    FileClose $0
+    StrCmp $2 "args=--setup-admin" passed failed
   failed:
     SetErrorLevel 2
     Return

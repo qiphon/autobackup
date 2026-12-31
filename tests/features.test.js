@@ -322,6 +322,23 @@ it.each([true, false])("只有确认升级才下载，确认 %s", async confirm 
   } else expect(invoke).toHaveBeenCalledTimes(1);
 });
 
+it("Windows 升级前提醒保存工作，安装程序启动失败后仍可重试", async () => {
+  responses.check_update = { tag: "v1", size: 1048576, build: "101", name: "autobackup-windows-x64.exe" };
+  const failure = "无法启动 Windows 安装程序，AutoBackup 将继续运行。";
+  responses.install_update = () => { throw failure; };
+  const view = await render(Update);
+  expect(view.text()).toContain("请先保存工作并等待传输完成");
+  expect(view.text()).toContain("关闭当前 AutoBackup");
+  expect(view.get("button.primary").attributes("aria-describedby")).toBe("windows-upgrade-hint");
+  expect(invoke.mock.calls).toEqual([["check_update"]]);
+  await click(view, "下载并升级");
+  expect(view.get('[role="status"]').text()).toBe(failure);
+  expect(view.find("progress").exists()).toBe(false);
+  responses.install_update = "已启动 Windows 安装程序。";
+  await click(view, "下载并升级");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "install_update")).toHaveLength(2);
+});
+
 it("配置上传失败后可修改目录重试", async () => {
   responses.baidu_auth_status = connected;
   responses.backup_configuration = () => { throw "目录错误"; };
@@ -2033,7 +2050,7 @@ it("Android 默认 Release，切换 Actions 后重新检查并记住选项", asy
 it.each([
   ["macOS", "autobackup-macos-universal.app.zip", "升级并重启"],
   ["Windows", "autobackup-windows-x64.exe", "下载并升级"]
-])("%s 切换 Actions 后保留平台安装方式", async (_, name, button) => {
+])("%s 切换 Actions 后保留平台安装方式", async (platform, name, button) => {
   responses.update_info = {version:"1", supported:true, canReset:false, actionsChannel:true};
   responses.check_update = args => args?.actions ? {tag:"Actions #56",build:"56",size:1024,name} : null;
   const view = mount(Update, {props:{expanded:true}});
@@ -2043,6 +2060,7 @@ it.each([
   await select.setValue("actions");
   await flushPromises();
   expect(view.text()).toContain("Actions #56");
+  expect(view.text().includes("关闭当前 AutoBackup")).toBe(platform === "Windows");
   expect(localStorage.getItem("autobackup.update-channel")).toBe("actions");
   await click(view, button);
   expect(invoke).toHaveBeenCalledWith("install_update",{build:"56"});

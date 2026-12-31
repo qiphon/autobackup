@@ -1,57 +1,64 @@
-﻿; Tauri configures Run and Create desktop shortcut before this hook.
+﻿; Use one launch choice on the interactive finish page. Keep Tauri's native
+; shortcut checkbox, but remove its independent "Run as user" action.
 !macro NSIS_HOOK_PREFINISHPAGE
+  !undef MUI_FINISHPAGE_RUN
+  !undef MUI_FINISHPAGE_RUN_FUNCTION
   !insertmacro MUI_FINISHPAGE_INTERFACE
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW AutoBackupShowLaunchOptions
-  !define /redef MUI_FINISHPAGE_RUN_FUNCTION AutoBackupLaunch
-  !define /ifndef AUTOBACKUP_ADMIN_VERB "runas"
+  !define MUI_PAGE_CUSTOMFUNCTION_LEAVE AutoBackupLaunch
 
+  Var RunNormal
   Var RunAsAdmin
+  Var SkipLaunch
+  LangString runNormally 1033 "Run ${PRODUCTNAME} normally"
+  LangString runNormally 2052 "以普通权限运行 ${PRODUCTNAME}"
   LangString runElevated 1033 "Run ${PRODUCTNAME} as administrator"
   LangString runElevated 2052 "以管理员身份运行 ${PRODUCTNAME}"
-  LangString elevationFailed 1033 "${PRODUCTNAME} is installed. Administrator launch was cancelled or failed."
-  LangString elevationFailed 2052 "${PRODUCTNAME} 已安装。管理员启动已取消或失败。"
+  LangString dontRun 1033 "Do not run ${PRODUCTNAME} now"
+  LangString dontRun 2052 "暂不运行 ${PRODUCTNAME}"
+  LangString elevationFailed 1033 "${PRODUCTNAME} is installed. Administrator launch was cancelled or could not be verified. Check Windows permissions and try again."
+  LangString elevationFailed 2052 "${PRODUCTNAME} 已安装。管理员启动已取消或未能确认权限。请检查 Windows 授权后重试。"
 
   Function AutoBackupShowLaunchOptions
     ${If} ${RebootFlag}
       Return
     ${EndIf}
-    ; Leave both native MUI controls and their handles intact. Elevation
-    ; modifies the single Run action, including on a reinstall.
-    ${NSD_CreateCheckbox} 120u 130u 195u 10u "$(runElevated)"
+    ${NSD_CreateFirstRadioButton} 120u 110u 195u 12u "$(runNormally)"
+    Pop $RunNormal
+    ${NSD_CreateAdditionalRadioButton} 120u 130u 195u 12u "$(runElevated)"
     Pop $RunAsAdmin
-    ${If} $RunAsAdmin == "error"
-      Return
-    ${EndIf}
+    ${NSD_CreateAdditionalRadioButton} 120u 150u 195u 12u "$(dontRun)"
+    Pop $SkipLaunch
+    SetCtlColors $RunNormal "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
     SetCtlColors $RunAsAdmin "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
-    ${NSD_OnClick} $mui.FinishPage.Run AutoBackupSelectLaunch
-    ${NSD_OnClick} $RunAsAdmin AutoBackupSelectLaunch
-  FunctionEnd
-
-  Function AutoBackupSelectLaunch
-    Pop $0
-    ${NSD_GetState} $0 $1
-    ${If} $0 == $RunAsAdmin
-    ${AndIf} $1 == ${BST_CHECKED}
-      ${NSD_Check} $mui.FinishPage.Run
-    ${ElseIf} $0 == $mui.FinishPage.Run
-    ${AndIf} $1 == ${BST_UNCHECKED}
-      ${NSD_Uncheck} $RunAsAdmin
-    ${EndIf}
+    SetCtlColors $SkipLaunch "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+    ${NSD_Check} $RunNormal
   FunctionEnd
 
   Function AutoBackupLaunch
-    ; MUI calls exactly one launch function. Never invoke Tauri's RunAsUser
-    ; on the administrator path, including when the user declines UAC.
+    ${If} ${RebootFlag}
+      Return
+    ${EndIf}
+    ${NSD_GetState} $SkipLaunch $0
+    ${If} $0 == ${BST_CHECKED}
+      Return
+    ${EndIf}
     ${NSD_GetState} $RunAsAdmin $0
     ${If} $0 == ${BST_CHECKED}
+      ; The launcher requests UAC, checks the new process token and exits.
+      ; Never wait for the GUI or fall back to RunMainBinary on failure.
       SetOutPath "$INSTDIR"
       ClearErrors
-      ExecShell "${AUTOBACKUP_ADMIN_VERB}" "$INSTDIR\${MAINBINARYNAME}.exe" "--require-admin" SW_SHOWNORMAL
+      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --setup-admin' $0
       ${If} ${Errors}
-        MessageBox MB_OK|MB_ICONINFORMATION "$(elevationFailed)"
+      ${OrIf} $0 != 0
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(elevationFailed)"
         ClearErrors
       ${EndIf}
-    ${Else}
+      Return
+    ${EndIf}
+    ${NSD_GetState} $RunNormal $0
+    ${If} $0 == ${BST_CHECKED}
       Call RunMainBinary
     ${EndIf}
   FunctionEnd
