@@ -1,4 +1,4 @@
-// AppKit samples the background input panel independently of WKWebView and HTTP.
+// Native mouse input and AppKit share a single ordered packet stream.
 // Only normalized, authorized packets enter the existing encrypted transport.
 use super::{
     Packet,
@@ -218,7 +218,8 @@ pub struct Route {
 
 #[derive(Default)]
 pub(super) struct Events {
-    pub changes: Vec<u8>,
+    // Apply transitions here so switching input sources preserves held buttons.
+    pub changes: Vec<(u8, bool)>,
     pub wheel: f64,
     pub horizontal: f64,
     pub precise: bool,
@@ -256,7 +257,7 @@ pub(super) struct Stream {
     overshoot: f64,
     returning: bool,
     buttons: u8,
-    changes: VecDeque<u8>,
+    changes: VecDeque<(u8, bool)>,
     strokes: VecDeque<Stroke>,
     gestures: VecDeque<Gesture>,
     wheel: f64,
@@ -280,6 +281,10 @@ impl Stream {
             wheel: 0.,
             horizontal: 0.,
         })
+    }
+
+    pub fn drag_due(&self, elapsed: Duration) -> bool {
+        self.buttons != 0 && elapsed >= Duration::from_millis(200)
     }
 
     // Match mouseEdge.ts on mixed-scale displays, including negative origins.
@@ -358,6 +363,7 @@ impl Stream {
                     .map(|lines| (lines * 40.).round().clamp(-320., 320.) as i16)
             })
             .filter(|delta| *delta != [0, 0]);
+        let drag_due = self.drag_due(elapsed);
         let route = &mut self.route;
         let [_, _, w, h, scale] = route.display;
         let (axis, span, delta) = if route.vertical {
@@ -391,7 +397,7 @@ impl Stream {
             && pixels.is_none()
             && wheel == 0
             && horizontal == 0
-            && (self.buttons == 0 || elapsed < Duration::from_millis(200))
+            && !drag_due
         {
             return Ok(None);
         }
@@ -400,8 +406,12 @@ impl Stream {
         let stroke = if self.returning {
             self.buttons = 0;
             None
-        } else if let Some(buttons) = self.changes.pop_front() {
-            self.buttons = buttons;
+        } else if let Some((bit, down)) = self.changes.pop_front() {
+            if down {
+                self.buttons |= bit;
+            } else {
+                self.buttons &= !bit;
+            }
             None
         } else {
             self.strokes.pop_front()
@@ -518,7 +528,7 @@ mod tests {
         let feed = Feed::default();
         let mut stream = Stream::new(route()).unwrap();
         let mut events = Events::default();
-        events.changes.push(1);
+        events.changes.push((1, true));
         let motion = |x, y| super::super::motion::quartz_delta([x, y], 2.).unwrap();
         let mut last = Instant::now();
         let [dx, dy] = motion(12., 3.);
@@ -577,7 +587,7 @@ mod tests {
                 wheel: 0.025,
                 horizontal: -0.05,
                 precise: true,
-                changes: if i == 64 { vec![1] } else { vec![] },
+                changes: if i == 64 { vec![(1, true)] } else { vec![] },
                 ..Default::default()
             };
             let packet = state.update(0., 0., events, PERIOD).unwrap().unwrap();
@@ -746,9 +756,9 @@ mod tests {
         for i in 0..130 {
             let mut events = Events::default();
             match i {
-                0 => events.changes.push(1),
+                0 => events.changes.push((1, true)),
                 30 => events.strokes.push(stroke()),
-                129 => events.changes.push(0),
+                129 => events.changes.push((1, false)),
                 n if n % 2 == 0 => events.gesture(Gesture::SmartZoom),
                 _ => events.wheel = 1.,
             }
@@ -771,11 +781,11 @@ mod tests {
         for events in [
             Events::default(),
             Events {
-                changes: vec![1],
+                changes: vec![(1, true)],
                 ..Default::default()
             },
             Events {
-                changes: vec![0],
+                changes: vec![(1, false)],
                 ..Default::default()
             },
             Events {
@@ -835,7 +845,7 @@ mod tests {
                 0.,
                 0.,
                 Events {
-                    changes: vec![1],
+                    changes: vec![(1, true)],
                     ..Default::default()
                 },
                 PERIOD,
@@ -856,7 +866,7 @@ mod tests {
     fn minimized_panel_preserves_click_order_and_normalized_return_point() {
         let mut state = Stream::new(route()).unwrap();
         let events = Events {
-            changes: vec![1, 0],
+            changes: vec![(1, true), (1, false)],
             wheel: 1.5,
             horizontal: -1.,
             strokes: vec![stroke()],
@@ -924,7 +934,7 @@ mod tests {
             );
         }
         let e = Events {
-            changes: vec![1; 33],
+            changes: vec![(1, true); 33],
             ..Default::default()
         };
         assert!(state.update(0., 0., e, Duration::ZERO).is_err());
@@ -947,7 +957,7 @@ mod tests {
         })
         .unwrap();
         let events = Events {
-            changes: vec![1],
+            changes: vec![(1, true)],
             ..Default::default()
         };
         state.update(0., 0., events, Duration::ZERO).unwrap();

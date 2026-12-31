@@ -52,7 +52,7 @@
     "startup": "应用启动", "frontend": "界面异常", "navigation": "页面切换", "lifecycle": "应用状态",
     "drive_cache_video": "视频本地缓存",
     "drive_image": "图片加载", "erika": "liberika 默认解码", "erika_software": "liberika 软件解码",
-    "cross_screen": "鼠标跨屏", "keyboard_session": "键盘共享", "screen_capture": "投屏采集",
+    "cross_screen": "鼠标跨屏", "mouse_timing": "跨屏输入统计", "keyboard_session": "键盘共享", "screen_capture": "投屏采集",
     "browser_download": "浏览器下载", "browser_cleanup": "浏览器退出清理",
     "album_worker": "后台自动备份", "lan_connection": "局域网连接变化",
     "media_player": "媒体播放", "transfer_read": "发送文件读取"

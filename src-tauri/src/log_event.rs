@@ -24,6 +24,38 @@ pub(crate) struct Details {
     reason: Option<String>,
     line: Option<u32>,
     column: Option<u32>,
+    #[cfg(any(target_os = "macos", test))]
+    #[serde(skip)]
+    timing: Option<Box<MouseTiming>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct MouseTiming {
+    pub native: u64,
+    pub panel: u64,
+    pub warps: u64,
+    pub intervals: u64,
+    pub slow_intervals: u64,
+    pub requests: u64,
+    pub slow_requests: u64,
+    pub total: std::time::Duration,
+    pub longest: std::time::Duration,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MouseTiming {
+    pub(crate) fn record(self, dir: &Path) {
+        let _ = append(
+            dir,
+            "mouse_timing",
+            "stop",
+            &Details {
+                timing: Some(Box::new(self)),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 fn label(group: &str, code: &str) -> Option<&'static str> {
@@ -57,6 +89,33 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
         parts.push(label(group, step)?.to_owned());
     }
     parts.push(status.to_owned());
+    if event == "mouse_timing" {
+        #[cfg(not(any(target_os = "macos", test)))]
+        return None;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let s = details.timing.as_ref()?;
+            parts.push(format!(
+                "原生位移 {}，面板位移 {}，回中 {}",
+                s.native, s.panel, s.warps
+            ));
+            if s.intervals > 0 {
+                parts.push(format!(
+                    "连续位移间隔超过 16 ms {}/{}",
+                    s.slow_intervals, s.intervals
+                ));
+            }
+            if s.requests > 0 {
+                parts.push(format!(
+                    "请求超过 16 ms {}/{}，平均 {:.1} ms，最长 {} ms",
+                    s.slow_requests,
+                    s.requests,
+                    s.total.as_secs_f64() * 1000.0 / s.requests as f64,
+                    s.longest.as_millis()
+                ));
+            }
+        }
+    }
     if let Some(code) = &details.reason {
         parts.push(label("reasons", code)?.to_owned());
     }
@@ -213,6 +272,32 @@ impl DownloadTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_native_session_totals_can_reach_the_mouse_timing_log() {
+        assert!(serde_json::from_str::<Details>(r#"{"timing":{"native":42}}"#).is_err());
+        assert!(format_entry("mouse_timing", "stop", &Details::default()).is_none());
+        let dir = std::env::temp_dir().join(format!("ab-log-motion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        MouseTiming {
+            native: 42,
+            panel: 1,
+            intervals: 40,
+            slow_intervals: 2,
+            requests: 3,
+            slow_requests: 1,
+            total: std::time::Duration::from_millis(39),
+            longest: std::time::Duration::from_millis(24),
+            ..Default::default()
+        }
+        .record(&dir);
+        let lines = log_store::page(&dir, 0).unwrap().0;
+        assert_eq!(lines.lines().count(), 1);
+        assert!(lines.contains("原生位移 42，面板位移 1"));
+        assert!(lines.contains("2/40"));
+        assert!(lines.contains("1/3，平均 13.0 ms，最长 24 ms [mouse_timing]"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cleanup_distinguishes_requests_from_verified_results_and_rejects_raw_input() {

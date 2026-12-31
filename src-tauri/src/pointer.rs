@@ -1,9 +1,13 @@
+#[cfg(any(target_os = "macos", test))]
+mod capture;
 mod gesture;
 mod input;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(any(target_os = "macos", test))]
 mod mac_contacts;
+#[cfg(target_os = "macos")]
+mod mac_hid;
 #[cfg(any(target_os = "macos", test))]
 mod mac_swipe;
 mod motion;
@@ -12,6 +16,8 @@ mod quartz;
 mod receiver;
 #[cfg(any(target_os = "macos", test))]
 mod stream;
+#[cfg(any(target_os = "macos", test))]
+mod timing;
 #[cfg(any(windows, test))]
 mod touchpad;
 #[cfg(windows)]
@@ -652,12 +658,26 @@ async fn drive_panel(
         .ok_or("设备已断开。")?;
     let sender = PointerSender::new(&sharing, &link, keyboard, false).await?;
     drop(sharing);
-    let feed = std::sync::Arc::new(stream::Feed::default());
-    let producer = feed.clone();
-    on_main(window, move |_| mac::attach(id, state, producer)).await??;
+    // Stop accepting local input before any wait for the main run loop,
+    // including on lost connections, cancellation and transport errors.
+    struct Controller<'a> {
+        app: &'a tauri::AppHandle,
+        output: Arc<capture::Output>,
+    }
+    impl Drop for Controller<'_> {
+        fn drop(&mut self) {
+            self.output.stop(Ok(()));
+            self.output.timing.report(self.app);
+        }
+    }
+    let controller = Controller {
+        app: window.app_handle(),
+        output: on_main(window, move |_| mac::attach(id, state)).await??,
+    };
+    let feed = &controller.output.feed;
     loop {
         // No main-window dispatch per frame. Only one authenticated request
-        // may be in flight, even if AppKit has already sampled the next frame.
+        // may be in flight, even if newer movement is already available.
         let next = tokio::select! {
             biased;
             _ = connection.changed() => return Err("设备已断开。".into()),
@@ -666,11 +686,14 @@ async fn drive_panel(
         let Some((packet, target)) = next else {
             return Ok(None);
         };
-        let (reply, swipe) = tokio::select! {
+        let start = Instant::now();
+        let response = tokio::select! {
             biased;
             _ = connection.changed() => return Err("设备已断开。".into()),
-            result = sender.send(challenge, Some(packet)) => result?,
+            result = sender.send(challenge, Some(packet)) => result,
         };
+        controller.output.timing.reply(start.elapsed());
+        let (reply, swipe) = response?;
         challenge = reply.ok_or("跨屏授权已失效。")?;
         if let Some(action) = swipe {
             feed.confirm(action);

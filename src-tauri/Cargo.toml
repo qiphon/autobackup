@@ -57,7 +57,7 @@ keyring = { version = "3.6.3", features = ["windows-native"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
 objc2 = "0.6.5"
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFMachPort", "CFRunLoop"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDate", "CFMachPort", "CFRunLoop"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGError", "CGEvent", "CGEventTypes", "CGRemoteOperation", "libc"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSPanel", "NSWindow", "NSResponder", "NSView", "NSTouch", "NSEvent", "NSColor", "NSCursor",

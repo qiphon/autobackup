@@ -1,20 +1,20 @@
-// Only the active input panel uses HID motion. Both surfaces pass through
-// ordinary scrolling and never subscribe to keyboard events.
+// AppKit handles gestures on the main thread. The panel's mouse tap runs
+// independently so a busy or background WebView cannot stall cursor motion.
 use super::gesture::{Gesture, Phase, Swipe};
 use super::mac_swipe::{Swipes, phase};
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType, NSTouchPhase};
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopSource, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField as Field, CGEventTapLocation as Location, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField as Field, CGEventTapCallBack, CGEventTapLocation as Location,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
 
 // WindowServer gesture fields are undocumented. Restrict decoding and
 // synthesis to known values, and never forward raw event data across the LAN.
-const MARK: i64 = 0x4142_4753;
+pub(super) const MARK: i64 = 0x4142_4753;
 const HID_KIND: Field = Field(110);
 const MAGNIFICATION: Field = Field(113);
 const MOTION: Field = Field(123);
@@ -43,7 +43,7 @@ pub(super) fn access(request: bool) -> Result<&'static str, String> {
             CGRequestListenEventAccess();
         }
         ("monitoring", "Privacy_ListenEvent")
-    } else if Tap::at(Location::HIDEventTap, true).is_none() {
+    } else if Tap::at(Location::HIDEventTap).is_none() {
         // TCC may still list an older installation as permitted. Exercise
         // the same active tap used during a crossing and immediately drop it.
         ("tap", "Privacy_Accessibility")
@@ -69,46 +69,59 @@ pub(super) struct Tap {
 }
 
 impl Tap {
-    pub fn install(panel: bool) -> Vec<Self> {
+    pub fn install() -> Vec<Self> {
         // Some drivers deliver gestures directly to the session. Events
         // consumed by the HID tap never reach the second tap.
         [Location::HIDEventTap, Location::SessionEventTap]
             .into_iter()
-            .filter_map(|location| Self::at(location, panel))
+            .filter_map(Self::at)
             .collect()
     }
 
-    fn at(location: Location, panel: bool) -> Option<Self> {
+    fn at(location: Location) -> Option<Self> {
         let run_loop = CFRunLoop::main()?;
         // Include a public pointer event in the mask alongside the private
         // gesture types, as in TwinDesk. AppKit still owns ordinary scrolls.
-        let mut mask = [18, 19, 20, 29, 30, 31, 32]
+        let mask = [18, 19, 20, 29, 30, 31, 32]
             .into_iter()
             .fold(1u64 << CGEventType::ScrollWheel.0, |m, event| {
                 m | (1u64 << event)
             });
-        if panel && location == Location::HIDEventTap {
-            for kind in MOTION_EVENTS {
-                mask |= 1u64 << kind.0;
-            }
+        // SAFETY: filter needs the main thread and no context pointer.
+        unsafe {
+            Self::on(
+                &run_loop,
+                kCFRunLoopCommonModes,
+                location,
+                mask,
+                Some(filter),
+            )
         }
-        let port = {
-            // SAFETY: The static callback uses no context pointer. Its only
-            // run loop source is installed on the main thread below.
-            unsafe {
-                CGEvent::tap_create(
-                    location,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    mask,
-                    Some(filter),
-                    std::ptr::null_mut(),
-                )
-            }
+    }
+
+    // SAFETY: callback must accept a null context and run on this loop's thread.
+    pub(super) unsafe fn on(
+        run_loop: &CFRunLoop,
+        mode: Option<&CFRunLoopMode>,
+        location: Location,
+        mask: u64,
+        callback: CGEventTapCallBack,
+    ) -> Option<Self> {
+        let port = unsafe {
+            CGEvent::tap_create(
+                location,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::Default,
+                mask,
+                callback,
+                std::ptr::null_mut(),
+            )
         }?;
-        let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)?;
-        // SAFETY: CoreFoundation exports the immutable common-modes constant.
-        run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+            port.invalidate();
+            return None;
+        };
+        run_loop.add_source(Some(&source), mode);
         let tap = Self {
             hid: location == Location::HIDEventTap,
             port,
@@ -128,7 +141,7 @@ impl Tap {
                 } else {
                     Location::SessionEventTap
                 };
-                let Some(replacement) = Self::at(location, true) else {
+                let Some(replacement) = Self::at(location) else {
                     return false;
                 };
                 *tap = replacement;
@@ -141,7 +154,11 @@ impl Tap {
     }
 
     pub fn intercepts_system(&self) -> bool {
-        self.hid && self.port.is_valid() && CGEvent::tap_is_enabled(&self.port)
+        self.hid && self.enabled()
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.port.is_valid() && CGEvent::tap_is_enabled(&self.port)
     }
 
     pub fn enable(&self) {
@@ -171,7 +188,7 @@ thread_local! {
 }
 
 pub(super) fn start_edge(owner: usize, send: impl Fn(Swipe) + 'static) {
-    let taps = Tap::install(false);
+    let taps = Tap::install();
     EDGE.set(Some(Edge {
         owner,
         taps,
@@ -236,13 +253,6 @@ fn capture_edge(event: &CGEvent) -> bool {
     })
 }
 
-const MOTION_EVENTS: [CGEventType; 4] = [
-    CGEventType::MouseMoved,
-    CGEventType::LeftMouseDragged,
-    CGEventType::RightMouseDragged,
-    CGEventType::OtherMouseDragged,
-];
-
 unsafe extern "C-unwind" fn filter(
     _: CGEventTapProxy,
     kind: CGEventType,
@@ -275,18 +285,7 @@ unsafe extern "C-unwind" fn filter(
     if CGEvent::integer_value_field(Some(borrowed), Field::EventSourceUserData) == MARK {
         return event.as_ptr();
     }
-    let consumed = if MOTION_EVENTS.contains(&kind) {
-        super::mac::capture_motion(
-            [
-                CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaX),
-                CGEvent::double_value_field(Some(borrowed), Field::MouseEventDeltaY),
-            ],
-            CGEvent::location(Some(borrowed)),
-        )
-    } else {
-        super::mac::capture_gesture(borrowed) || capture_edge(borrowed)
-    };
-    if consumed {
+    if super::mac::capture_gesture(borrowed) || capture_edge(borrowed) {
         std::ptr::null_mut()
     } else {
         event.as_ptr()

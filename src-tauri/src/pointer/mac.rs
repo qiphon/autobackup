@@ -1,10 +1,13 @@
 /**
- * @Description 使用当前会话的非激活面板统一采集前台和后台跨屏输入。
+ * @Description 非激活面板负责跨屏授权、键盘和手势，鼠标优先由独立线程采集。
  * @FilePath src-tauri/src/pointer/mac.rs
  */
 use super::gesture::{Gesture, Swipe};
-use super::quartz;
-use super::stream::{Events, Feed, PERIOD, Stream};
+use super::stream::{Events, PERIOD, Stream};
+use super::{
+    capture::{Mode, Output},
+    mac_hid, quartz,
+};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
@@ -20,7 +23,7 @@ use objc2_foundation::{
     NSSize, NSTimer, ns_string,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,7 +31,7 @@ use std::{
 #[derive(Default)]
 struct State {
     field: Option<Retained<NSTextView>>,
-    buttons: Cell<u8>,
+    output: OnceCell<Arc<Output>>,
     overflow: Cell<bool>,
     events: RefCell<Events>,
     swipes: RefCell<super::mac_swipe::Swipes>,
@@ -49,6 +52,17 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool { false }
 
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key_window(&self) {
+            // Losing focus of the input panel revokes the worker immediately.
+            // The visibility and activation of the main WebView are irrelevant.
+            if let Some(output) = self.ivars().output.get() {
+                output.stop(Err("跨屏控制已失去焦点。".into()));
+            }
+            // SAFETY: forward this NSWindow lifecycle event to NSPanel.
+            unsafe { let _: () = msg_send![super(self), resignKeyWindow]; }
+        }
+
         #[unsafe(method(samplePointer:))]
         fn sample_pointer(&self, _timer: &NSTimer) {
             self.sample(false);
@@ -68,6 +82,9 @@ define_class!(
                     Kind::KeyDown => {
                         if event.keyCode() == 53 {
                             state.events.borrow_mut().stopped = true;
+                            if let Some(output) = state.output.get() {
+                                output.stop(Ok(()));
+                            }
                             self.orderOut(None);
                         } else if let Some(field) = &state.field {
                             state.key(event, field);
@@ -77,13 +94,12 @@ define_class!(
                     Kind::LeftMouseDown | Kind::RightMouseDown | Kind::OtherMouseDown |
                     Kind::LeftMouseUp | Kind::RightMouseUp | Kind::OtherMouseUp => {
                         let bit = match event.buttonNumber() { 0 => 1, 1 => 2, 2 => 4, _ => return };
-                        let held = state.buttons.get();
                         let down = matches!(kind, Kind::LeftMouseDown | Kind::RightMouseDown | Kind::OtherMouseDown);
-                        let next = if down {held | bit} else {held & !bit};
                         let mut events = state.events.borrow_mut();
                         if events.changes.len() >= 32 { state.overflow.set(true); return; }
-                        state.buttons.set(next);
-                        events.changes.push(next);
+                        events.changes.push((bit, down));
+                        drop(events);
+                        self.sample(false);
                         return;
                     }
                     Kind::Gesture | Kind::Rotate | Kind::Magnify | Kind::SmartMagnify | Kind::Swipe => {
@@ -127,10 +143,7 @@ impl InputPanel {
             if !std::ptr::eq(self, &*s.panel) || !sampler.timer.isValid() {
                 return;
             }
-            if motion_event && sampler.last.elapsed() < PERIOD / 2 {
-                return;
-            }
-            s.publish(None);
+            s.publish(motion_event);
         });
     }
 }
@@ -208,45 +221,32 @@ impl State {
 struct Sampler {
     timer: Retained<NSTimer>,
     activity: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-    feed: Arc<Feed>,
-    stream: Stream,
-    last: Instant,
-}
-
-impl Sampler {
-    fn publish(&mut self, sample: Result<(f64, f64, Events), String>) -> bool {
-        if matches!(&sample, Ok((_, _, events)) if events.stopped) {
-            self.feed.close(Ok(()));
-            return false;
-        }
-        match sample.and_then(|(dx, dy, events)| {
-            self.stream
-                .publish(&self.feed, dx, dy, events, &mut self.last)
-        }) {
-            Ok(running) => running,
-            Err(error) => {
-                self.feed.close(Err(error));
-                false
-            }
-        }
-    }
+    output: Arc<Output>,
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
         self.timer.invalidate();
-        self.feed.close(Ok(()));
+        self.output.stop(Ok(()));
         // SAFETY: This is the original activity token and its only end call.
         unsafe { NSProcessInfo::processInfo().endActivity(&self.activity) };
     }
 }
 
-pub(super) fn attach(id: u32, stream: Stream, feed: Arc<Feed>) -> Result<(), String> {
+pub(super) fn attach(id: u32, stream: Stream) -> Result<Arc<Output>, String> {
     ACTIVE.with_borrow_mut(|slot| {
         let s = slot
             .as_mut()
             .filter(|s| s.id == id && s.sampler.is_none())
             .ok_or("跨屏控制会话已结束或正在使用。")?;
+        if !s.panel.isKeyWindow()
+            || s.panel.ivars().events.borrow().stopped
+            || s.renewed.elapsed() >= super::LEASE
+        {
+            return Err("跨屏控制会话已结束。".into());
+        }
+        let output = Arc::new(Output::new(stream, s.scale, s.renewed));
+        let _ = s.panel.ivars().output.set(output.clone());
         // SAFETY: InputPanel implements samplePointer: with a single NSTimer
         // argument. Creation, callback and invalidation all run on AppKit.
         let timer = unsafe {
@@ -269,11 +269,10 @@ pub(super) fn attach(id: u32, stream: Stream, feed: Arc<Feed>) -> Result<(), Str
         s.sampler = Some(Sampler {
             timer,
             activity,
-            feed,
-            stream,
-            last: Instant::now(),
+            output: output.clone(),
         });
-        Ok(())
+        mac_hid::start(output.clone());
+        Ok(output)
     })
 }
 
@@ -287,6 +286,7 @@ struct Session {
     center: NSPoint,
     motion: super::Capture,
     relative: bool,
+    detached: bool,
     warped_at: Instant,
     taps: Vec<quartz::Tap>,
     last_swipe: Option<(Swipe, Instant)>,
@@ -402,8 +402,9 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         center,
         motion,
         relative: false,
+        detached: false,
         warped_at: Instant::now(),
-        taps: quartz::Tap::install(true),
+        taps: quartz::Tap::install(),
         last_swipe: None,
     };
     session.recenter()?;
@@ -417,7 +418,6 @@ pub(super) fn restore_tap() {
         if let Ok(mut slot) = slot.try_borrow_mut()
             && let Some(session) = slot.as_mut()
         {
-            session.resume_absolute();
             if let Ok(mut swipes) = session.panel.ivars().swipes.try_borrow_mut() {
                 swipes.reset();
             }
@@ -426,40 +426,6 @@ pub(super) fn restore_tap() {
             }
         }
     });
-}
-
-// The HID tap precedes AppKit coalescing. Publish each relative move directly
-// into the bounded feed, including drags, without waiting for an NSTimer.
-pub(super) fn capture_motion(delta: [f64; 2], point: NSPoint) -> bool {
-    ACTIVE.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return false;
-        };
-        let Some(s) = slot.as_mut() else { return false };
-        // Only the panel HID tap subscribes to motion. Avoid a synchronous
-        // WindowServer health check in every high-frequency callback.
-        if !s.capturing() {
-            s.release_motion();
-            return false;
-        }
-        let Some(delta) = super::motion::quartz_delta(delta, s.scale) else {
-            return false;
-        };
-        // Some nonactivating panels cannot detach the cursor, or lose
-        // detachment when switching apps. Keep the hidden cursor over the
-        // panel for clicks/scrolls without counting its warp as motion.
-        let drift = !s.motion.inside([point.x, s.primary_height - point.y], 0.5);
-        if drift && CGWarpMouseCursorPosition(s.pin()) != CGError::Success {
-            s.stop_with_error(super::POSITION_ERROR.into());
-            return false;
-        }
-        if !s.relative || drift {
-            let _ = CGAssociateMouseAndMouseCursorPosition(false);
-            s.relative = true;
-        }
-        s.publish(Some(delta));
-        true
-    })
 }
 
 pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
@@ -485,7 +451,7 @@ pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
         drop(swipes);
         drop(events);
         if ready {
-            s.publish(None);
+            s.publish(false);
         }
         consumed
     })
@@ -508,36 +474,40 @@ impl Session {
     }
 
     fn release_motion(&mut self) {
-        if std::mem::take(&mut self.relative) {
+        self.relative = false;
+        if std::mem::take(&mut self.detached) {
             let _ = CGAssociateMouseAndMouseCursorPosition(true);
         }
     }
 
-    fn resume_absolute(&mut self) {
-        if self.relative {
+    fn publish(&mut self, motion_event: bool) {
+        let Some(sampler) = &self.sampler else { return };
+        let output = sampler.output.clone();
+        // The worker may already have queued the final return packet.
+        // Don't rebase the cursor or discard that packet on the next tick.
+        let Some(mode) = output.mode() else {
+            sampler.timer.invalidate();
             self.release_motion();
-            if self.capturing()
-                && let Err(error) = self.recenter()
-            {
-                self.stop_with_error(error);
+            return;
+        };
+        if motion_event && mode != Mode::Panel {
+            return;
+        }
+        let running = match self.poll(&output, mode) {
+            Ok((_, _, events)) if events.stopped => {
+                output.stop(Ok(()));
+                false
             }
-        }
-    }
-
-    fn stop_with_error(&mut self, error: String) {
-        self.release_motion();
-        if let Some(sampler) = &self.sampler {
-            sampler.timer.invalidate();
-            sampler.feed.close(Err(error));
-        }
-    }
-
-    fn publish(&mut self, delta: Option<[f64; 2]>) {
-        let sample = self.poll(delta);
-        if let Some(sampler) = &mut self.sampler
-            && !sampler.publish(sample)
-        {
-            sampler.timer.invalidate();
+            Ok((dx, dy, events)) => output.panel(dx, dy, events),
+            Err(error) => {
+                output.stop(Err(error));
+                false
+            }
+        };
+        if !running {
+            if let Some(sampler) = &self.sampler {
+                sampler.timer.invalidate();
+            }
             self.release_motion();
         }
     }
@@ -565,19 +535,28 @@ pub(super) fn renew(id: u32) -> Option<(bool, Option<Swipe>, bool)> {
         if s.renewed.elapsed() > super::LEASE {
             return None;
         }
-        s.renewed = Instant::now();
+        if !s.panel.isKeyWindow() {
+            if let Some(sampler) = &s.sampler {
+                sampler.output.stop(Err("跨屏控制已失去焦点。".into()));
+            }
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(sampler) = &s.sampler
+            && !sampler.output.renew(now)
+        {
+            return None;
+        }
+        s.renewed = now;
         let captured = s
             .last_swipe
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(3));
         let delivered = captured.is_some_and(|(action, at)| {
             s.sampler
                 .as_ref()
-                .is_some_and(|sampler| sampler.feed.confirmed(action, at))
+                .is_some_and(|sampler| sampler.output.feed.confirmed(action, at))
         });
         let available = quartz::Tap::refresh(&mut s.taps);
-        if !available {
-            s.resume_absolute();
-        }
         Some((available, captured.map(|(action, _)| action), delivered))
     })
 }
@@ -598,7 +577,7 @@ fn panel_motion(
 }
 
 impl Session {
-    fn poll(&mut self, delta: Option<[f64; 2]>) -> Result<(f64, f64, Events), String> {
+    fn poll(&mut self, output: &Output, mode: Mode) -> Result<(f64, f64, Events), String> {
         if self.renewed.elapsed() > super::LEASE {
             return Err("跨屏控制会话已超时。".into());
         }
@@ -621,12 +600,32 @@ impl Session {
             if state.overflow.get() {
                 return Err("输入积压，已停止控制。".into());
             }
-            if let Some([dx, dy]) = delta {
-                return Ok((dx, dy, events));
+            if let Mode::Native { idle } = mode {
+                if !self.relative {
+                    // A nonactivating panel may not be allowed to detach.
+                    // Consuming HID movement still works. Never warp based on
+                    // a proposed event location or retry detachment per event.
+                    self.detached =
+                        CGAssociateMouseAndMouseCursorPosition(false) == CGError::Success;
+                    self.relative = true;
+                }
+                // Only correct actual drift after a burst. A Quartz warp
+                // during continuous motion can suppress physical input.
+                if self.warped_at.elapsed() >= Duration::from_millis(100) && idle {
+                    let p = NSEvent::mouseLocation();
+                    if !self.motion.inside([p.x, p.y], 0.75) {
+                        output.timing.warp();
+                        self.release_motion();
+                        self.recenter()?;
+                    }
+                }
+                return Ok((0., 0., events));
             }
             if self.relative {
-                // Gesture, key and fallback timer callbacks must not add a
-                // second displacement for motion already taken from Quartz.
+                // The worker lost its tap. Rebase before resuming AppKit.
+                self.release_motion();
+                output.timing.warp();
+                self.recenter()?;
                 return Ok((0., 0., events));
             }
             let p = NSEvent::mouseLocation();
@@ -635,6 +634,7 @@ impl Session {
             x = dx * self.scale;
             y = -dy * self.scale;
             if recenter {
+                output.timing.warp();
                 self.recenter()?;
             }
         }
@@ -643,9 +643,10 @@ impl Session {
 }
 
 pub(super) fn finish(id: u32, target: Option<[f64; 2]>) -> Result<(), String> {
-    let Some(session) = ACTIVE.with_borrow_mut(|slot| slot.take_if(|s| s.id == id)) else {
+    let Some(mut session) = ACTIVE.with_borrow_mut(|slot| slot.take_if(|s| s.id == id)) else {
         return Ok(());
     };
+    session.release_motion();
     if let Some([x, y]) = target {
         warp(NSPoint::new(x / session.scale, y / session.scale))?;
     }
