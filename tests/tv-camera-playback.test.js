@@ -215,3 +215,15 @@ it("reconnects a manual feed from the native vault after a standby disconnect", 
   expect(calls("camera_open").at(-1)).toEqual({address,username:"",password:"",resume:true,localIp:null});
   expect(view.find(single).exists()).toBe(true);
 });
+
+it("refreshes a sleeping LAN session's address before restoring the TV grid", async()=>{
+  responses.lan_sharing_status = {...responses.lan_sharing_status,enabled:true,address:"192.168.1.2:5700"};
+  await launch({},null);
+  expect(calls("camera_memory").at(-1).localIp).toBe("192.168.1.2");
+  responses.lan_sharing_status = {...responses.lan_sharing_status, address:"192.168.1.8:5700"};
+  responses.camera_memory = ({localIp})=>localIp==="192.168.1.8" ? history(3,"nine") : null;
+  event();
+  await flushPromises();
+  expect(calls("camera_memory").at(-1).localIp).toBe("192.168.1.8");
+  expect(view.get(wall).findAll("[data-camera]")).toHaveLength(3);
+});

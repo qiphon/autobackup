@@ -1,21 +1,25 @@
 <script setup lang="ts">
-import { ArrowLeft, ChevronLeft, ChevronRight, Grid3X3, LayoutPanelLeft, Square } from "@lucide/vue";
+import { ArrowLeft, ChevronLeft, ChevronRight, Grid2X2, Grid3X3, LayoutPanelLeft, Square } from "@lucide/vue";
 import { computed, nextTick, ref, watch } from "vue";
 import CameraPreview from "./CameraPreview.vue";
 import { pageSize, type Camera, type CameraView, type Login } from "./cameraMemory";
+import { exitTvFullscreen } from "./tvMedia";
 import { television, tvKeyName } from "./tvNavigation";
 
 export type CameraStream = Camera & Partial<Login> & { host: string; resume?: boolean; localIp?: string };
 type Layout = "nine" | "featured";
-const props = defineProps<{ streams: CameraStream[]; view: CameraView }>();
+const props = defineProps<{ streams: CameraStream[]; view: CameraView; android?: boolean }>();
 const emit = defineEmits<{
   started: [index: number]; playing: [index: number, login: Login]; change: [view: CameraView];
   stop: [index: number]; stopAll: [];
 }>();
-const layouts = [
-  { id: "nine", label: "九宫格", icon: Grid3X3 },
+const mobile = computed(() => props.android && !television.value);
+const supportsWall = computed(() => television.value || props.android);
+const smallGrid = computed(() => mobile.value && props.streams.length <= 4);
+const layouts = computed(() => [
+  { id: "nine", label: smallGrid.value ? "宫格播放" : "九宫格", icon: smallGrid.value ? Grid2X2 : Grid3X3 },
   { id: "featured", label: "一大多小", icon: LayoutPanelLeft },
-] as const;
+] as const);
 const dialog = ref<HTMLDialogElement>();
 const grid = ref<HTMLElement>();
 const layout = ref<Layout>();
@@ -24,7 +28,9 @@ const page = computed(() => props.view.page);
 const pages = computed(() => Math.ceil(props.streams.length / pageSize));
 const first = computed(() => page.value * pageSize);
 const count = computed(() => Math.min(pageSize, props.streams.length - first.value));
-const automaticGrid = computed(() => layout.value === "nine" && props.view.layout === "list" && count.value <= 4);
+const automaticGrid = computed(() => layout.value === "nine" && count.value <= 4 &&
+  (mobile.value || props.view.layout === "list"));
+const tvFallback = computed(() => automaticGrid.value && television.value);
 const main = computed(() => {
   const address = props.view.featured[page.value];
   const index = props.streams.findIndex(camera => camera.address === address);
@@ -44,7 +50,7 @@ function focusCamera(index: number, retry = false) {
   }
 }
 function restore(launch?: AbortSignal, wake = false) {
-  if (!television.value || launch?.aborted) return false;
+  if (!supportsWall.value || launch?.aborted || (launch && !television.value)) return false;
   const single = props.streams.length === 1;
   if (launch) {
     if (single) focusCamera(0);
@@ -57,7 +63,10 @@ function restore(launch?: AbortSignal, wake = false) {
   show(props.view.layout === "list" ? "nine" : props.view.layout, false);
   return true;
 }
-defineExpose({ focusCamera, restore });
+function openGrid() {
+  if (mobile.value && props.streams.length > 1) show("nine");
+}
+defineExpose({ focusCamera, restore, openGrid });
 
 function show(mode: Layout, remember = true) {
   if (!layout.value) {
@@ -99,7 +108,11 @@ function back(event: Event) {
   if (event.defaultPrevented) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  if (!(event instanceof KeyboardEvent && event.repeat)) leave();
+  if (event instanceof KeyboardEvent && event.repeat) return;
+  // Android phones don't install the TV navigation handler. Peel off a
+  // fullscreen feed before closing the wall, including WebView fallback mode.
+  if (dialog.value?.hasAttribute("data-tv-expanded") && exitTvFullscreen()) return;
+  leave();
 }
 function keydown(event: KeyboardEvent) {
   if (["Escape", "Back", "GoBack", "BrowserBack"].includes(tvKeyName(event))) back(event);
@@ -114,20 +127,20 @@ watch(() => !!layout.value, (open, _, cleanup) => {
     window.removeEventListener("keydown", keydown, true);
   });
 });
-watch(television, enabled => { if (!enabled) leave(); });
+watch(supportsWall, enabled => { if (!enabled) leave(); });
 </script>
 
 <template>
-  <div class="monitor">
+  <div class="monitor" :class="{mobile}">
     <dialog ref="dialog" data-camera-wall :role="layout ? 'dialog' : undefined" :aria-modal="layout ? true : undefined"
-      aria-label="摄像头多画面" @cancel.prevent="leave()"></dialog>
-    <!-- Move the existing players into the TV dialog without replacing decoders or canvases. -->
+      aria-label="摄像头多画面" @cancel="back"></dialog>
+    <!-- Move the existing players into the dialog without replacing decoders or canvases. -->
     <Teleport :to="dialog ?? 'body'" :disabled="!layout">
       <div v-if="streams.length > 1" class="toolbar">
-        <strong>{{ streams.length }} 路摄像头{{ automaticGrid ? " · 自动布局" : "" }}</strong>
-        <template v-if="television">
+        <strong>{{ streams.length }} 路摄像头{{ tvFallback ? " · 自动布局" : "" }}</strong>
+        <template v-if="supportsWall">
           <button v-for="item in layouts" :key="item.id" type="button"
-            :data-layout="item.id" :aria-pressed="layout && !automaticGrid && layout === item.id" @click="show(item.id)">
+            :data-layout="item.id" :aria-pressed="layout && !tvFallback && layout === item.id" @click="show(item.id)">
             <component :is="item.icon" :size="18" aria-hidden="true" />{{ item.label }}
           </button>
         </template>
@@ -194,5 +207,34 @@ dialog .streams[data-count="1"] > [data-camera] { grid-area: 1 / 1 / -1 / -1; }
   dialog .toolbar strong, dialog .toolbar svg { display: none; }
   dialog .toolbar { gap: 6px; }
   dialog .toolbar button { padding: 5px 8px; }
+}
+.mobile dialog[open] {
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+    max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  gap: 8px;
+}
+.mobile dialog .streams { gap: 6px; }
+@media (orientation: portrait) {
+  .mobile dialog .automaticGrid[data-count="2"] {
+    grid-template: repeat(2, minmax(0, 1fr)) / minmax(0, 1fr);
+  }
+  /* Give the main feed the full phone width and place smaller feeds below. */
+  .mobile dialog .featured {
+    grid-template: minmax(0, 2fr) / repeat(3, minmax(0, 1fr));
+    grid-auto-rows: minmax(0, 1fr);
+  }
+  .mobile dialog .featured[data-count="2"] { grid-template-columns: minmax(0, 1fr); }
+  .mobile dialog .featured[data-count="3"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mobile dialog .featured > [data-main] { grid-area: 1 / 1 / 2 / -1; }
+  .mobile dialog .featured[data-count="2"] > :not([data-main]) { grid-area: auto; }
+}
+@media (max-width: 520px) {
+  .mobile .toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; text-align: center; }
+  .mobile .toolbar strong { grid-column: 1 / -1; }
+  .mobile .toolbar svg { display: none; }
+  .mobile .toolbar button { padding: 5px 2px; }
+  .mobile .toolbar [data-layout] { grid-row: 1; }
+  .mobile > .toolbar [data-layout] { grid-row: 2; }
+  .mobile dialog .toolbar button:last-child { grid-area: 1 / 3; }
 }
 </style>

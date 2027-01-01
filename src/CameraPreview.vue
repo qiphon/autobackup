@@ -167,7 +167,7 @@ onBeforeUnmount(release);
       <button type="submit" class="retry"><RefreshCw :size="16" aria-hidden="true" />重试</button>
     </form>
     <div v-else-if="!error" class="preview">
-      <canvas ref="canvas" :aria-label="name + ' 实时画面'"></canvas>
+      <canvas ref="canvas" :aria-label="name + ' 实时画面'" @click="tile && exitTvFullscreen(tile)"></canvas>
       <span v-if="!ready" role="status">正在连接摄像头，等待首帧…</span>
     </div>
     <button v-if="layout" ref="tile" type="button" class="tile" :aria-label="name + ' ' + host + ' ' + action" @click="select">
@@ -215,4 +215,9 @@ canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; }
 .hint { margin-left: auto; display: none; }
 .tile:is(:focus,:hover) .hint { display: inline; }
 .failed { font-size: .9em; padding-bottom: 1.5rem; }
+@media (max-width: 760px) {
+  .compact .tile { font-size: 12px; }
+  .caption { padding: 1rem .35rem .25rem; }
+  .tile:is(:focus,:hover) .hint { display: none; }
+}
 </style>

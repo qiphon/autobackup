@@ -41,7 +41,7 @@ type Snapshot = {
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
-const props = withDefaults(defineProps<{ settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const props = withDefaults(defineProps<{ android?: boolean; settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
 const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 const snapshot = ref<Snapshot | null>(null);
 const { photos, remember } = useSentPhotos();
@@ -63,7 +63,10 @@ function cancelCameraEntry() {
 // its controls should start the wall, never an unrelated LAN transfer.
 async function enterCamera(signal?: AbortSignal) {
   const entry = destination;
-  await initialNetwork;
+  // A TV may resume before the next poll notices that DHCP changed the
+  // address bound to an existing sharing session.
+  if (signal && snapshot.value?.enabled) await pollStatus();
+  else await initialNetwork;
   await nextTick();
   if (entry === destination && !signal?.aborted) await camera.value?.activate(signal);
 }
@@ -397,13 +400,13 @@ watch(() => props.visible, visible => {
   if (!visible) qrVisible.value = false;
 });
 let stopChat: Promise<() => void> | undefined;
-let polling = false;
-async function pollStatus() {
-  if (busy.value || polling) return;
-  polling = true;
-  try { await refresh(); }
-  catch { if (!busy.value && !problem.value) problem.value = "暂时无法获取设备状态，请检查局域网权限或重新开启共享。"; }
-  finally { polling = false; }
+let polling: Promise<void> | undefined;
+function pollStatus() {
+  if (busy.value || polling) return polling;
+  polling = refresh().catch(() => {
+    if (!busy.value && !problem.value) problem.value = "暂时无法获取设备状态，请检查局域网权限或重新开启共享。";
+  }).finally(() => { polling = undefined; });
+  return polling;
 }
 onMounted(() => {
   if ("__TAURI_INTERNALS__" in window)
@@ -454,7 +457,9 @@ onUnmounted(() => {
 
     <FeaturePanel name="lan-camera" data-lan-section="局域网摄像头" label="局域网摄像头" :icon="Cctv"
       hint="搜索 ONVIF 设备或播放 RTSP 视频流" collapsed v-slot="{ expanded }" @activate="enterCamera">
-      <LanCamera v-if="expanded && visible && !settingsOpen" ref="camera" passive :local-ip="snapshot?.address?.split(':')[0] || localIp" />
+      <LanCamera v-if="expanded && visible && !settingsOpen" ref="camera" passive :android="android"
+        :local-ip="snapshot?.network_changed ? undefined : snapshot?.address?.split(':')[0] || localIp"
+        :default-ip="snapshot?.interfaces?.[0]?.ip" />
     </FeaturePanel>
 
     <div v-if="snapshot?.invitation" role="alert" class="pairing">

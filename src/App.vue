@@ -587,7 +587,7 @@ onUnmounted(() => {
       </template>
       <!-- The desktop control and clipboard leases belong to the sharing
            session. Switching pages must not unmount their owner. -->
-      <LanTransfer ref="lanView" :settings-open="settingsOpen || confirmingExit" v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
+      <LanTransfer ref="lanView" :android="android" :settings-open="settingsOpen || confirmingExit" v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
         :visible="page === 'lan' && (!persistentSharing || !settingsOpen)" :sync-status="lanSyncStatus"
         :resume-notice="resumeNotice" :waiting="waitingForLan"
         @input-state="inputState = $event" @sharing="sharing = $event" @cancel-resume="cancelResume" @configuration-changed="backupLanName" />

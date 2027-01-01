@@ -4,9 +4,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import CameraAccount from "./CameraAccount.vue";
 import CameraWall, { type CameraStream } from "./CameraWall.vue";
 import { invoke } from "./diagnostics";
+import { television } from "./tvNavigation";
 import { cameraView, listView, loadPlayback, createPlaybackSaver, type Camera, type CameraView, type Login } from "./cameraMemory";
 
-const props = defineProps<{ localIp?: string; passive?: boolean }>();
+const props = defineProps<{ android?: boolean; localIp?: string; defaultIp?: string; passive?: boolean }>();
 const view = ref(listView());
 const memoryError = ref("");
 const remembered = new Set<string>();
@@ -14,10 +15,15 @@ const savePlayback = createPlaybackSaver();
 let entered = false;
 let resumeOnShow = false;
 let loading = false;
+// Tie search results to the selected interface. Automatic playback still
+// asks the native vault to resolve the live interface at the time of use.
+const searchIp = computed(() => props.localIp || props.defaultIp);
 const devices = ref<Camera[]>();
+const missed = ref<Camera[]>([]);
 const streams = ref<CameraStream[]>([]);
 const playing = computed(() => new Set(streams.value.map(camera => camera.address)));
 const remaining = computed(() => devices.value?.filter(camera => !playing.value.has(camera.address)) ?? []);
+const mobileGrid = computed(() => props.android && !television.value && streams.value.length + remaining.value.length > 1);
 const searching = ref(false);
 const adding = ref(false);
 const address = ref("");
@@ -116,13 +122,20 @@ async function search() {
   const request = ++revision;
   const restoreFocus = document.activeElement === searchButton.value;
   searching.value = true;
-  devices.value = undefined;
   choose("");
   try {
-    const results = await invoke<Camera[]>("camera_discover", {localIp: props.localIp || null});
-    if (request === revision) devices.value = results;
+    const results = await invoke<Camera[]>("camera_discover", {localIp: searchIp.value || null});
+    if (request !== revision) return;
+    // Discovery identifies one device per source IPv4. Keep one missed round
+    // as a manual choice only, including when a camera is slow to rejoin Wi-Fi.
+    const responded = new Set(results.map(item => new URL(item.address).hostname));
+    missed.value = devices.value?.filter(item => !responded.has(new URL(item.address).hostname)) ?? [];
+    devices.value = results;
   } catch (reason) {
-    if (request === revision) error.value = typeof reason === "string" ? reason : "搜索失败，请检查局域网权限。";
+    if (request !== revision) return;
+    devices.value = undefined;
+    missed.value = [];
+    error.value = typeof reason === "string" ? reason : "搜索失败，请检查局域网权限。";
   } finally {
     if (request === revision) {
       searching.value = false;
@@ -173,10 +186,17 @@ function play(targets: Camera[], resume = false, launch?: AbortSignal) {
   });
   else focusCamera(first);
 }
+function playAll() {
+  if (searching.value || !remaining.value.length) return;
+  const grid = mobileGrid.value;
+  play(remaining.value);
+  if (grid) void nextTick(() => wall.value?.openGrid());
+}
 function playOne() {
   const target = address.value.trim();
   if (!target || playing.value.has(target)) return;
-  play([devices.value?.find(camera => camera.address === target) ?? {name:"手动摄像头 " + ++manualNumber, address:target}]);
+  play([devices.value?.find(camera => camera.address === target)
+    ?? missed.value.find(camera => camera.address === target) ?? {name:"手动摄像头 " + ++manualNumber, address:target}]);
 }
 function stop(index: number) {
   const [removed] = streams.value.splice(index, 1);
@@ -209,20 +229,33 @@ function toggleAdd() {
   choose("");
   if (adding.value) void nextTick(() => searchButton.value?.focus());
 }
+function clearSearch() {
+  devices.value = undefined;
+  missed.value = [];
+  address.value = "";
+}
 function visibility() {
   if (document.hidden) {
     resumeOnShow = !!streams.value.length || loading;
     release();
+    clearSearch();
   } else if (resumeOnShow) {
     resumeOnShow = false;
     void activate();
   }
 }
-watch(() => props.localIp, () => {
-  resumeOnShow = entered = false;
-  release();
-  devices.value = undefined;
-  address.value = "";
+watch([searchIp, () => props.localIp], ([ip, selected], [previousIp, previousSelection]) => {
+  // Rebinding peer sharing to the current Wi-Fi doesn't change the camera network.
+  if (ip === previousIp) return;
+  if (selected || previousSelection) {
+    resumeOnShow = entered = false;
+    release();
+  } else if (searching.value) {
+    ++revision;
+    searching.value = false;
+  }
+  clearSearch();
+  clearAccount();
 });
 onMounted(() => {
   document.addEventListener("visibilitychange", visibility);
@@ -236,14 +269,14 @@ onBeforeUnmount(() => {
 
 <template>
   <template v-if="streams.length">
-    <CameraWall ref="wall" :streams="streams" :view="view" @started="streams[$event].password = ''"
+    <CameraWall ref="wall" :android="android" :streams="streams" :view="view" @started="streams[$event].password = ''"
       @playing="confirmed" @change="changeView" @stop="stop" @stop-all="stopAll" />
     <div class="actions">
       <button type="button" :disabled="searching" :aria-expanded="adding" @click="toggleAdd">
         <Plus :size="16" aria-hidden="true" />{{ adding ? "取消添加" : "添加摄像头" }}
       </button>
-      <button v-if="!adding && remaining.length" type="button" @click="play(remaining)">
-        <Grid2X2 :size="16" aria-hidden="true" />全部播放
+      <button v-if="!adding && !searching && remaining.length" type="button" @click="playAll">
+        <Grid2X2 :size="16" aria-hidden="true" />{{ mobileGrid ? "全部播放 · 宫格" : "全部播放" }}
       </button>
     </div>
   </template>
@@ -252,20 +285,26 @@ onBeforeUnmount(() => {
       <button ref="searchButton" type="button" :disabled="searching" @pointerdown="manual" @focus="!entered && activate()" @click="search">
         <Search :size="16" aria-hidden="true" />{{ searching ? "正在搜索…" : "搜索摄像头" }}
       </button>
-      <button v-if="devices && devices.length > 1 && remaining.length" ref="playAllButton" type="button" class="primary"
-        @click="play(remaining)">
-        <Grid2X2 :size="16" aria-hidden="true" />全部播放
+      <button v-if="!searching && devices && (devices.length > 1 || mobileGrid) && remaining.length" ref="playAllButton" type="button" class="primary"
+        @click="playAll">
+        <Grid2X2 :size="16" aria-hidden="true" />{{ mobileGrid ? "全部播放 · 宫格" : "全部播放" }}
       </button>
-      <small role="status">{{ devices ? '找到 ' + devices.length + ' 台摄像头' : '搜索同一网段开启 ONVIF 的设备' }}</small>
+      <small role="status" v-if="searching">正在等待摄像头回复…</small>
+      <small role="status" v-else-if="devices">找到 {{ devices.length }} 台摄像头</small>
+      <small v-else>搜索同一网段开启 ONVIF 的设备</small>
     </div>
-    <small v-if="devices && !devices.length">请确认摄像头已开启 ONVIF。跨网段时，可手动输入能直连的内网地址。</small>
-    <div v-if="devices?.length" class="devices">
-      <button v-for="item in devices" :key="item.address" type="button" :disabled="playing.has(item.address)"
+    <small v-if="!searching && devices && !devices.length">请确认摄像头已开启 ONVIF。跨网段时，可手动输入能直连的内网地址。</small>
+    <div v-if="devices && (devices.length || missed.length)" class="devices" :aria-busy="searching">
+      <button v-for="(item, index) in [...devices, ...missed]" :key="item.address" type="button"
+        :disabled="searching || playing.has(item.address)"
         :aria-pressed="address === item.address" @click="choose(item.address)">
         <Cctv :size="20" aria-hidden="true" />
-        <span>{{ item.name }}<small>{{ item.address.split('/')[2] }}</small></span>
+        <span>{{ item.name }}<small>{{ item.address.split('/')[2] }}</small>
+          <small v-if="index >= devices.length">本次未响应</small>
+        </span>
       </button>
     </div>
+    <small v-if="!searching && missed.length">上次找到但本次未响应的摄像头可单独尝试播放，不会加入全部播放。</small>
     <form autocomplete="off" @input="manual" @submit.prevent="playOne">
       <label>ONVIF 服务地址或 RTSP 视频流
         <input v-model="address" maxlength="2048" required type="url" spellcheck="false" autocapitalize="off"

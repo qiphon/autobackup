@@ -10,7 +10,7 @@ import LanSharing from "./LanSharing.vue";
 import LanNavigation from "./LanNavigation.vue";
 import { onMounted, onUnmounted, ref, watch } from "vue";
 
-const props = withDefaults(defineProps<{ settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const props = withDefaults(defineProps<{ android?: boolean; settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
 const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 
 type TransferRecord = { id: string; name: string; bytes: number; received_at: number };
@@ -90,7 +90,7 @@ onUnmounted(() => clearInterval(timer));
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
 
-    <LanSharing ref="sharing" :settings-open="settingsOpen" :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
+    <LanSharing ref="sharing" :android="android" :settings-open="settingsOpen" :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
       @input-state="emit('inputState', $event)"
       @sharing="emit('sharing', $event)" @cancel-resume="emit('cancelResume')"
       @configuration-changed="emit('configurationChanged')" />

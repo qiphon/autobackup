@@ -190,3 +190,44 @@ it("cancels a pending camera restore when another LAN destination is selected", 
     vi.unstubAllGlobals();
   }
 });
+
+it("discards old camera replies when peer sharing is still bound to the previous Wi-Fi", async () => {
+  vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+  const state = await render(true,"android");
+  const previous = invoke.getMockImplementation();
+  const devices = [{name:"旧网络摄像头", address:"http://192.168.1.23/onvif/device_service"}];
+  let finish;
+  let attempts = 0;
+  invoke.mockClear().mockImplementation(async (cmd, args) => {
+    if (cmd !== "camera_discover") return previous(cmd, args);
+    attempts++;
+    if (attempts === 2) return new Promise(resolve => {finish=resolve;});
+    return attempts === 1 ? devices : [{name:"新网络摄像头",address:"http://192.168.2.6/onvif/device_service"}];
+  });
+  const panel = view.get('[data-lan-section="局域网摄像头"]');
+  panel.element.scrollIntoView = vi.fn();
+  const search = async () => {
+    await panel.findAll("button").find(button=>button.text().includes("搜索摄像头")).trigger("click");
+    await flushPromises();
+  };
+  await jump("局域网摄像头");
+  await search();
+  expect(panel.text()).toContain("旧网络摄像头");
+  await search();
+  state.network_changed = true;
+  state.interfaces = [{name:"wlan0",ip:"192.168.2.30"}];
+  await vi.advanceTimersByTimeAsync(1800);
+  await flushPromises();
+  finish(devices);
+  await flushPromises();
+  expect(panel.text()).not.toContain("旧网络摄像头");
+  await search();
+  expect(invoke).toHaveBeenCalledWith("camera_discover",{localIp:"192.168.2.30"});
+  expect(panel.text()).not.toContain("本次未响应");
+  expect(panel.text()).toContain("新网络摄像头");
+  state.network_changed = false;
+  state.address = "192.168.2.30:5700";
+  await vi.advanceTimersByTimeAsync(1800);
+  await flushPromises();
+  expect(panel.text()).toContain("新网络摄像头");
+});

@@ -141,7 +141,7 @@ nav { position: sticky; top: max(12px, env(safe-area-inset-top)); padding: 6px; 
 @media (max-width: 760px) {
   .lan-layout { grid-template-columns: minmax(0,1fr); gap: 10px; }
   nav { justify-self: start; z-index: 10; padding: 0; }
-  nav:not(.television) :is(.heading, .links) { display: none; }
+  nav:not(.television) .heading, nav:not(.television) .links:not(.expanded) { display: none; }
   nav.television { position:static; justify-self:stretch; }
   .television .links { display:flex; flex-wrap:wrap; max-height:none; }
   .television .links button { width:auto; }
