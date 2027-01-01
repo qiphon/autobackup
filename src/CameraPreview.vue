@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Maximize, RefreshCw, Square } from "@lucide/vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import CameraAccount from "./CameraAccount.vue";
 import type { Login } from "./cameraMemory";
 import TvFullscreen from "./TvFullscreen.vue";
@@ -21,6 +21,23 @@ const fullscreenError = ref("");
 const ready = ref(false);
 const canvas = ref<HTMLCanvasElement>();
 const stopButton = ref<HTMLButtonElement>();
+const fullscreen = ref<InstanceType<typeof TvFullscreen>>();
+let expandOnFrame: AbortSignal | undefined;
+function expandReady() {
+  if (!expandOnFrame || !ready.value) return;
+  if (!expandOnFrame.aborted && !document.hidden && television.value) fullscreen.value?.expand();
+  expandOnFrame = undefined;
+}
+watch(ready, expandReady, {flush:"post"});
+function startOnTv(signal: AbortSignal, single: boolean, wake: boolean) {
+  // A TV may have kept the webview alive but disconnected the network in standby.
+  if (wake && error.value && props.resume && !username.value && !password.value) void play();
+  if (single && !error.value) {
+    expandOnFrame = signal;
+    expandReady();
+  }
+}
+defineExpose({startOnTv});
 const tile = ref<HTMLButtonElement>();
 const promote = computed(() => props.layout === "featured" && !props.main);
 const action = computed(() => error.value ? "返回列表重试" : promote.value ? "设为主画面" : "全屏");
@@ -39,6 +56,7 @@ function close(id: string) {
   void invoke("camera_stop", { id }).catch(() => {});
 }
 function release() {
+  expandOnFrame = undefined;
   if (tile.value) exitTvFullscreen(tile.value);
   ++revision;
   if (session) close(session);
@@ -79,6 +97,7 @@ async function play() {
           if (request !== revision) return;
           // camera_open only allocates a session. A decoded frame confirms the login.
           if (login) {
+            username.value = "";
             emit("playing", login);
             login = undefined;
           }
@@ -161,7 +180,7 @@ onBeforeUnmount(release);
     </button>
     <div v-else class="actions">
       <button type="button" ref="stopButton" @click="emit('stop')"><Square :size="16" aria-hidden="true" />停止播放</button>
-      <TvFullscreen v-if="television && ready" :target="canvas" :label="name + ' 全屏'" />
+      <TvFullscreen ref="fullscreen" v-if="television && ready" :target="canvas" :label="name + ' 全屏'" />
       <button v-else-if="canExpand && ready" type="button"
         @click="canvas?.requestFullscreen().catch(() => fullscreenError = '当前设备无法全屏。')">
         <Maximize :size="16" aria-hidden="true" />全屏

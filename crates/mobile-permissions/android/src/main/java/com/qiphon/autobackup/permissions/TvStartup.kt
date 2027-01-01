@@ -75,6 +75,8 @@ internal object TvStartup {
         }
     }
 
+    fun startPage(context: Context) = preferences(context).getString("startPage", "app") ?: "app"
+
     fun bootEnabled(context: Context) = enabled(context, boot(context))
 
     fun wakeEnabled(context: Context) = isTv(context) &&
@@ -161,10 +163,12 @@ internal object TvStartup {
                     prefs.edit().putString("startPage", if (action == "startApp") "app" else "browser").apply()
                 }
                 "startYangshipin" -> prefs.edit().putString("startPage", "yangshipin").apply()
-                "liveOn" -> {
+                "startCamera", "liveOn" -> {
+                    val page = if (action == "startCamera" || startPage(host) == "camera") "camera" else "yangshipin"
                     set(boot(host), true)
-                    prefs.edit().putString("startPage", "yangshipin").putBoolean("wake", true).apply()
-                    TvLive.setEnabled(host, true)
+                    prefs.edit().putString("startPage", page).putBoolean("wake", true).apply()
+                    // Selecting cameras never turns on the optional accessibility service.
+                    if (action == "liveOn") TvLive.setEnabled(host, true)
                 }
                 "liveOff" -> TvLive.setEnabled(host, false)
                 "liveSettings" -> unsupported = !open(host, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -205,7 +209,7 @@ internal object TvStartup {
             isTv(host), enabled(host, boot(host)), enabled(host, home(host)), resolved.selected,
             resolved.mismatch, wakeEnabled(host), delay(host), unsupported,
             prefs.getString("mode", "auto") ?: "auto",
-            prefs.getString("startPage", "app") ?: "app",
+            startPage(host),
             applications
         )
     }
@@ -281,7 +285,7 @@ class TvBootReceiver : BroadcastReceiver() {
             cycle.noteBoot(allowMissingCounter = !bootReceived && TvRecovery.foregroundGeneration == 0L)
             bootReceived = true
             if (!TvStartup.bootEnabled(app) || cycle.due() != "boot") return
-            TvDiagnostics.record(app, "已收到开机广播，准备恢复央视频")
+            TvDiagnostics.record(app, "已收到开机广播，准备恢复启动页")
             // Even a resolved HOME can be ignored by a vendor at boot. If
             // Android has already bound our service, it owns this launch.
             TvLive.service?.let { it.schedule(); return }

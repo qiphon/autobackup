@@ -32,8 +32,9 @@ internal class TvRecovery(
     private val interactive get() = power?.isInteractive == true
     private val unlocked get() = keyguard?.isKeyguardLocked == false
     var openLive: (() -> Unit)? = null
-    private var liveReason: String? = null
-    private var liveUntil = 0L
+    var openCamera: (() -> Unit)? = null
+    private data class Request(val page: String, val reason: String, val enhanced: Boolean, val expires: Long)
+    private var pending: Request? = null
     private var registered = false
     private var visible = false
     private var closed = false
@@ -92,6 +93,7 @@ internal class TvRecovery(
         closed = true
         TvLive.left(this, false)
         openLive = null
+        openCamera = null
         unregister()
         handler.removeCallbacksAndMessages(null)
     }
@@ -124,7 +126,7 @@ internal class TvRecovery(
         else if (unlocked) cancelWake() // Home pressed during the wake grace period.
         TvLive.left(this, interactive && unlocked)
         visible = false
-        liveReason = null
+        pending = null
         departures++
     }
 
@@ -136,7 +138,7 @@ internal class TvRecovery(
         if (TvLive.enabled(host)) TvLiveCycle(host).sleep()
         if (TvLive.bound) return
         sleeping = true
-        interruptedLive = captureLive()
+        if (TvStartup.startPage(host) != "camera") interruptedLive = captureLive()
         TvDiagnostics.record(host, "应用在前台时进入待机")
     }
 
@@ -154,9 +156,13 @@ internal class TvRecovery(
             if (TvLive.enabled(host)) TvLiveCycle(host).consume()
             cancelWake()
             TvDiagnostics.record(host, "待机唤醒 · 应用已进入前台")
+            if (TvStartup.startPage(host) == "camera") {
+                requestPlayback("camera", "wake", enhanced = false)
+                return@Runnable
+            }
             if (restoreLive == null) return@Runnable
             val current = generation
-            awaitNetwork(0, { visible && generation == current }) { ready ->
+            awaitNetwork(0, { visible && generation == current && TvStartup.startPage(host) != "camera" }) { ready ->
                 if (ready && restoreLive()) TvDiagnostics.record(host, "已请求恢复央视频直播")
             }
         } else if (!opening) {
@@ -179,6 +185,7 @@ internal class TvRecovery(
 
     private fun cancelWake() {
         generation++
+        pending = null
         sleeping = false
         interruptedLive = null
         opening = false
@@ -186,48 +193,67 @@ internal class TvRecovery(
         handler.removeCallbacks(expire)
     }
 
-    /** A warm singleTask has no cold Vue startup. Reuse the current live
-     * browser when possible, or let the main WebView open the fixed live URL. */
+    /** A warm singleTask has no cold Vue startup. Camera recovery takes
+     * precedence over a live browser that happened to be open at sleep. */
     fun recoverLive(reason: String) {
         if (closed || !visible || !TvLive.allowed(host, reason)) return
         cancelWake()
+        val page = TvStartup.startPage(host)
+        if (page == "camera") {
+            requestPlayback(page, reason, enhanced = true)
+            return
+        }
         val restore = captureLive()
         if (restore != null) {
             val current = generation
-            awaitNetwork(0, { current == generation && visible && TvLive.bound && TvLive.allowed(host, reason) }) {
+            awaitNetwork(0, {
+                current == generation && visible && page == TvStartup.startPage(host) &&
+                    TvLive.bound && TvLive.allowed(host, reason)
+            }) {
                 if (it) {
                     TvDiagnostics.record(host, if (restore()) "已请求恢复央视频直播"
                         else "浏览器已切换页面或正在操作，保留当前内容")
                 }
             }
         } else {
-            liveReason = reason
-            liveUntil = SystemClock.elapsedRealtime() + 4000
-            openLive?.invoke()
+            requestPlayback(page, reason, enhanced = true)
         }
     }
 
-    fun awaitLive(done: (Boolean) -> Unit) {
-        // The WebView event is a notification, never authority to start playback.
-        val reason = liveReason
-        liveReason = null
-        if (reason == null || SystemClock.elapsedRealtime() > liveUntil || !visible) {
-            done(false)
-            return
-        }
-        val current = departures
-        awaitNetwork(0, { current == departures && TvLive.bound && TvLive.allowed(host, reason) }, done)
+    private fun requestPlayback(page: String, reason: String, enhanced: Boolean) {
+        pending = Request(page, reason, enhanced, SystemClock.elapsedRealtime() + 4000)
+        if (page == "camera") openCamera?.invoke() else openLive?.invoke()
+    }
+
+    fun awaitLive(done: (Boolean) -> Unit) = awaitPlayback("yangshipin", done)
+    fun awaitCamera(done: (Boolean) -> Unit) = awaitPlayback("camera", done)
+
+    private fun awaitPlayback(page: String, done: (Boolean) -> Unit) {
+        // A WebView event alone never grants authority to open the cameras.
+        val request = pending
+        if (request == null || request.page != page) return done(false)
+        pending = null
+        if (!visible || SystemClock.elapsedRealtime() > request.expires) return done(false)
+        val current = generation
+        val resumed = departures
+        awaitNetwork(0, {
+            current == generation && resumed == departures && visible && TvStartup.startPage(host) == page &&
+                (if (request.enhanced) TvLive.bound && TvLive.allowed(host, request.reason)
+                 else TvStartup.wakeEnabled(host))
+        }, done)
     }
 
     fun awaitPage(done: (Boolean) -> Unit) {
         val current = departures
+        val page = TvStartup.startPage(host)
         val delay = if (TvStartup.launchReason(host.intent) == "home") TvStartup.delay(host) else 0
-        awaitNetwork(delay, { current == departures && TvStartup.isTv(host) }, done)
+        awaitNetwork(delay, {
+            current == departures && TvStartup.isTv(host) && TvStartup.startPage(host) == page
+        }, done)
     }
 
     // Never block a broadcast, a UI callback or the WebView waiting for Wi-Fi.
-    // If connectivity is still missing at the deadline, let the live browser
-    // use its own bounded document retry policy.
+    // At the deadline, allow the selected player to try connecting directly.
     private fun awaitNetwork(delay: Int, active: () -> Boolean, done: (Boolean) -> Unit) {
         val deadline = SystemClock.uptimeMillis() + delay * 1000L + 12000
         var waiting = false
@@ -238,7 +264,7 @@ internal class TvRecovery(
                 // The WebView can become ready before the first onResume or unlock.
                 if (SystemClock.uptimeMillis() < deadline) handler.postDelayed(::check, 750)
                 else done(false)
-            } else if (TvDiagnostics.network(host)) {
+            } else if (TvDiagnostics.network(host, local = TvStartup.startPage(host) == "camera")) {
                 if (waiting) TvDiagnostics.record(host, "网络已连接，继续启动")
                 done(true)
             } else if (SystemClock.uptimeMillis() >= deadline) {

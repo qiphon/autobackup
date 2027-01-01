@@ -17,6 +17,8 @@ type TransferRecord = { id: string; name: string; bytes: number; received_at: nu
 const invitation = ref<string | null>(null);
 const receiverLink = ref("");
 const records = ref<TransferRecord[]>([]);
+const sharing = ref<InstanceType<typeof LanSharing>>();
+defineExpose({ openTvCameras: (signal: AbortSignal) => sharing.value?.enterCamera(signal) });
 const busy = ref(false);
 const message = ref("");
 const error = ref("");
@@ -88,7 +90,7 @@ onUnmounted(() => clearInterval(timer));
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
 
-    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
+    <LanSharing ref="sharing" :settings-open="settingsOpen" :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
       @input-state="emit('inputState', $event)"
       @sharing="emit('sharing', $event)" @cancel-resume="emit('cancelResume')"
       @configuration-changed="emit('configurationChanged')" />

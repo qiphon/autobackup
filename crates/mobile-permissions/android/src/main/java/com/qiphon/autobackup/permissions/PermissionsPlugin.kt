@@ -150,6 +150,9 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     webView.evaluateJavascript("window.dispatchEvent(new Event('autobackup-tv-live'))", null)
                 }
             }
+            tvRecovery.openCamera = {
+                webView.evaluateJavascript("window.dispatchEvent(new Event('autobackup-tv-camera'))", null)
+            }
             tvRecovery.attach()
         }
         // The system can consume media keys before Chromium emits a DOM event.
@@ -192,12 +195,25 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     }) }
                     return@Runnable
                 }
+                if (action == "awaitCamera") {
+                    // Don't replace a new player opened while we waited for Wi-Fi.
+                    val browser = browserMenu
+                    val player = driveVideo
+                    tvRecovery.awaitCamera { ready ->
+                        val show = ready && browserMenu === browser && driveVideo === player &&
+                            browser?.dismissForCamera() != false
+                        if (show) player?.dismiss()
+                        invoke.resolve(JSObject().apply { put("ready", show) })
+                    }
+                    return@Runnable
+                }
                 if (action == "awaitPage") {
                     tvRecovery.awaitPage { ready -> invoke.resolve(JSObject().apply { put("ready", ready) }) }
                     return@Runnable
                 }
                 val state = TvStartup.update(host, action)
-                if (action.startsWith("mode") || action.startsWith("wake") || action == "liveOn") tvRecovery.configure()
+                if (action.startsWith("mode") || action.startsWith("wake") ||
+                    action == "liveOn" || action == "startCamera") tvRecovery.configure()
                 invoke.resolve(JSObject().apply {
                     put("tv", state.tv)
                     put("mode", state.mode)
@@ -222,7 +238,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                         put("delay", state.delay)
                         put("backgroundRestricted", TvDiagnostics.backgroundRestricted(host))
                         put("bootPermission", TvDiagnostics.bootPermission(host))
-                        put("network", TvDiagnostics.network(host))
+                        put("network", TvDiagnostics.network(host, local = state.startPage == "camera"))
                         put("events", JSONArray(TvDiagnostics.events(host)))
                     }
                     put("unsupported", state.unsupported)

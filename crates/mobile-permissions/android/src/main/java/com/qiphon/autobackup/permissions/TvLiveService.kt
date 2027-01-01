@@ -44,7 +44,7 @@ internal object TvLive {
         val state = if (enable) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
             else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
         context.packageManager.setComponentEnabledSetting(component(context), state, PackageManager.DONT_KILL_APP)
-        TvDiagnostics.record(context, if (enable) "已启用央视频增强恢复，等待系统连接" else "已关闭央视频增强恢复")
+        TvDiagnostics.record(context, if (enable) "已启用电视增强恢复，等待系统连接" else "已关闭电视增强恢复")
     }
 
     // The app, broadcast and system-bound service share a process and main looper.
@@ -167,7 +167,7 @@ class TvLiveService : AccessibilityService() {
         val activity = TvLive.foreground ?: return
         cancel()
         cycle.consume()
-        TvDiagnostics.record(this, "已进入前台，检查央视频播放器")
+        TvDiagnostics.record(this, "已进入前台，准备恢复启动页")
         activity.recoverLive(reason)
     }
 

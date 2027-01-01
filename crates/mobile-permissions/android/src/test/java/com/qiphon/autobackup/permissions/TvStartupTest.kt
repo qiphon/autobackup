@@ -49,6 +49,30 @@ class TvStartupTest {
         assertTrue(update("modeOn").boot)
     }
 
+    @Test fun cameraEnablesBootAndWakeButDoesNotGrantEnhancedRecoveryOrHome() {
+        assertTrue(update("startCamera").unsupported)
+        update("modeOn")
+        update("bootOff")
+        update("wakeOff")
+        val state = update("startCamera")
+        assertTrue(state.boot && state.wake)
+        assertEquals("camera", state.startPage)
+        assertFalse(state.home)
+        assertFalse(TvLive.enabled(host))
+        assertNull(shadowOf(host).nextStartedActivity)
+        activity(host.packageName, "TVEntry", Intent.CATEGORY_LEANBACK_LAUNCHER)
+        receive()
+        assertEquals("boot", TvStartup.launchReason(shadowOf(host).nextStartedActivity))
+        val next = Robolectric.buildActivity(Activity::class.java).setup().get()
+        assertEquals(state, TvStartup.update(next, "status"))
+        val withoutWake = update("wakeOff")
+        assertTrue(withoutWake.boot && !withoutWake.wake)
+        assertFalse(update("bootOff").boot)
+        assertEquals("camera", update("status").startPage)
+        receive()
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
     @Test fun disablingOverridesLeanbackAndTurnsOffOptionalComponents() {
         pm.setSystemFeature(PackageManager.FEATURE_LEANBACK, true)
         assertTrue(update("status").tv)

@@ -87,6 +87,62 @@ class TvLiveServiceTest {
         assertNull(next())
     }
 
+    @Test fun enhancedCameraKeepsTheSelectedPageAndNeverRestoresAnInterruptedBrowser() {
+        update("startCamera")
+        assertEquals("camera", update("liveOn").startPage)
+        assertTrue(TvLive.enabled(host))
+        update("startYangshipin")
+        update("startCamera")
+        assertTrue(TvLive.enabled(host))
+        val events = mutableListOf<String>()
+        val results = mutableListOf<Boolean>()
+        val active = TvRecovery(host) { error("must not restore the interrupted browser") }
+        activity = active
+        active.openCamera = { events.add("camera") }
+        active.openLive = { events.add("live") }
+        active.configure()
+        active.resume()
+        bind()
+        screen(false)
+        screen(true)
+        advance(1200)
+        active.awaitCamera { results.add(it) }
+        advance(13000)
+        assertEquals(listOf(true), results)
+        Settings.Global.putInt(host.contentResolver, Settings.Global.BOOT_COUNT, 13)
+        TvBootReceiver().onReceive(host, Intent(Intent.ACTION_BOOT_COMPLETED))
+        advance(4000)
+        assertEquals(listOf("camera", "camera"), events)
+        active.awaitCamera { results.add(it) }
+        update("liveOff")
+        advance(13000)
+        assertEquals(listOf(true, false), results)
+        assertNull(next())
+    }
+
+    @Test fun enhancedCameraRebindAfterProcessLossLaunchesOnceAndUsesColdStartup() {
+        update("startCamera")
+        update("liveOn")
+        bind()
+        screen(false)
+        detach()
+        screen(true)
+        bind()
+        advance(1800)
+        host.intent = next()!!
+        assertEquals("wake", TvStartup.launchReason(host.intent))
+        assertEquals("camera", update("status").startPage)
+        val cold = TvRecovery(host) { null }
+        activity = cold
+        cold.openCamera = { fail("no warm event on cold startup") }
+        cold.resume()
+        val results = mutableListOf<Boolean>()
+        cold.awaitPage { results.add(it) }
+        advance(13000)
+        assertEquals(listOf(true), results)
+        assertNull(next())
+    }
+
     @Test fun reconnectAfterLosingBothActivityAndScreenOnRestoresOnce() {
         update("liveOn")
         bind()

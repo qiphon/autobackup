@@ -81,10 +81,13 @@ internal object TvDiagnostics {
     fun bootPermission(context: Context): Boolean =
         context.checkSelfPermission(Manifest.permission.RECEIVE_BOOT_COMPLETED) == PackageManager.PERMISSION_GRANTED
 
-    fun network(context: Context): Boolean = runCatching {
+    fun network(context: Context, local: Boolean = false): Boolean = runCatching {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = manager.getNetworkCapabilities(manager.activeNetwork ?: return false) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        // A camera LAN may have no internet uplink.
+        val lan = local && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        (lan || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) &&
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
     }.getOrDefault(false)
 

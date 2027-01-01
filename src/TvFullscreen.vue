@@ -12,6 +12,7 @@ function expand() {
   const target = props.target ?? opener?.closest("figure")?.querySelector("img");
   if (opener && target) enterTvFullscreen(target, opener);
 }
+defineExpose({expand});
 onBeforeUnmount(() => {
   if (button.value) exitTvFullscreen(button.value);
 });

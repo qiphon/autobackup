@@ -61,12 +61,13 @@ function cancelCameraEntry() {
 }
 // TV panels are always expanded. Only selecting this destination or entering
 // its controls should start the wall, never an unrelated LAN transfer.
-async function enterCamera() {
+async function enterCamera(signal?: AbortSignal) {
   const entry = destination;
   await initialNetwork;
   await nextTick();
-  if (entry === destination) void camera.value?.activate();
+  if (entry === destination && !signal?.aborted) await camera.value?.activate(signal);
 }
+defineExpose({ enterCamera });
 const device = ref<Device | null>(null);
 const pin = ref("");
 const manual = ref(false);

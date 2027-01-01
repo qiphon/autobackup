@@ -1,6 +1,7 @@
 package com.qiphon.autobackup.permissions
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
@@ -9,7 +10,7 @@ import android.os.PowerManager
 import android.app.KeyguardManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import org.robolectric.shadows.ShadowNetworkCapabilities
+import android.webkit.WebView
 import java.time.Duration
 import org.junit.Assert.*
 import org.junit.After
@@ -19,6 +20,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowNetworkCapabilities
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
@@ -151,6 +154,95 @@ class TvRecoveryTest {
         val caps = ShadowNetworkCapabilities.newInstance()
         if (connected) shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         shadowOf(manager).setNetworkCapabilities(manager.activeNetwork!!, caps)
+    }
+
+    @Test fun cameraWakeRequiresForegroundSleepUnlockAndLocalNetworkAndConsumesOnlyOnce() {
+        TvStartup.update(host, "startCamera")
+        val events = mutableListOf<String>()
+        recovery.openLive = { events.add("live") }
+        recovery.openCamera = { events.add("camera") }
+        recovery.pause()
+        screen(false)
+        screen(true)
+        recovery.resume()
+        advance(2000)
+        assertTrue(events.isEmpty())
+        val results = mutableListOf<Boolean>()
+        recovery.awaitCamera { results.add(it) }
+        assertEquals(listOf(false), results)
+
+        network(false)
+        screen(false)
+        recovery.pause()
+        keyguard.setKeyguardLocked(true)
+        screen(true)
+        recovery.resume()
+        advance(1000)
+        assertTrue(events.isEmpty())
+        keyguard.setKeyguardLocked(false)
+        host.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
+        screen(true)
+        advance(1000)
+        assertEquals(listOf("camera"), events)
+        recovery.awaitLive { results.add(it) }
+        recovery.awaitCamera { results.add(it) }
+        advance(3000)
+        assertEquals(listOf(false, false), results)
+        val manager = host.getSystemService(ConnectivityManager::class.java)!!
+        val caps = ShadowNetworkCapabilities.newInstance()
+        shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        shadowOf(manager).setNetworkCapabilities(manager.activeNetwork!!, caps)
+        advance(750)
+        assertEquals(listOf(false, false, true), results)
+        recovery.awaitCamera { results.add(it) }
+        assertEquals(listOf(false, false, true, false), results)
+        assertEquals(0, restored)
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test fun cameraCanRevealMainWindowButDoesNotDismissADownloadPrompt() {
+        val browser = Dialog(host)
+        val menu = BrowserMenu(host, WebView(host), browser, BrowserArgs(), true)
+        browser.show()
+        menu.confirmDownload("https://example.org/sample.zip", "sample.zip")
+        assertFalse(menu.dismissForCamera())
+        assertTrue(browser.isShowing)
+        ShadowAlertDialog.getLatestAlertDialog().dismiss()
+        advance()
+        assertTrue(menu.dismissForCamera())
+        assertFalse(browser.isShowing)
+    }
+
+    @Test fun cameraRequestsExpireAndCannotOverrideNewSettingsOrAppSwitch() {
+        TvStartup.update(host, "startCamera")
+        val results = mutableListOf<Boolean>()
+        recovery.openCamera = {}
+        fun request(delay: Long = 800L) {
+            screen(false)
+            screen(true)
+            advance(delay)
+            recovery.awaitCamera { results.add(it) }
+        }
+        network(false)
+        request(5000)
+        assertEquals(listOf(false), results)
+        request()
+        recovery.pause()
+        recovery.resume()
+        advance(750)
+        request()
+        TvStartup.update(host, "wakeOff")
+        recovery.configure()
+        advance(750)
+        TvStartup.update(host, "startCamera")
+        recovery.configure()
+        recovery.awaitPage { results.add(it) }
+        request()
+        TvStartup.update(host, "startYangshipin")
+        network(true)
+        advance(750)
+        assertEquals(List(5) { false }, results)
+        assertEquals(0, restored)
     }
 
     @Test fun waitForFirstResumeUnlockAndNetworkOnColdHomeLaunch() {

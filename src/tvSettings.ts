@@ -4,7 +4,7 @@ export type TvApp = { packageName: string; label: string };
 export type TvSettings = {
   tv: boolean;
   mode: "auto" | "on" | "off";
-  startPage: "app" | "yangshipin" | "browser";
+  startPage: "app" | "yangshipin" | "browser" | "camera";
   boot: boolean;
   home: boolean;
   selected: boolean;

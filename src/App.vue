@@ -122,26 +122,32 @@ function tvMenu() {
   if (television.value && !confirmingExit.value && !document.querySelector("dialog[open]"))
     settingsOpen.value = !settingsOpen.value;
 }
+const lanView = ref<InstanceType<typeof LanTransfer>>();
 const pendingTvPage = ref("");
 const waitingForStartup = ref(false);
+let cameraLaunch: AbortController | undefined;
+let deferredWake: Event | undefined;
 const interruptTvPage = ["keydown", "pointerdown", "autobackup-back", "autobackup-menu", "autobackup-exit"];
 function tvVisibilityChanged() {
   if (document.hidden) cancelTvPage();
+  else if (deferredWake) {
+    const event = deferredWake;
+    deferredWake = undefined;
+    void restoreTvPage(event);
+  }
 }
 function cancelTvPage() {
+  deferredWake = undefined;
+  cameraLaunch?.abort();
+  cameraLaunch = undefined;
   waitingForStartup.value = false;
-  endTvWait();
-}
-function endTvWait() {
   pendingTvPage.value = "";
-  for (const event of interruptTvPage) window.removeEventListener(event, cancelTvPage, true);
-  document.removeEventListener("visibilitychange", tvVisibilityChanged);
 }
-async function waitForTvPage(target: TvSettings["startPage"], action: "awaitPage" | "awaitLive") {
-  pendingTvPage.value = target === "yangshipin" ? "央视频" : "浏览器首页";
+async function waitForTvPage(target: TvSettings["startPage"], action: "awaitPage" | "awaitLive" | "awaitCamera") {
+  cancelTvPage();
+  if (action === "awaitPage") waitingForStartup.value = true;
+  pendingTvPage.value = target === "camera" ? "局域网摄像头" : target === "yangshipin" ? "央视频" : "浏览器首页";
   const stop = watch([page, settingsOpen, confirmingExit, television], cancelTvPage, {flush:"sync"});
-  for (const event of interruptTvPage) window.addEventListener(event, cancelTvPage, true);
-  document.addEventListener("visibilitychange", tvVisibilityChanged);
   try {
     const result = await invoke<{ ready: boolean }>("tv_startup", {action});
     return result.ready === true && !!pendingTvPage.value;
@@ -150,21 +156,42 @@ async function waitForTvPage(target: TvSettings["startPage"], action: "awaitPage
     return action === "awaitPage" && !!pendingTvPage.value;
   } finally {
     stop();
-    endTvWait();
+    pendingTvPage.value = "";
   }
 }
-let restoringLive = false;
-function canRestoreLive() {
-  return !disposed && television.value && !document.hidden && !confirmingExit.value &&
-    !document.querySelector("dialog[open]");
+async function openTvCameras() {
+  if (!television.value || disposed || document.hidden || confirmingExit.value) return;
+  cancelTvPage();
+  settingsOpen.value = false;
+  page.value = "lan";
+  // The network probe may finish well before the local key store or first
+  // frame. A remote action during that gap still cancels automatic expansion.
+  const launch = cameraLaunch = new AbortController();
+  await nextTick();
+  if (!launch.signal.aborted) await lanView.value?.openTvCameras(launch.signal);
 }
-async function restoreTvLive() {
-  if (restoringLive || !canRestoreLive()) return;
-  restoringLive = true;
+let restoringPage = false;
+function canRestorePage(camera: boolean) {
+  return !disposed && television.value && !document.hidden && !confirmingExit.value &&
+    !document.querySelector(camera ? "dialog[open]:not([data-camera-wall])" : "dialog[open]");
+}
+async function restoreTvPage(event: Event) {
+  const camera = event.type === "autobackup-tv-camera";
+  // Android can resume before the WebView is visible. Native code still
+  // checks the short-lived, one-shot wake request when we claim it.
+  if (camera && television.value && document.hidden) {
+    deferredWake = event;
+    return;
+  }
+  if (restoringPage || !canRestorePage(camera)) return;
+  restoringPage = true;
   try {
-    if (await waitForTvPage("yangshipin", "awaitLive") && canRestoreLive()) await openBrowserTab(true);
+    const ready = await waitForTvPage(camera ? "camera" : "yangshipin", camera ? "awaitCamera" : "awaitLive");
+    if (!ready || !canRestorePage(camera)) return;
+    if (camera) await openTvCameras();
+    else await openBrowserTab(true);
   } finally {
-    restoringLive = false;
+    restoringPage = false;
   }
 }
 async function initializePlatform() {
@@ -173,6 +200,11 @@ async function initializePlatform() {
   persistentSharing.value = ["windows", "macos", "linux"].includes(os);
   android.value = os === "android";
   const checkTv = android.value || /Android|GoogleTV|SmartTV/i.test(navigator.userAgent);
+  if (checkTv) {
+    // Cancel before the fullscreen player or wall consumes Back.
+    for (const event of interruptTvPage) window.addEventListener(event, cancelTvPage, true);
+    document.addEventListener("visibilitychange", tvVisibilityChanged);
+  }
   const state = checkTv ? await readTvSettings().catch(() => null) : null;
   if (disposed) return;
   // Defer the backup scheduler and permission probes until TV detection completes.
@@ -187,14 +219,14 @@ async function initializePlatform() {
   if (!state.tv || !untouched) return;
   if (state.startPage === "app") return;
   if (state.launch === "home" || state.launch === "boot" || state.launch === "wake") {
-    // Don't fetch or briefly expose the drive while booting straight into live TV.
-    waitingForStartup.value = true;
+    // Don't fetch or briefly expose the drive during TV startup.
     const ready = await waitForTvPage(state.startPage, "awaitPage");
     waitingForStartup.value = false;
     if (!ready || disposed || settingsOpen.value || page.value !== "drive" ||
         confirmingExit.value || document.hidden || !television.value) return;
   }
-  if (state.startPage === "yangshipin") await openBrowserTab(true);
+  if (state.startPage === "camera") await openTvCameras();
+  else if (state.startPage === "yangshipin") await openBrowserTab(true);
   else if (state.startPage === "browser") await openBrowserTab();
 }
 
@@ -447,7 +479,10 @@ onMounted(() => {
   window.addEventListener("autobackup-menu", tvMenu);
   void initializePlatform().then(() => {
     // A cold launch already handled its target. Only warm activities need this signal.
-    if (!disposed && android.value) window.addEventListener("autobackup-tv-live", restoreTvLive);
+    if (!disposed && android.value) {
+      window.addEventListener("autobackup-tv-live", restoreTvPage);
+      window.addEventListener("autobackup-tv-camera", restoreTvPage);
+    }
   });
   void resumeLan();
   window.addEventListener("online", networkReady);
@@ -479,8 +514,11 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true;
   cancelTvPage();
+  for (const event of interruptTvPage) window.removeEventListener(event, cancelTvPage, true);
+  document.removeEventListener("visibilitychange", tvVisibilityChanged);
   window.removeEventListener("autobackup-menu", tvMenu);
-  window.removeEventListener("autobackup-tv-live", restoreTvLive);
+  window.removeEventListener("autobackup-tv-live", restoreTvPage);
+  window.removeEventListener("autobackup-tv-camera", restoreTvPage);
   if (television.value) disableTvNavigation();
   cancelResume();
   window.removeEventListener("online", networkReady);
@@ -549,7 +587,7 @@ onUnmounted(() => {
       </template>
       <!-- The desktop control and clipboard leases belong to the sharing
            session. Switching pages must not unmount their owner. -->
-      <LanTransfer :settings-open="settingsOpen || confirmingExit" v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
+      <LanTransfer ref="lanView" :settings-open="settingsOpen || confirmingExit" v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
         :visible="page === 'lan' && (!persistentSharing || !settingsOpen)" :sync-status="lanSyncStatus"
         :resume-notice="resumeNotice" :waiting="waitingForLan"
         @input-state="inputState = $event" @sharing="sharing = $event" @cancel-resume="cancelResume" @configuration-changed="backupLanName" />
@@ -673,7 +711,7 @@ onUnmounted(() => {
         :can-export="status === 'connected' || !!savedAppKey" :pending="status === 'pending'"
         :blocked="busy || backupRunning || fileBusy"
         @restored="restoreProfile" />
-      <TvStartup v-if="settingsOpen" :android="android" @change="applyTvSettings" @live="openBrowserTab(true)" />
+      <TvStartup v-if="settingsOpen" :android="android" @change="applyTvSettings" @live="openBrowserTab(true)" @camera="openTvCameras" />
       <WindowsAdmin v-if="settingsOpen" standalone />
       <FeaturePanel v-if="settingsOpen" class="home-settings" name="homepage" label="浏览器首页"
         :icon="PanelsTopLeft" hint="自定义启动网址或恢复默认首页" collapsed>

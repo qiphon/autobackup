@@ -5,8 +5,10 @@ import { invoke } from "./diagnostics";
 import { updateTvSettings, type TvSettings } from "./tvSettings";
 
 const props = defineProps<{android?: boolean}>();
-const emit = defineEmits<{ change: [state: TvSettings]; live: [] }>();
+const emit = defineEmits<{ change: [state: TvSettings]; live: []; camera: [] }>();
 const state = ref<TvSettings>();
+const camera = computed(() => state.value?.startPage === "camera");
+const recoveryName = computed(() => camera.value ? "摄像头" : "央视频");
 const liveConnected = computed(() => {
   const tv = state.value;
   return tv?.liveRecovery && tv.liveAccess && tv.accessibilityOn && tv.liveBound;
@@ -25,7 +27,8 @@ const modes = [
 const pages = [
   { value: "app", text: "主应用", action: "startApp" },
   { value: "yangshipin", text: "央视频直播", action: "startYangshipin" },
-  { value: "browser", text: "浏览器首页", action: "startBrowser" }
+  { value: "browser", text: "浏览器首页", action: "startBrowser" },
+  { value: "camera", text: "局域网摄像头", action: "startCamera" }
 ];
 
 async function update(action: string) {
@@ -99,18 +102,25 @@ onUnmounted(() => {
           :aria-pressed="(state.startPage ?? 'app') === option.value" :aria-disabled="busy"
           @click="update(option.action)">{{ option.text }}</button>
       </div>
-      <div>
+      <div v-if="camera">
+        <button type="button" @click="emit('camera')"><Play :size="18" aria-hidden="true" />打开摄像头</button>
+        <small>选择此页会开启开机广播和待机恢复，可分别关闭。开机或唤醒时，电视会全屏恢复上次播放的摄像头、布局和主画面。首次使用请先选择摄像头并播放。</small>
+      </div>
+      <div v-else>
         <button type="button" @click="emit('live')"><Play :size="18" aria-hidden="true" />打开央视频</button>
         <small>启动页在下次启动应用时生效。</small>
       </div>
       <template v-if="state.liveRecovery != null">
-        <h3>央视频自动恢复</h3>
-        <p id="tv-live-help">开启后将启动页设为央视频直播，同时打开开机广播和待机恢复。即使待机前在使用其他应用，唤醒后也会尝试播放央视频。</p>
+        <h3>{{ recoveryName }}自动恢复</h3>
+        <p id="tv-live-help">
+          <template v-if="camera">开启后保留摄像头启动页，同时打开开机广播和待机恢复。即使待机前在使用其他应用，唤醒后也会尝试全屏播放摄像头。请注意画面隐私。</template>
+          <template v-else>开启后将启动页设为央视频直播，同时打开开机广播和待机恢复。即使待机前在使用其他应用，唤醒后也会尝试播放央视频。</template>
+        </p>
         <small>需要单独授权「AutoBackup 电视直播恢复」。此服务不读取屏幕内容、不接管按键，也不授予远程控制权限。</small>
-        <button type="button" role="switch" aria-label="央视频增强恢复" aria-describedby="tv-live-help"
+        <button type="button" role="switch" :aria-label="recoveryName + '增强恢复'" aria-describedby="tv-live-help"
           :aria-checked="state.liveRecovery" :aria-disabled="busy"
           @click="update(state.liveRecovery ? 'liveOff' : 'liveOn')">
-          央视频增强恢复
+          {{ recoveryName }}增强恢复
           <span aria-hidden="true">{{ !state.liveRecovery ? "已关闭" : liveConnected ? "已连接" : "待设置" }}</span>
         </button>
         <template v-if="state.liveRecovery || state.liveAccess">
@@ -127,7 +137,7 @@ onUnmounted(() => {
             <button type="button" :aria-disabled="busy" @click="update('status')">重新检查</button>
           </div>
         </template>
-        <small>切换启动页或关闭电视模式会停用增强恢复。单独关闭后保留启动页、开机广播和待机恢复设置。</small>
+        <small>切换到主应用、浏览器首页或关闭电视模式会停用增强恢复。单独关闭后保留启动页、开机广播和待机恢复设置。</small>
       </template>
       <h3>开机自启</h3>
       <p role="status" :class="{ problem: state.homeMismatch }">
@@ -163,7 +173,8 @@ onUnmounted(() => {
           @click="update(state.wake ? 'wakeOff' : 'wakeOn')">
           待机唤醒时恢复 <span aria-hidden="true">{{ state.wake ? "已开启" : "已关闭" }}</span>
         </button>
-        <small v-if="liveConnected">开启后，电视唤醒时会尝试播放央视频。强行停止应用或系统限制后台启动时可能无法恢复。</small>
+        <small v-if="liveConnected">开启后，电视唤醒时会尝试播放{{ recoveryName }}。强行停止应用或系统限制后台启动时可能无法恢复。</small>
+        <small v-else-if="camera">待机前正在使用 AutoBackup，且应用仍在运行时，唤醒后会尝试全屏恢复摄像头。系统可能限制后台启动。</small>
         <small v-else>待机前正在使用 AutoBackup，且应用仍在运行时，唤醒后会尝试恢复原画面和央视频直播。系统可能限制后台启动。</small>
       </template>
       <div>

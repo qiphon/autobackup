@@ -133,6 +133,13 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         })
     }
 
+    fun dismissForCamera(): Boolean {
+        // Keep open user prompts and any unsaved browser tools intact.
+        if (confirming || panel != null) return false
+        if (!pausedForTools) browser.dismiss()
+        return true
+    }
+
     fun restoreLiveAfterWake(): Boolean {
         if (!television || pausedForTools || panel != null || confirming) return false
         return browserVideo?.restoreLiveAfterWake() == true

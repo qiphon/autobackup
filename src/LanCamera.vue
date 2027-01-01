@@ -31,12 +31,16 @@ let manualNumber = 0;
 let revision = 0;
 
 // Keep only proven logins and previously remembered streams (even if briefly offline).
-function persist(update?: { address: string; login: Login }) {
+function persist(update?: { camera: CameraStream; login: Login }) {
   const saved = streams.value.filter(camera => remembered.has(camera.address)).map(({name, address}) => ({
-    name, address, ...(address === update?.address ? update.login : {}),
+    name, address, ...(address === update?.camera.address ? update.login : {}),
   }));
   const snapshot = saved.length ? {...cameraView(view.value, saved), streams:saved} : null;
-  void savePlayback(props.localIp, snapshot).then(() => { memoryError.value = ""; }).catch(() => {
+  void savePlayback(props.localIp, snapshot).then(() => {
+    memoryError.value = "";
+    // A manual feed that disconnects in standby can now use the native vault.
+    if (update) update.camera.resume = true;
+  }).catch(() => {
     memoryError.value = snapshot
       ? "未能安全保存本次播放，请检查本机凭据库和网络。"
       : "未能清除播放记忆，请重试。";
@@ -46,16 +50,21 @@ function confirmed(index: number, login: Login) {
   const camera = streams.value[index];
   if (!camera) return;
   remembered.add(camera.address);
-  persist({address:camera.address, login});
+  persist({camera, login});
 }
 function changeView(next: CameraView) {
   view.value = cameraView(next, streams.value);
   if (remembered.size) persist();
 }
-async function activate() {
-  if (document.hidden || searching.value || loading) return;
+async function activate(launch?: AbortSignal) {
+  if (document.hidden || searching.value || launch?.aborted) return;
+  if (loading) {
+    // The foreground visibility callback can race an authenticated wake request.
+    if (!launch) return;
+    cancelRestore();
+  }
   if (streams.value.length) {
-    wall.value?.restore();
+    wall.value?.restore(launch, true);
     return;
   }
   entered = true;
@@ -63,15 +72,24 @@ async function activate() {
   const request = ++revision;
   try {
     const saved = await loadPlayback(props.localIp);
-    if (request !== revision || document.hidden) return;
+    if (request !== revision || document.hidden || launch?.aborted) return;
     memoryError.value = "";
-    if (!saved?.streams?.length) return;
+    if (!saved?.streams?.length) {
+      if (launch) error.value = "当前网络没有可恢复的摄像头，请先选择摄像头并播放。";
+      return;
+    }
     view.value = cameraView(saved, saved.streams);
-    play(saved.streams, true);
+    play(saved.streams, true, launch);
   } catch {
     if (request === revision) memoryError.value = "无法读取上次播放，可手动连接摄像头。";
   } finally {
-    if (request === revision) loading = false;
+    if (request === revision) {
+      loading = false;
+      if (launch && !launch.aborted && !document.hidden && !streams.value.length) {
+        searchButton.value?.focus();
+        searchButton.value?.scrollIntoView?.({block:"center"});
+      }
+    }
   }
 }
 defineExpose({ activate, cancelRestore });
@@ -122,7 +140,7 @@ function focusCamera(index: number) {
   });
 }
 
-function play(targets: Camera[], resume = false) {
+function play(targets: Camera[], resume = false, launch?: AbortSignal) {
   if (searching.value || !targets.length) return;
   if (typeof VideoDecoder === "undefined") {
     error.value = "当前系统 WebView 不支持 WebCodecs，无法播放摄像头视频。";
@@ -144,14 +162,14 @@ function play(targets: Camera[], resume = false) {
       const number = /^手动摄像头 (\d+)$/.exec(camera.name);
       if (number) manualNumber = Math.max(manualNumber, Number(number[1]));
     }
-    const account = resume ? {resume:true, localIp:props.localIp}
+    const account = resume ? {resume:true}
       : camera.address === selected ? {username:username.value, password:password.value} : {};
-    streams.value.push({ name:camera.name, address:camera.address, host, ...account });
+    streams.value.push({ name:camera.name, address:camera.address, host, localIp:props.localIp, ...account });
   }
   clearAccount();
   adding.value = false;
   if (resume) void nextTick(() => {
-    if (wall.value && !wall.value.restore()) wall.value.focusCamera(first);
+    if (!launch?.aborted && wall.value && !wall.value.restore(launch)) wall.value.focusCamera(first);
   });
   else focusCamera(first);
 }

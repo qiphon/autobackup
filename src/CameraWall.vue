@@ -19,10 +19,12 @@ const layouts = [
 const dialog = ref<HTMLDialogElement>();
 const grid = ref<HTMLElement>();
 const layout = ref<Layout>();
+const previews = ref<InstanceType<typeof CameraPreview>[]>([]);
 const page = computed(() => props.view.page);
 const pages = computed(() => Math.ceil(props.streams.length / pageSize));
 const first = computed(() => page.value * pageSize);
 const count = computed(() => Math.min(pageSize, props.streams.length - first.value));
+const automaticGrid = computed(() => layout.value === "nine" && props.view.layout === "list" && count.value <= 4);
 const main = computed(() => {
   const address = props.view.featured[page.value];
   const index = props.streams.findIndex(camera => camera.address === address);
@@ -41,14 +43,23 @@ function focusCamera(index: number, retry = false) {
     visible?.scrollIntoView?.({block: "nearest"});
   }
 }
-function restore() {
-  if (!television.value || props.streams.length < 2 || props.view.layout === "list") return false;
-  show(props.view.layout);
+function restore(launch?: AbortSignal, wake = false) {
+  if (!television.value || launch?.aborted) return false;
+  const single = props.streams.length === 1;
+  if (launch) {
+    if (single) focusCamera(0);
+    for (const preview of previews.value) preview.startOnTv(launch, single, wake);
+  }
+  if (single) return !!launch;
+  // A TV startup fills the screen even for the ordinary list. This fallback
+  // should not replace a layout the user explicitly selected.
+  if (props.view.layout === "list" && !launch) return false;
+  show(props.view.layout === "list" ? "nine" : props.view.layout, false);
   return true;
 }
 defineExpose({ focusCamera, restore });
 
-function show(mode: Layout) {
+function show(mode: Layout, remember = true) {
   if (!layout.value) {
     opener = grid.value?.parentElement?.querySelector<HTMLButtonElement>(`[data-layout="${mode}"]`) ?? undefined;
     const panel = dialog.value!;
@@ -56,7 +67,7 @@ function show(mode: Layout) {
     else panel.open = true;
   }
   layout.value = mode;
-  if (mode !== props.view.layout) emit("change", {...props.view, layout: mode});
+  if (remember && mode !== props.view.layout) emit("change", {...props.view, layout: mode});
   void nextTick(() => focusCamera(mode === "featured" ? main.value : first.value));
 }
 function turn(delta: number) {
@@ -108,15 +119,15 @@ watch(television, enabled => { if (!enabled) leave(); });
 
 <template>
   <div class="monitor">
-    <dialog ref="dialog" :role="layout ? 'dialog' : undefined" :aria-modal="layout ? true : undefined"
+    <dialog ref="dialog" data-camera-wall :role="layout ? 'dialog' : undefined" :aria-modal="layout ? true : undefined"
       aria-label="摄像头多画面" @cancel.prevent="leave()"></dialog>
     <!-- Move the existing players into the TV dialog without replacing decoders or canvases. -->
     <Teleport :to="dialog ?? 'body'" :disabled="!layout">
       <div v-if="streams.length > 1" class="toolbar">
-        <strong>{{ streams.length }} 路摄像头</strong>
+        <strong>{{ streams.length }} 路摄像头{{ automaticGrid ? " · 自动布局" : "" }}</strong>
         <template v-if="television">
           <button v-for="item in layouts" :key="item.id" type="button"
-            :data-layout="item.id" :aria-pressed="layout && layout === item.id" @click="show(item.id)">
+            :data-layout="item.id" :aria-pressed="layout && !automaticGrid && layout === item.id" @click="show(item.id)">
             <component :is="item.icon" :size="18" aria-hidden="true" />{{ item.label }}
           </button>
         </template>
@@ -136,8 +147,8 @@ watch(television, enabled => { if (!enabled) leave(); });
           <Square :size="16" aria-hidden="true" />全部停止
         </button>
       </div>
-      <div ref="grid" class="streams" :class="[layout, {quad: !layout && streams.length === 4}]" :data-count="count">
-        <CameraPreview v-for="(camera, index) in streams" :key="camera.address" v-bind="camera"
+      <div ref="grid" class="streams" :class="[layout, {quad: !layout && streams.length === 4, automaticGrid}]" :data-count="count">
+        <CameraPreview ref="previews" v-for="(camera, index) in streams" :key="camera.address" v-bind="camera"
           :channel="index + 1" :off-page="!!layout && (index < first || index >= first + count)"
           :layout="layout" :main="layout === 'featured' && index === main"
           @playing="emit('playing', index, $event)" @promote="promote(index)" @manage="leave(index)"
@@ -165,6 +176,8 @@ dialog .streams {
   grid-template: repeat(3, minmax(0, 1fr)) / repeat(3, minmax(0, 1fr));
   gap: .7rem;
 }
+dialog .automaticGrid { grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr)); }
+dialog .automaticGrid[data-count="2"] { grid-template-rows: minmax(0, 1fr); }
 .featured > [data-main] { grid-area: 1 / 1 / 3 / 3; }
 /* Up to three thumbnails sit to the right. Larger groups also use the bottom row. */
 .featured:is([data-count="2"],[data-count="3"],[data-count="4"]) > [data-main] { grid-row-end: -1; }
