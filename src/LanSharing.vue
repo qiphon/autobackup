@@ -52,6 +52,21 @@ function published(id: string, file: File) {
 }
 const name = ref("");
 const localIp = ref("");
+const camera = ref<InstanceType<typeof LanCamera>>();
+let initialNetwork: Promise<void>;
+let destination = 0;
+function cancelCameraEntry() {
+  destination++;
+  camera.value?.cancelRestore();
+}
+// TV panels are always expanded. Only selecting this destination or entering
+// its controls should start the wall, never an unrelated LAN transfer.
+async function enterCamera() {
+  const entry = destination;
+  await initialNetwork;
+  await nextTick();
+  if (entry === destination) void camera.value?.activate();
+}
 const device = ref<Device | null>(null);
 const pin = ref("");
 const manual = ref(false);
@@ -392,7 +407,8 @@ async function pollStatus() {
 onMounted(() => {
   if ("__TAURI_INTERNALS__" in window)
     stopChat = listen("lan-chat-changed", pollStatus).catch(() => () => {});
-  void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
+  document.addEventListener("reveal-panel", cancelCameraEntry, true);
+  initialNetwork = refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
   timer = setInterval(() => {
     // A trusted desktop may reconnect after startup while the app is
     // minimized. Reconcile both new sessions and revoked grants in that case.
@@ -400,7 +416,11 @@ onMounted(() => {
     if (!document.hidden || persistent) void pollStatus();
   }, 1800);
 });
-onUnmounted(() => { clearInterval(timer); void stopChat?.then(stop => stop()); });
+onUnmounted(() => {
+  document.removeEventListener("reveal-panel", cancelCameraEntry, true);
+  clearInterval(timer);
+  void stopChat?.then(stop => stop());
+});
 </script>
 
 <template>
@@ -432,8 +452,8 @@ onUnmounted(() => { clearInterval(timer); void stopChat?.then(stop => stop()); }
     </FeaturePanel>
 
     <FeaturePanel name="lan-camera" data-lan-section="局域网摄像头" label="局域网摄像头" :icon="Cctv"
-      hint="搜索 ONVIF 设备或播放 RTSP 视频流" collapsed v-slot="{ expanded }">
-      <LanCamera v-if="expanded && visible && !settingsOpen" :local-ip="snapshot?.address?.split(':')[0] || localIp" />
+      hint="搜索 ONVIF 设备或播放 RTSP 视频流" collapsed v-slot="{ expanded }" @activate="enterCamera">
+      <LanCamera v-if="expanded && visible && !settingsOpen" ref="camera" passive :local-ip="snapshot?.address?.split(':')[0] || localIp" />
     </FeaturePanel>
 
     <div v-if="snapshot?.invitation" role="alert" class="pairing">

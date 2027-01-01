@@ -2,12 +2,16 @@
 import { ArrowLeft, ChevronLeft, ChevronRight, Grid3X3, LayoutPanelLeft, Square } from "@lucide/vue";
 import { computed, nextTick, ref, watch } from "vue";
 import CameraPreview from "./CameraPreview.vue";
+import { pageSize, type Camera, type CameraView, type Login } from "./cameraMemory";
 import { television, tvKeyName } from "./tvNavigation";
 
-export type CameraStream = { name: string; address: string; host: string; username?: string; password?: string };
+export type CameraStream = Camera & Partial<Login> & { host: string; resume?: boolean; localIp?: string };
 type Layout = "nine" | "featured";
-const props = defineProps<{ streams: CameraStream[] }>();
-defineEmits<{ started: [index: number]; stop: [index: number]; stopAll: [] }>();
+const props = defineProps<{ streams: CameraStream[]; view: CameraView }>();
+const emit = defineEmits<{
+  started: [index: number]; playing: [index: number, login: Login]; change: [view: CameraView];
+  stop: [index: number]; stopAll: [];
+}>();
 const layouts = [
   { id: "nine", label: "九宫格", icon: Grid3X3 },
   { id: "featured", label: "一大多小", icon: LayoutPanelLeft },
@@ -15,13 +19,15 @@ const layouts = [
 const dialog = ref<HTMLDialogElement>();
 const grid = ref<HTMLElement>();
 const layout = ref<Layout>();
-const page = ref(0);
-const pageSize = 9;
+const page = computed(() => props.view.page);
 const pages = computed(() => Math.ceil(props.streams.length / pageSize));
 const first = computed(() => page.value * pageSize);
 const count = computed(() => Math.min(pageSize, props.streams.length - first.value));
-const featured = ref<number[]>([]);
-const main = computed(() => featured.value[page.value] ?? first.value);
+const main = computed(() => {
+  const address = props.view.featured[page.value];
+  const index = props.streams.findIndex(camera => camera.address === address);
+  return index >= first.value && index < first.value + count.value ? index : first.value;
+});
 let opener: HTMLButtonElement | undefined;
 
 function focusCamera(index: number, retry = false) {
@@ -35,24 +41,34 @@ function focusCamera(index: number, retry = false) {
     visible?.scrollIntoView?.({block: "nearest"});
   }
 }
-defineExpose({ focusCamera });
+function restore() {
+  if (!television.value || props.streams.length < 2 || props.view.layout === "list") return false;
+  show(props.view.layout);
+  return true;
+}
+defineExpose({ focusCamera, restore });
 
-function show(mode: Layout, event: MouseEvent) {
+function show(mode: Layout) {
   if (!layout.value) {
-    opener = event.currentTarget as HTMLButtonElement;
-    page.value = 0;
-    featured.value = [];
+    opener = grid.value?.parentElement?.querySelector<HTMLButtonElement>(`[data-layout="${mode}"]`) ?? undefined;
     const panel = dialog.value!;
     if (panel.showModal) panel.showModal();
     else panel.open = true;
   }
   layout.value = mode;
+  if (mode !== props.view.layout) emit("change", {...props.view, layout: mode});
   void nextTick(() => focusCamera(mode === "featured" ? main.value : first.value));
 }
 function turn(delta: number) {
-  page.value += delta;
+  emit("change", {...props.view, page: page.value + delta});
   void nextTick(() => focusCamera(layout.value === "featured" ? main.value : first.value));
 }
+function promote(index: number) {
+  const featured = [...props.view.featured];
+  featured[page.value] = props.streams[index].address;
+  emit("change", {...props.view, featured});
+}
+// Back closes the viewer to manage cameras, not the saved layout.
 function leave(retry?: number) {
   if (!layout.value) return;
   layout.value = undefined;
@@ -100,7 +116,7 @@ watch(television, enabled => { if (!enabled) leave(); });
         <strong>{{ streams.length }} 路摄像头</strong>
         <template v-if="television">
           <button v-for="item in layouts" :key="item.id" type="button"
-            :aria-pressed="layout && layout === item.id" @click="show(item.id, $event)">
+            :data-layout="item.id" :aria-pressed="layout && layout === item.id" @click="show(item.id)">
             <component :is="item.icon" :size="18" aria-hidden="true" />{{ item.label }}
           </button>
         </template>
@@ -124,7 +140,7 @@ watch(television, enabled => { if (!enabled) leave(); });
         <CameraPreview v-for="(camera, index) in streams" :key="camera.address" v-bind="camera"
           :channel="index + 1" :off-page="!!layout && (index < first || index >= first + count)"
           :layout="layout" :main="layout === 'featured' && index === main"
-          @promote="featured[page] = index" @manage="leave(index)"
+          @playing="emit('playing', index, $event)" @promote="promote(index)" @manage="leave(index)"
           @started="$emit('started', index)" @stop="$emit('stop', index)" />
       </div>
     </Teleport>

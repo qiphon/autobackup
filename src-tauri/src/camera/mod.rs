@@ -1,9 +1,11 @@
-//! Local, user-initiated camera previews. No HTTP listener, file cache or
+//! Local, user-initiated camera previews. No HTTP listener, video cache or
 //! credentials in the player URL. The webview pulls one access unit at a time.
 mod discovery;
 #[cfg(test)]
 mod fixture;
+pub(crate) mod memory;
 mod onvif;
+mod store;
 
 use futures_util::StreamExt;
 use retina::{
@@ -17,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{State, WebviewWindow, ipc::Response};
+use tauri::{Manager, State, WebviewWindow, ipc::Response};
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
     time::timeout,
@@ -52,7 +54,6 @@ fn xml(data: &str) -> Result<Document<'_>, String> {
 
 #[cfg(target_os = "android")]
 async fn request_lan(window: &WebviewWindow) -> Result<(), String> {
-    use tauri::Manager;
     // The user can open this panel without turning on peer sharing first.
     let permission: serde_json::Value =
         crate::lan_sharing::native(window.app_handle(), "requestLan", ()).await?;
@@ -276,6 +277,16 @@ pub async fn camera_discover(
     discovery::discover(local_ip).await
 }
 
+fn check_account(username: &str, password: &str) -> Result<(), String> {
+    if username.len() > 256
+        || password.len() > 1024
+        || (username.is_empty() && !password.is_empty())
+    {
+        return Err("请检查摄像头账号和密码。".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn camera_open(
     window: WebviewWindow,
@@ -283,18 +294,25 @@ pub async fn camera_open(
     address: String,
     username: String,
     password: String,
+    resume: Option<bool>,
+    local_ip: Option<Ipv4Addr>,
 ) -> Result<String, String> {
     main_only(&window)?;
     let (url, ip) = endpoint(&address, None)?;
-    if username.len() > 256
-        || password.len() > 1024
-        || (username.is_empty() && !password.is_empty())
-    {
-        return Err("请检查摄像头账号和密码。".into());
-    }
+    check_account(&username, &password)?;
     #[cfg(target_os = "android")]
     request_lan(&window).await?;
-    let creds = (!username.is_empty()).then_some(Credentials { username, password });
+    let creds = if resume == Some(true) {
+        if !username.is_empty() {
+            return Err("请重新填写摄像头账号和密码。".into());
+        }
+        window
+            .state::<memory::Memory>()
+            .resume(local_ip, &address, ip)
+            .await?
+    } else {
+        (!username.is_empty()).then_some(Credentials { username, password })
+    };
     state.open(url, ip, creds)
 }
 

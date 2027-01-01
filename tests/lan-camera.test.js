@@ -26,15 +26,18 @@ afterEach(() => {
 });
 
 it("discovers only on request, selects an address without connecting and forgets credentials on edits", async () => {
-  invoke.mockResolvedValue([{name: "前门", address}]);
+  invoke.mockImplementation(async cmd => cmd === "camera_discover" ? [{name: "前门", address}] : null);
   view = mount(LanCamera, {props:{localIp:"192.168.1.5"}});
-  expect(invoke).not.toHaveBeenCalled();
+  await flushPromises();
+  expect(calls("camera_discover")).toHaveLength(0);
+  expect(calls("camera_open")).toHaveLength(0);
   await view.get("button").trigger("click");
   await flushPromises();
   expect(invoke).toHaveBeenCalledWith("camera_discover", {localIp:"192.168.1.5"});
   await view.get("[aria-pressed=false]").trigger("click");
   expect(view.get("input[type=url]").element.value).toBe(address);
-  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(calls("camera_discover")).toHaveLength(1);
+  expect(calls("camera_open")).toHaveLength(0);
   await view.get("input[type=password]").setValue("secret");
   await view.get("input[type=url]").setValue(rtsp);
   expect(view.get("input[type=password]").element.value).toBe("");
@@ -45,7 +48,7 @@ it("discovers only on request, selects an address without connecting and forgets
 
 it("offers manual connection when discovery is empty and explains missing video support", async () => {
   vi.stubGlobal("VideoDecoder", undefined);
-  invoke.mockResolvedValue([]);
+  invoke.mockImplementation(async cmd => cmd === "camera_discover" ? [] : null);
   view = mount(LanCamera);
   await view.get("button").trigger("click");
   await flushPromises();
@@ -53,7 +56,8 @@ it("offers manual connection when discovery is empty and explains missing video 
   await view.get("input[type=url]").setValue(rtsp);
   await view.get("form").trigger("submit");
   expect(view.get("[role=alert]").text()).toContain("WebCodecs");
-  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(calls("camera_discover")).toHaveLength(1);
+  expect(calls("camera_open")).toHaveLength(0);
 });
 
 it("renders the binary keyframe and closes the decoder and session when stopped", async () => {
@@ -74,8 +78,16 @@ it("renders the binary keyframe and closes the decoder and session when stopped"
     }
   });
   vi.stubGlobal("EncodedVideoChunk", class { constructor(init) { Object.assign(this,init); } });
-  invoke.mockResolvedValueOnce("id").mockResolvedValueOnce(keyframe(150000))
-    .mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(undefined);
+  let decoded = false;
+  invoke.mockImplementation(async cmd => {
+    if (cmd === "camera_open") return "id";
+    if (cmd === "camera_frame") {
+      if (decoded) return new Promise(() => {});
+      decoded = true;
+      return keyframe(150000);
+    }
+    return null;
+  });
   view = mount(LanCamera);
   await view.get("input[type=url]").setValue(rtsp);
   await view.findAll("input")[1].setValue("viewer");
@@ -89,14 +101,14 @@ it("renders the binary keyframe and closes the decoder and session when stopped"
   expect(view.get("canvas").element.width).toBe(64);
   await view.get("button").trigger("click");
   expect(close).toHaveBeenCalledOnce();
-  expect(invoke).toHaveBeenLastCalledWith("camera_stop",{id:"id"});
+  expect(invoke).toHaveBeenCalledWith("camera_stop",{id:"id"});
   expect(view.get("input[type=password]").element.value).toBe("");
 });
 
 it("closes a late session if the user leaves during connection", async () => {
   vi.stubGlobal("VideoDecoder", class {});
   let finish;
-  invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValue(undefined);
+  invoke.mockImplementation(async cmd => cmd === "camera_open" ? new Promise(resolve => { finish = resolve; }) : null);
   view = mount(LanCamera);
   await view.get("input[type=url]").setValue(rtsp);
   await view.get("form").trigger("submit");
@@ -120,7 +132,32 @@ async function press(text, root = view) {
   await flushPromises();
 }
 
-function mountCameras(open = args => args.address === address ? "front" : "garage", failFrame = "", devices = cameras) {
+const localIp = "192.168.1.5";
+const cameraPanel = () => mount(LanCamera, {attachTo:document.body, props:{localIp}});
+const saves = () => calls("camera_memory").filter(call => call.action === "save").map(call => call.snapshot);
+const clears = () => calls("camera_memory").filter(call => call.action === "clear");
+
+// The native vault only sends the stream identities and presentation back to the UI.
+function memory(saved = null) {
+  return ({action, snapshot}) => {
+    if (action === "load") return saved;
+    if (action === "clear") saved = null;
+    if (action === "save") saved = {
+      ...snapshot,
+      streams: snapshot.streams.map(({name,address}) => ({name,address})),
+    };
+    return null;
+  };
+}
+
+async function revisit() {
+  view.unmount();
+  await flushPromises();
+  view = cameraPanel();
+  await flushPromises();
+}
+
+function mountCameras(open = args => args.address === address ? "front" : "garage", failFrame = "", devices = cameras, remember = memory()) {
   const closed = vi.fn();
   const seen = new Set();
   vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({drawImage:vi.fn()});
@@ -133,6 +170,7 @@ function mountCameras(open = args => args.address === address ? "front" : "garag
     decode(chunk) { this.output({displayWidth:chunk.timestamp,displayHeight:48,close() {}}); }
   });
   invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "camera_memory") return remember(args);
     if (cmd === "camera_discover") return devices;
     if (cmd === "camera_open") return open(args);
     if (cmd === "camera_stop") return;
@@ -142,7 +180,7 @@ function mountCameras(open = args => args.address === address ? "front" : "garag
     seen.add(args.id);
     return keyframe(args.id === "front" ? 64 : 96);
   });
-  view = mount(LanCamera, {attachTo:document.body, props:{localIp:"192.168.1.5"}});
+  view = cameraPanel();
   return closed;
 }
 
@@ -287,7 +325,7 @@ async function playTv(count) {
     name:"镜头" + String(index + 1).padStart(2, "0"),
     address:`http://192.168.1.${index + 20}:8000/onvif/device_service`,
   }));
-  const close = mountCameras(({address}) => devices.find(item => item.address === address).name, "", devices);
+  const close = mountCameras(({address,resume}) => (resume ? "again-" : "") + devices.find(item => item.address === address).name, "", devices);
   await press("搜索摄像头");
   await press("全部播放");
   expect(calls("camera_open")).toHaveLength(count);
@@ -426,4 +464,188 @@ it("returns from a failed TV feed to its own login fields without interrupting h
   expect(tile("前门").get("canvas").element).toBe(front);
   expect(calls("camera_open")).toHaveLength(2);
   expect(stops()).toEqual(["garage"]);
+});
+
+it("remembers a manual RTSP login only after decoding and resumes through the native vault", async () => {
+  const storage = vi.spyOn(Storage.prototype, "setItem");
+  const target = rtsp + "?stream=private-path";
+  mountCameras(({resume}) => resume ? "again" : "first");
+  let output;
+  vi.stubGlobal("VideoDecoder", class {
+    constructor(options) { output = options.output; }
+    configure() {}
+    decode() {}
+    close() {}
+  });
+  await flushPromises();
+  await view.get("input[type=url]").setValue(target);
+  await view.findAll("input")[1].setValue("viewer");
+  await view.get("input[type=password]").setValue("private-login");
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(calls("camera_frame")).toContainEqual({id:"first"});
+  expect(saves()).toEqual([]);
+  output({displayWidth:64,displayHeight:48,close() {}});
+  await flushPromises();
+  expect(saves()).toContainEqual(expect.objectContaining({
+    layout:"list", streams:[expect.objectContaining({address:target,username:"viewer",password:"private-login"})],
+  }));
+  await revisit();
+  expect(calls("camera_open").at(-1)).toEqual({address:target,username:"",password:"",resume:true,localIp});
+  expect(calls("camera_discover")).toEqual([]);
+  expect(clears()).toEqual([]);
+  expect(view.text()).not.toMatch(/private-path|private-login/);
+  expect(JSON.stringify(storage.mock.calls)).not.toMatch(/private-path|private-login/);
+});
+
+it("keeps the last login when a camera fails and updates only after a successful retry", async () => {
+  const saved = {streams:[cameras[0]],layout:"list",page:0,featured:[]};
+  mountCameras(({password}) => password === "new-login" ? "front" : "denied", "denied", cameras, memory(saved));
+  await flushPromises();
+  expect(calls("camera_open")).toEqual([{address,username:"",password:"",resume:true,localIp}]);
+  const front = tile("前门");
+  await front.get("input:not([type=password])").setValue("viewer");
+  await front.get("input[type=password]").setValue("wrong-login");
+  await press("重试", front);
+  expect(saves()).toEqual([]);
+  expect(clears()).toEqual([]);
+  await front.get("input[type=password]").setValue("new-login");
+  await press("重试", front);
+  expect(calls("camera_open").at(-1)).toEqual({address,username:"viewer",password:"new-login"});
+  expect(saves()).toContainEqual(expect.objectContaining({
+    streams:[expect.objectContaining({address,username:"viewer",password:"new-login"})],
+  }));
+  expect(JSON.stringify(saves())).not.toContain("wrong-login");
+});
+
+it("reopens the TV wall at the last page with a separate featured camera per page after exiting to the list", async () => {
+  await playTv(11);
+  const order = calls("camera_open").map(item => item.address);
+  await press("一大多小");
+  await tile("镜头04").get('button[aria-label*="设为主画面"]').trigger("click");
+  await press("下一页", view.get(wall));
+  await tile("镜头11").get('button[aria-label*="设为主画面"]').trigger("click");
+  await press("返回列表", view.get(wall));
+  expect(saves().at(-1)).toMatchObject({layout:"featured", page:1, featured:[order[3],order[10]]});
+  await revisit();
+  expect(calls("camera_discover")).toHaveLength(1);
+  expect(calls("camera_open").slice(11)).toEqual(order.map(address => ({address,username:"",password:"",resume:true,localIp})));
+  expect(visibleFeeds()).toHaveLength(2);
+  expect(mainFeed()[0].text()).toContain("镜头11");
+  await press("上一页", view.get(wall));
+  expect(mainFeed()[0].text()).toContain("镜头04");
+  await press("九宫格", view.get(wall));
+  await revisit();
+  expect(visibleFeeds()).toHaveLength(9);
+  expect(view.get(wall).get('[aria-pressed="true"]').text()).toContain("九宫格");
+  expect(mainFeed()).toHaveLength(0);
+});
+
+it("forgets a manually stopped feed and clears memory when the last one is stopped", async () => {
+  await discoverTwo();
+  await press("全部播放");
+  await press("停止播放", tile("前门"));
+  expect(saves().at(-1).streams.map(item => item.address)).toEqual([second]);
+  await revisit();
+  expect(calls("camera_open").slice(2)).toEqual([{address:second,username:"",password:"",resume:true,localIp}]);
+  await press("停止播放", tile("车库"));
+  expect(clears()).not.toHaveLength(0);
+  await revisit();
+  expect(calls("camera_open")).toHaveLength(3);
+  expect(view.find("[data-camera]").exists()).toBe(false);
+});
+
+it("resumes after a visibility pause but never after Stop All", async () => {
+  await discoverTwo();
+  await press("全部播放");
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await flushPromises();
+  expect(stops()).toEqual(["front","garage"]);
+  expect(clears()).toEqual([]);
+  hidden.mockReturnValue(false);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await flushPromises();
+  expect(calls("camera_open").slice(2)).toEqual(cameras.map(({address}) => ({address,username:"",password:"",resume:true,localIp})));
+  await press("全部停止");
+  expect(clears()).not.toHaveLength(0);
+  await revisit();
+  expect(calls("camera_open")).toHaveLength(4);
+  expect(calls("camera_discover")).toHaveLength(1);
+});
+
+it.each(["离开", "切换网络", "手动搜索"])("ignores a late camera restore after %s", async action => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  mountCameras(undefined, "", cameras, ({action,localIp:ip}) => action === "load" && ip === localIp ? pending : null);
+  await flushPromises();
+  expect(calls("camera_memory")).toContainEqual(expect.objectContaining({action:"load",localIp}));
+  if (action === "离开") {
+    view.unmount();
+    view = undefined;
+  } else if (action === "切换网络") await view.setProps({localIp:"192.168.2.2"});
+  else await press("搜索摄像头");
+  finish({streams:cameras,layout:"list",page:0,featured:[]});
+  await flushPromises();
+  expect(calls("camera_open")).toEqual([]);
+  expect(saves()).toEqual([]);
+  expect(clears()).toEqual([]);
+});
+
+it("does not resume from a camera panel that is only visible alongside unrelated TV controls", async () => {
+  enableTvNavigation();
+  vi.stubGlobal("VideoDecoder", class {});
+  invoke.mockResolvedValue({streams:cameras,layout:"nine",page:0,featured:[]});
+  view = mount(LanCamera, {attachTo:document.body, props:{localIp,passive:true}});
+  await flushPromises();
+  expect(invoke).not.toHaveBeenCalled();
+  expect(view.find(wall).exists()).toBe(false);
+});
+
+it("still plays manually without writing passwords to web storage when the vault is unavailable", async () => {
+  const storage = vi.spyOn(Storage.prototype, "setItem");
+  mountCameras(undefined, "", cameras, () => { throw "凭据库不可用"; });
+  await flushPromises();
+  await view.get("input[type=url]").setValue(rtsp);
+  await view.findAll("input")[1].setValue("viewer");
+  await view.get("input[type=password]").setValue("unavailable-secret");
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  expect(view.get("canvas").element.width).toBe(96);
+  expect(stops()).toEqual([]);
+  expect(JSON.stringify(storage.mock.calls)).not.toContain("unavailable-secret");
+});
+
+it("orders Stop All and a fast return behind a pending vault write", async () => {
+  const store = memory();
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  mountCameras(undefined, "", cameras, async args => {
+    if (args.action === "save") await pending;
+    return store(args);
+  });
+  try {
+    await press("搜索摄像头");
+    await press("全部播放");
+    expect(saves()).not.toHaveLength(0);
+    await press("全部停止");
+    await revisit();
+  } finally {
+    finish();
+  }
+  await flushPromises();
+  expect(calls("camera_memory").slice(-2).map(args => args.action)).toEqual(["clear","load"]);
+  expect(calls("camera_open")).toHaveLength(2);
+  expect(view.find("[data-camera]").exists()).toBe(false);
+});
+
+it("does not clear a previous recording when dismissing a failed manual preview", async () => {
+  mountCameras(() => "failed", "failed");
+  await flushPromises();
+  await view.get("input[type=url]").setValue(rtsp);
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  await press("停止播放");
+  expect(clears()).toEqual([]);
+  expect(saves()).toEqual([]);
 });

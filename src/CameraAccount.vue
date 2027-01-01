@@ -6,7 +6,7 @@ const password = defineModel<string>("password", { required: true });
 <template>
   <div class="account">
     <label>摄像头账号<input v-model="username" maxlength="256" autocapitalize="off" placeholder="按设备要求填写" /></label>
-    <label>密码<input v-model="password" type="password" maxlength="1024" autocomplete="new-password" placeholder="仅本次使用" /></label>
+    <label>密码<input v-model="password" type="password" maxlength="1024" autocomplete="new-password" placeholder="播放成功后安全保存在本机" /></label>
   </div>
 </template>
 

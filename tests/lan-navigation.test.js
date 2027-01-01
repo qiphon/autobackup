@@ -133,3 +133,60 @@ it.each(["android", "ios"])("does not advertise unavailable desktop commands on 
   expect(panel.text()).not.toContain("仅共享键盘");
   expect(panel.text()).not.toContain("双向同步文字剪贴板");
 });
+
+it("waits for LAN status and restores only an explicitly selected TV camera destination", async () => {
+  const {enableTvNavigation, disableTvNavigation} = await import("../src/tvNavigation");
+  enableTvNavigation();
+  let finish;
+  const firstNetwork = new Promise(resolve => { finish = resolve; });
+  const address = "rtsp://192.168.1.21:554/main";
+  const saved = {streams:[{address,name:"前门"}],layout:"list",page:0,featured:[]};
+  invoke.mockReset().mockImplementation(async (cmd, args) => {
+    if (cmd === "lan_sharing_status") return firstNetwork;
+    if (cmd === "camera_memory" && args.action === "load") return saved;
+    if (cmd === "camera_open") return new Promise(() => {});
+    if (cmd === "lan_history") return [];
+    return null;
+  });
+  vi.stubGlobal("VideoDecoder", class {});
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  try {
+    view = mount(LanTransfer, {attachTo:document.body});
+    await flushPromises();
+    await jump("接收文件");
+    expect(invoke.mock.calls.some(([name]) => name === "camera_memory")).toBe(false);
+    await jump("局域网摄像头");
+    expect(invoke.mock.calls.some(([name]) => name === "camera_open")).toBe(false);
+    finish({enabled:true, devices:[], connections:[], address:"192.168.1.3:4433"});
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("camera_memory", {action:"load",localIp:"192.168.1.3"});
+    expect(invoke).toHaveBeenCalledWith("camera_open", {address, resume:true, localIp:"192.168.1.3", username:"",password:""});
+    await jump("局域网摄像头");
+    expect(invoke.mock.calls.filter(([name]) => name === "camera_open")).toHaveLength(1);
+  } finally {
+    delete HTMLElement.prototype.scrollIntoView;
+    vi.unstubAllGlobals();
+    disableTvNavigation();
+  }
+});
+
+it("cancels a pending camera restore when another LAN destination is selected", async () => {
+  await render(false);
+  let finish;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  const previous = invoke.getMockImplementation();
+  invoke.mockClear().mockImplementation((cmd, args) => cmd === "camera_memory" ? delayed : previous(cmd, args));
+  vi.stubGlobal("VideoDecoder", class {});
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  try {
+    await jump("局域网摄像头");
+    expect(invoke).toHaveBeenCalledWith("camera_memory", {action:"load",localIp:"192.168.1.1"});
+    await jump("接收文件");
+    finish({streams:[{name:"前门", address:"rtsp://192.168.1.5/live"}],layout:"list",page:0,featured:[]});
+    await flushPromises();
+    expect(invoke.mock.calls.some(([name]) => name === "camera_open")).toBe(false);
+  } finally {
+    delete HTMLElement.prototype.scrollIntoView;
+    vi.unstubAllGlobals();
+  }
+});

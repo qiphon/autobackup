@@ -151,33 +151,76 @@ final class PermissionsPlugin: Plugin {
         }
     }
 
-    private var baiduKeychainQuery: [String: Any] {
+    private func keychainQuery(_ service: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "com.qiphon.autobackup") + ".baidu-auth",
+            kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "com.qiphon.autobackup") + service,
             kSecAttrAccount as String: "local-session"
         ]
     }
 
     @objc func readBaiduAuth(_ invoke: Invoke) {
-        var query = baiduKeychainQuery
-        query[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound {
-            invoke.resolve([:])
-        } else if status == errSecSuccess, let data = item as? Data,
-                  let value = String(data: data, encoding: .utf8) {
-            invoke.resolve(["value": value])
-        } else {
-            invoke.reject("无法读取安全凭据")
+        readCredential(invoke, service: ".baidu-auth")
+    }
+
+    private struct CameraKeyArgs: Decodable { let clear: Bool }
+    private let cameraService = ".camera-playback-key-v1"
+
+    @objc func cameraKey(_ invoke: Invoke) {
+        do {
+            let args = try invoke.parseArgs(CameraKeyArgs.self)
+            let files = FileManager.default
+            var directory = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                          appropriateFor: nil, create: true)
+                .appendingPathComponent("CameraPlayback", isDirectory: true)
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            var attributes = URLResourceValues()
+            attributes.isExcludedFromBackup = true
+            try directory.setResourceValues(attributes)
+            if args.clear {
+                let status = SecItemDelete(keychainQuery(cameraService) as CFDictionary)
+                guard status == errSecSuccess || status == errSecItemNotFound else {
+                    invoke.reject("无法清除摄像头密钥")
+                    return
+                }
+                invoke.resolve(["directory": directory.path])
+            } else {
+                readCredential(invoke, service: cameraService, directory: directory.path)
+            }
+        } catch {
+            invoke.reject("无法访问摄像头密钥")
         }
     }
 
+    @objc func writeCameraKey(_ invoke: Invoke) {
+        writeCredential(invoke, service: cameraService)
+    }
+
+    private func readCredential(_ invoke: Invoke, service: String, directory: String? = nil) {
+        var query = keychainQuery(service)
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        var result: JsonObject = [:]
+        if let directory = directory { result["directory"] = directory }
+        if status == errSecSuccess, let data = item as? Data,
+           let value = String(data: data, encoding: .utf8) {
+            result["value"] = value
+        } else if status != errSecItemNotFound {
+            invoke.reject("无法读取安全凭据")
+            return
+        }
+        invoke.resolve(result)
+    }
+
     @objc func writeBaiduAuth(_ invoke: Invoke) {
+        writeCredential(invoke, service: ".baidu-auth")
+    }
+
+    private func writeCredential(_ invoke: Invoke, service: String) {
         do {
             let args = try invoke.parseArgs(BaiduAuthArgs.self)
-            let query = baiduKeychainQuery
+            let query = keychainQuery(service)
             var status: OSStatus
             if let value = args.value {
                 let attributes: [String: Any] = [

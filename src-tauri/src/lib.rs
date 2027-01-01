@@ -154,6 +154,7 @@ pub fn run() {
         .manage(input::Input::default())
         .manage(cast::Cast::default())
         .manage(camera::Preview::default())
+        .manage(camera::memory::Memory::default())
         .manage(lan_sharing::Nearby::default())
         .manage(lan_library::Playback::default())
         .invoke_handler(tauri::generate_handler![
@@ -235,6 +236,7 @@ pub fn run() {
             #[cfg(target_os = "android")]
             android_lan::preview_lan_file,
             camera::camera_discover,
+            camera::memory::camera_memory,
             camera::camera_open,
             camera::camera_frame,
             camera::camera_stop,

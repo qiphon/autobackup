@@ -4,9 +4,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import CameraAccount from "./CameraAccount.vue";
 import CameraWall, { type CameraStream } from "./CameraWall.vue";
 import { invoke } from "./diagnostics";
+import { cameraView, listView, loadPlayback, createPlaybackSaver, type Camera, type CameraView, type Login } from "./cameraMemory";
 
-const props = defineProps<{ localIp?: string }>();
-type Camera = { name: string; address: string };
+const props = defineProps<{ localIp?: string; passive?: boolean }>();
+const view = ref(listView());
+const memoryError = ref("");
+const remembered = new Set<string>();
+const savePlayback = createPlaybackSaver();
+let entered = false;
+let resumeOnShow = false;
+let loading = false;
 const devices = ref<Camera[]>();
 const streams = ref<CameraStream[]>([]);
 const playing = computed(() => new Set(streams.value.map(camera => camera.address)));
@@ -23,6 +30,61 @@ const playAllButton = ref<HTMLButtonElement>();
 let manualNumber = 0;
 let revision = 0;
 
+// Keep only proven logins and previously remembered streams (even if briefly offline).
+function persist(update?: { address: string; login: Login }) {
+  const saved = streams.value.filter(camera => remembered.has(camera.address)).map(({name, address}) => ({
+    name, address, ...(address === update?.address ? update.login : {}),
+  }));
+  const snapshot = saved.length ? {...cameraView(view.value, saved), streams:saved} : null;
+  void savePlayback(props.localIp, snapshot).then(() => { memoryError.value = ""; }).catch(() => {
+    memoryError.value = snapshot
+      ? "未能安全保存本次播放，请检查本机凭据库和网络。"
+      : "未能清除播放记忆，请重试。";
+  });
+}
+function confirmed(index: number, login: Login) {
+  const camera = streams.value[index];
+  if (!camera) return;
+  remembered.add(camera.address);
+  persist({address:camera.address, login});
+}
+function changeView(next: CameraView) {
+  view.value = cameraView(next, streams.value);
+  if (remembered.size) persist();
+}
+async function activate() {
+  if (document.hidden || searching.value || loading) return;
+  if (streams.value.length) {
+    wall.value?.restore();
+    return;
+  }
+  entered = true;
+  loading = true;
+  const request = ++revision;
+  try {
+    const saved = await loadPlayback(props.localIp);
+    if (request !== revision || document.hidden) return;
+    memoryError.value = "";
+    if (!saved?.streams?.length) return;
+    view.value = cameraView(saved, saved.streams);
+    play(saved.streams, true);
+  } catch {
+    if (request === revision) memoryError.value = "无法读取上次播放，可手动连接摄像头。";
+  } finally {
+    if (request === revision) loading = false;
+  }
+}
+defineExpose({ activate, cancelRestore });
+function manual() {
+  entered = true;
+  cancelRestore();
+}
+function cancelRestore() {
+  if (loading) {
+    ++revision;
+    loading = false;
+  }
+}
 function clearAccount() {
   username.value = password.value = error.value = "";
 }
@@ -32,6 +94,7 @@ function choose(target: string) {
 }
 async function search() {
   if (searching.value) return;
+  manual();
   const request = ++revision;
   const restoreFocus = document.activeElement === searchButton.value;
   searching.value = true;
@@ -59,12 +122,13 @@ function focusCamera(index: number) {
   });
 }
 
-function play(targets: Camera[]) {
+function play(targets: Camera[], resume = false) {
   if (searching.value || !targets.length) return;
   if (typeof VideoDecoder === "undefined") {
     error.value = "当前系统 WebView 不支持 WebCodecs，无法播放摄像头视频。";
     return;
   }
+  if (!resume) manual();
   const selected = address.value.trim();
   const first = streams.value.length;
   const added = new Set(playing.value);
@@ -75,12 +139,21 @@ function play(targets: Camera[]) {
     // Show only the host. Manual RTSP paths and queries can be private.
     try { host = new URL(camera.address).host; } catch { /* Native validation reports an invalid address. */ }
     // Never reuse the selected device's credentials on another discovered host.
-    const account = camera.address === selected ? { username: username.value, password: password.value } : {};
-    streams.value.push({ ...camera, host, ...account });
+    if (resume) {
+      remembered.add(camera.address);
+      const number = /^手动摄像头 (\d+)$/.exec(camera.name);
+      if (number) manualNumber = Math.max(manualNumber, Number(number[1]));
+    }
+    const account = resume ? {resume:true, localIp:props.localIp}
+      : camera.address === selected ? {username:username.value, password:password.value} : {};
+    streams.value.push({ name:camera.name, address:camera.address, host, ...account });
   }
   clearAccount();
   adding.value = false;
-  focusCamera(first);
+  if (resume) void nextTick(() => {
+    if (wall.value && !wall.value.restore()) wall.value.focusCamera(first);
+  });
+  else focusCamera(first);
 }
 function playOne() {
   const target = address.value.trim();
@@ -88,41 +161,65 @@ function playOne() {
   play([devices.value?.find(camera => camera.address === target) ?? {name:"手动摄像头 " + ++manualNumber, address:target}]);
 }
 function stop(index: number) {
-  streams.value.splice(index, 1);
-  if (!streams.value.length) adding.value = false;
+  const [removed] = streams.value.splice(index, 1);
+  view.value = cameraView(view.value, streams.value);
+  if (remembered.delete(removed.address)) persist();
+  if (!streams.value.length) {
+    adding.value = false;
+    view.value = listView();
+  }
   focusCamera(index);
 }
-function stopAll() {
+function release() {
   ++revision;
+  loading = false;
+  remembered.clear();
+  view.value = listView();
   searching.value = adding.value = false;
   // Each keyed preview owns its decoder and closes even a late session on unmount.
   streams.value = [];
   clearAccount();
+}
+function stopAll() {
+  const forget = remembered.size > 0;
+  release();
+  if (forget) persist();
+  focusCamera(0);
 }
 function toggleAdd() {
   adding.value = !adding.value;
   choose("");
   if (adding.value) void nextTick(() => searchButton.value?.focus());
 }
-function hide() {
-  if (document.hidden) stopAll();
+function visibility() {
+  if (document.hidden) {
+    resumeOnShow = !!streams.value.length || loading;
+    release();
+  } else if (resumeOnShow) {
+    resumeOnShow = false;
+    void activate();
+  }
 }
 watch(() => props.localIp, () => {
-  stopAll();
+  resumeOnShow = entered = false;
+  release();
   devices.value = undefined;
   address.value = "";
 });
-onMounted(() => document.addEventListener("visibilitychange", hide));
+onMounted(() => {
+  document.addEventListener("visibilitychange", visibility);
+  if (!props.passive) void activate();
+});
 onBeforeUnmount(() => {
-  document.removeEventListener("visibilitychange", hide);
-  stopAll();
+  document.removeEventListener("visibilitychange", visibility);
+  release();
 });
 </script>
 
 <template>
   <template v-if="streams.length">
-    <CameraWall ref="wall" :streams="streams" @started="streams[$event].password = ''"
-      @stop="stop" @stop-all="stopAll(); focusCamera(0)" />
+    <CameraWall ref="wall" :streams="streams" :view="view" @started="streams[$event].password = ''"
+      @playing="confirmed" @change="changeView" @stop="stop" @stop-all="stopAll" />
     <div class="actions">
       <button type="button" :disabled="searching" :aria-expanded="adding" @click="toggleAdd">
         <Plus :size="16" aria-hidden="true" />{{ adding ? "取消添加" : "添加摄像头" }}
@@ -134,7 +231,7 @@ onBeforeUnmount(() => {
   </template>
   <div v-if="!streams.length || adding" class="camera">
     <div class="actions">
-      <button ref="searchButton" type="button" :disabled="searching" @click="search">
+      <button ref="searchButton" type="button" :disabled="searching" @pointerdown="manual" @focus="!entered && activate()" @click="search">
         <Search :size="16" aria-hidden="true" />{{ searching ? "正在搜索…" : "搜索摄像头" }}
       </button>
       <button v-if="devices && devices.length > 1 && remaining.length" ref="playAllButton" type="button" class="primary"
@@ -151,7 +248,7 @@ onBeforeUnmount(() => {
         <span>{{ item.name }}<small>{{ item.address.split('/')[2] }}</small></span>
       </button>
     </div>
-    <form autocomplete="off" @submit.prevent="playOne">
+    <form autocomplete="off" @input="manual" @submit.prevent="playOne">
       <label>ONVIF 服务地址或 RTSP 视频流
         <input v-model="address" maxlength="2048" required type="url" spellcheck="false" autocapitalize="off"
           placeholder="rtsp://192.168.1.20:554/stream" @input="clearAccount" />
@@ -165,6 +262,11 @@ onBeforeUnmount(() => {
         <small>请核对设备 IP，仅在可信网络查看已获授权的画面。RTSP 视频未加密。</small>
       </div>
     </form>
+  </div>
+  <small>本机安全保存上次播放的摄像头、登录信息和布局。下次进入时自动播放，停止播放会删除对应记忆。</small>
+  <div v-if="memoryError" class="actions">
+    <p role="alert" class="error">{{ memoryError }}</p>
+    <button v-if="!streams.length" type="button" @click="manual(); persist()">清除播放记忆</button>
   </div>
   <p v-if="error" role="alert" class="error">{{ error }}</p>
 </template>

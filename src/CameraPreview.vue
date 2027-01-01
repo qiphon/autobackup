@@ -2,6 +2,7 @@
 import { Maximize, RefreshCw, Square } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import CameraAccount from "./CameraAccount.vue";
+import type { Login } from "./cameraMemory";
 import TvFullscreen from "./TvFullscreen.vue";
 import { invoke } from "./diagnostics";
 import { television } from "./tvNavigation";
@@ -9,9 +10,10 @@ import { enterTvFullscreen, exitTvFullscreen } from "./tvMedia";
 
 const props = defineProps<{
   name: string; address: string; host: string; username?: string; password?: string;
+  resume?: boolean; localIp?: string;
   channel: number; layout?: "nine" | "featured"; main?: boolean; offPage: boolean;
 }>();
-const emit = defineEmits<{ started: []; stop: []; promote: []; manage: [] }>();
+const emit = defineEmits<{ started: []; playing: [login: Login]; stop: []; promote: []; manage: [] }>();
 const username = ref(props.username ?? "");
 const password = ref(props.password ?? "");
 const error = ref("");
@@ -55,8 +57,10 @@ async function play() {
   const request = ++revision;
   error.value = fullscreenError.value = "";
   try {
+    const resume = props.resume && !username.value.trim() && !password.value;
+    let login: Login | undefined = resume ? undefined : {username: username.value.trim(), password: password.value};
     const opening = invoke<string>("camera_open", {
-      address: props.address, username: username.value.trim(), password: password.value,
+      address: props.address, ...(login ?? {username:"", password:"", resume:true, localIp:props.localIp || null}),
     });
     password.value = "";
     const id = await opening;
@@ -72,7 +76,13 @@ async function play() {
       output(frame) {
         try {
           // Keep the reference frames for instant page changes, but skip hidden canvas uploads.
-          if (request !== revision || props.offPage) return;
+          if (request !== revision) return;
+          // camera_open only allocates a session. A decoded frame confirms the login.
+          if (login) {
+            emit("playing", login);
+            login = undefined;
+          }
+          if (props.offPage) return;
           if (screen.width !== frame.displayWidth) screen.width = frame.displayWidth;
           if (screen.height !== frame.displayHeight) screen.height = frame.displayHeight;
           context.drawImage(frame, 0, 0);

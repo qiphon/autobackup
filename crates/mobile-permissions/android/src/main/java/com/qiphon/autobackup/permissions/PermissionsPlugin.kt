@@ -91,6 +91,11 @@ class BaiduAuthArgs {
 }
 
 @InvokeArg
+class CameraKeyArgs {
+    var clear: Boolean = false
+}
+
+@InvokeArg
 class LanCopyArgs {
     lateinit var text: String
 }
@@ -979,6 +984,35 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             try {
                 invoke.resolve(CloudTargets.manage(host.applicationContext, org.json.JSONObject(requireNotNull(value))))
             } catch (_: Exception) { invoke.reject("无法访问云盘凭据") }
+        }
+    }
+
+    // Keep camera keys separate from account recovery and cloud backup.
+    private val cameraKeyStore by lazy { BaiduAuthStore(host.applicationContext, "camera-playback-key-v1") }
+
+    @Command
+    fun cameraKey(invoke: Invoke) {
+        val clear = invoke.parseArgs(CameraKeyArgs::class.java).clear
+        authWorker.execute {
+            try {
+                if (clear) cameraKeyStore.write(null)
+                val key = if (clear) null else cameraKeyStore.read()
+                invoke.resolve(JSObject().apply {
+                    put("directory", host.applicationContext.noBackupFilesDir.absolutePath)
+                    if (key != null) put("value", key)
+                })
+            } catch (_: Exception) { invoke.reject("无法访问摄像头密钥") }
+        }
+    }
+
+    @Command
+    fun writeCameraKey(invoke: Invoke) {
+        val key = invoke.parseArgs(BaiduAuthArgs::class.java).value
+        authWorker.execute {
+            try {
+                cameraKeyStore.write(requireNotNull(key))
+                invoke.resolve(JSObject())
+            } catch (_: Exception) { invoke.reject("无法保存摄像头密钥") }
         }
     }
 

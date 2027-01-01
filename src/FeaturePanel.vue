@@ -13,6 +13,7 @@ const props = defineProps<{
   pinned?: boolean;
   bare?: boolean;
 }>();
+const emit = defineEmits<{ activate: [] }>();
 const id = useId();
 const key = "autobackup.panel." + props.name;
 
@@ -30,10 +31,14 @@ const expanded = computed(() => fixed.value || (preferred.value ?? !props.collap
 function toggle() {
   if (fixed.value) return;
   preferred.value = !expanded.value;
+  if (preferred.value) emit("activate");
   try { localStorage.setItem(key, preferred.value ? "open" : "closed"); } catch { /* Session only. */ }
 }
 // Navigation should reveal a destination without overwriting the saved preference.
-function reveal() { preferred.value = true; }
+function reveal() {
+  preferred.value = true;
+  emit("activate");
+}
 defineExpose({ reveal, expanded });
 </script>
 
