@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { Maximize, RefreshCw, Square } from "@lucide/vue";
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import CameraAccount from "./CameraAccount.vue";
 import TvFullscreen from "./TvFullscreen.vue";
 import { invoke } from "./diagnostics";
 import { television } from "./tvNavigation";
+import { enterTvFullscreen, exitTvFullscreen } from "./tvMedia";
 
-const props = defineProps<{ name: string; address: string; host: string; username?: string; password?: string }>();
-const emit = defineEmits<{ started: []; stop: [] }>();
+const props = defineProps<{
+  name: string; address: string; host: string; username?: string; password?: string;
+  channel: number; layout?: "nine" | "featured"; main?: boolean; offPage: boolean;
+}>();
+const emit = defineEmits<{ started: []; stop: []; promote: []; manage: [] }>();
 const username = ref(props.username ?? "");
 const password = ref(props.password ?? "");
 const error = ref("");
@@ -15,6 +19,14 @@ const fullscreenError = ref("");
 const ready = ref(false);
 const canvas = ref<HTMLCanvasElement>();
 const stopButton = ref<HTMLButtonElement>();
+const tile = ref<HTMLButtonElement>();
+const promote = computed(() => props.layout === "featured" && !props.main);
+const action = computed(() => error.value ? "返回列表重试" : promote.value ? "设为主画面" : "全屏");
+function select() {
+  if (error.value) emit("manage");
+  else if (promote.value) emit("promote");
+  else if (ready.value && canvas.value && tile.value) enterTvFullscreen(canvas.value, tile.value);
+}
 const canExpand = document.fullscreenEnabled;
 const decodeError = "当前设备无法解码此视频，请尝试摄像头的 H.264 子码流。";
 let revision = 0;
@@ -25,6 +37,7 @@ function close(id: string) {
   void invoke("camera_stop", { id }).catch(() => {});
 }
 function release() {
+  if (tile.value) exitTvFullscreen(tile.value);
   ++revision;
   if (session) close(session);
   session = undefined;
@@ -58,7 +71,8 @@ async function play() {
     decoder = new VideoDecoder({
       output(frame) {
         try {
-          if (request !== revision) return;
+          // Keep the reference frames for instant page changes, but skip hidden canvas uploads.
+          if (request !== revision || props.offPage) return;
           if (screen.width !== frame.displayWidth) screen.width = frame.displayWidth;
           if (screen.height !== frame.displayHeight) screen.height = frame.displayHeight;
           context.drawImage(frame, 0, 0);
@@ -116,18 +130,26 @@ onBeforeUnmount(release);
 </script>
 
 <template>
-  <section data-camera :aria-label="name + ' ' + host">
-    <header><strong class="file-name" :title="name">{{ name }}</strong><small>{{ host }}</small></header>
-    <form v-if="error" autocomplete="off" @submit.prevent="retry">
+  <section v-show="!offPage" data-camera :class="{ compact: layout }" :data-main="main ? '' : undefined" :aria-label="name + ' ' + host">
+    <header v-if="!layout"><strong class="file-name" :title="name">{{ name }}</strong><small>{{ host }}</small></header>
+    <form v-if="error && !layout" autocomplete="off" @submit.prevent="retry">
       <p role="alert" class="error">{{ error }}</p>
       <CameraAccount v-model:username="username" v-model:password="password" />
       <button type="submit" class="retry"><RefreshCw :size="16" aria-hidden="true" />重试</button>
     </form>
-    <div v-else class="preview">
+    <div v-else-if="!error" class="preview">
       <canvas ref="canvas" :aria-label="name + ' 实时画面'"></canvas>
       <span v-if="!ready" role="status">正在连接摄像头，等待首帧…</span>
     </div>
-    <div class="actions">
+    <button v-if="layout" ref="tile" type="button" class="tile" :aria-label="name + ' ' + host + ' ' + action" @click="select">
+      <span v-if="error" class="failed">无法播放 · 返回列表重试</span>
+      <span class="caption">
+        <span v-if="main" class="badge">主画面</span>
+        <span class="file-name">{{ channel }} · {{ name }}</span>
+        <span v-if="!error" class="hint">{{ action }}</span>
+      </span>
+    </button>
+    <div v-else class="actions">
       <button type="button" ref="stopButton" @click="emit('stop')"><Square :size="16" aria-hidden="true" />停止播放</button>
       <TvFullscreen v-if="television && ready" :target="canvas" :label="name + ' 全屏'" />
       <button v-else-if="canExpand && ready" type="button"
@@ -148,4 +170,20 @@ header strong { flex: 1 1 7em; }
   padding: 0; background: #09090b; color: white; border-radius: var(--radius); overflow: hidden; }
 .preview span { padding: 8px; text-align: center; font-size: 14px; }
 canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+.compact { position: relative; display: block; min-height: 0; background: #09090b; border-radius: var(--radius); }
+.compact .preview { width: 100%; height: 100%; aspect-ratio: auto; }
+.compact .tile {
+  position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0;
+  color: white; background: transparent; box-shadow: none;
+}
+.caption {
+  display: flex; align-items: center; gap: .5rem; position: absolute; inset: auto 0 0;
+  background: linear-gradient(transparent, rgb(0 0 0 / .82)); border-radius: 0 0 var(--radius) var(--radius);
+  padding: 1.3rem .65rem .45rem; text-shadow: 0 1px 3px #000;
+}
+.badge, .hint { flex: none; font-size: .85em; }
+.badge { background: var(--primary); color: var(--primary-foreground); border-radius: .3rem; padding: .1em .4em; text-shadow: none; }
+.hint { margin-left: auto; display: none; }
+.tile:is(:focus,:hover) .hint { display: inline; }
+.failed { font-size: .9em; padding-bottom: 1.5rem; }
 </style>

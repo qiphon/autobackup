@@ -1,0 +1,169 @@
+<script setup lang="ts">
+import { ArrowLeft, ChevronLeft, ChevronRight, Grid3X3, LayoutPanelLeft, Square } from "@lucide/vue";
+import { computed, nextTick, ref, watch } from "vue";
+import CameraPreview from "./CameraPreview.vue";
+import { television, tvKeyName } from "./tvNavigation";
+
+export type CameraStream = { name: string; address: string; host: string; username?: string; password?: string };
+type Layout = "nine" | "featured";
+const props = defineProps<{ streams: CameraStream[] }>();
+defineEmits<{ started: [index: number]; stop: [index: number]; stopAll: [] }>();
+const layouts = [
+  { id: "nine", label: "九宫格", icon: Grid3X3 },
+  { id: "featured", label: "一大多小", icon: LayoutPanelLeft },
+] as const;
+const dialog = ref<HTMLDialogElement>();
+const grid = ref<HTMLElement>();
+const layout = ref<Layout>();
+const page = ref(0);
+const pageSize = 9;
+const pages = computed(() => Math.ceil(props.streams.length / pageSize));
+const first = computed(() => page.value * pageSize);
+const count = computed(() => Math.min(pageSize, props.streams.length - first.value));
+const featured = ref<number[]>([]);
+const main = computed(() => featured.value[page.value] ?? first.value);
+let opener: HTMLButtonElement | undefined;
+
+function focusCamera(index: number, retry = false) {
+  const wall = grid.value;
+  const tiles = wall?.querySelectorAll<HTMLElement>("[data-camera]");
+  const tile = tiles?.[Math.min(index, tiles.length - 1)];
+  const target = tile?.querySelector<HTMLElement>(retry ? "input" : "button");
+  target?.focus({preventScroll: true});
+  if (!layout.value) {
+    const visible = wall && wall.offsetHeight <= window.innerHeight ? wall : tile;
+    visible?.scrollIntoView?.({block: "nearest"});
+  }
+}
+defineExpose({ focusCamera });
+
+function show(mode: Layout, event: MouseEvent) {
+  if (!layout.value) {
+    opener = event.currentTarget as HTMLButtonElement;
+    page.value = 0;
+    featured.value = [];
+    const panel = dialog.value!;
+    if (panel.showModal) panel.showModal();
+    else panel.open = true;
+  }
+  layout.value = mode;
+  void nextTick(() => focusCamera(mode === "featured" ? main.value : first.value));
+}
+function turn(delta: number) {
+  page.value += delta;
+  void nextTick(() => focusCamera(layout.value === "featured" ? main.value : first.value));
+}
+function leave(retry?: number) {
+  if (!layout.value) return;
+  layout.value = undefined;
+  const panel = dialog.value;
+  if (panel?.open) {
+    if (panel.close) panel.close();
+    else panel.open = false;
+  }
+  const button = opener;
+  opener = undefined;
+  void nextTick(() => {
+    if (retry !== undefined) focusCamera(retry, true);
+    else if (button?.isConnected) button.focus();
+  });
+}
+function back(event: Event) {
+  if (event.defaultPrevented) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (!(event instanceof KeyboardEvent && event.repeat)) leave();
+}
+function keydown(event: KeyboardEvent) {
+  if (["Escape", "Back", "GoBack", "BrowserBack"].includes(tvKeyName(event))) back(event);
+}
+// TV navigation handles single-camera fullscreen first, then the wall, then the app.
+watch(() => !!layout.value, (open, _, cleanup) => {
+  if (!open) return;
+  window.addEventListener("autobackup-back", back, true);
+  window.addEventListener("keydown", keydown, true);
+  cleanup(() => {
+    window.removeEventListener("autobackup-back", back, true);
+    window.removeEventListener("keydown", keydown, true);
+  });
+});
+watch(television, enabled => { if (!enabled) leave(); });
+</script>
+
+<template>
+  <div class="monitor">
+    <dialog ref="dialog" :role="layout ? 'dialog' : undefined" :aria-modal="layout ? true : undefined"
+      aria-label="摄像头多画面" @cancel.prevent="leave()"></dialog>
+    <!-- Move the existing players into the TV dialog without replacing decoders or canvases. -->
+    <Teleport :to="dialog ?? 'body'" :disabled="!layout">
+      <div v-if="streams.length > 1" class="toolbar">
+        <strong>{{ streams.length }} 路摄像头</strong>
+        <template v-if="television">
+          <button v-for="item in layouts" :key="item.id" type="button"
+            :aria-pressed="layout && layout === item.id" @click="show(item.id, $event)">
+            <component :is="item.icon" :size="18" aria-hidden="true" />{{ item.label }}
+          </button>
+        </template>
+        <template v-if="layout">
+          <template v-if="pages > 1">
+            <button type="button" :disabled="page === 0" @click="turn(-1)">
+              <ChevronLeft :size="16" aria-hidden="true" />上一页
+            </button>
+            <span role="status">{{ page + 1 }} / {{ pages }}</span>
+            <button type="button" :disabled="page + 1 === pages" @click="turn(1)">
+              下一页<ChevronRight :size="16" aria-hidden="true" />
+            </button>
+          </template>
+          <button type="button" @click="leave()"><ArrowLeft :size="16" aria-hidden="true" />返回列表</button>
+        </template>
+        <button v-else type="button" @click="$emit('stopAll')">
+          <Square :size="16" aria-hidden="true" />全部停止
+        </button>
+      </div>
+      <div ref="grid" class="streams" :class="[layout, {quad: !layout && streams.length === 4}]" :data-count="count">
+        <CameraPreview v-for="(camera, index) in streams" :key="camera.address" v-bind="camera"
+          :channel="index + 1" :off-page="!!layout && (index < first || index >= first + count)"
+          :layout="layout" :main="layout === 'featured' && index === main"
+          @promote="featured[page] = index" @manage="leave(index)"
+          @started="$emit('started', index)" @stop="$emit('stop', index)" />
+      </div>
+    </Teleport>
+  </div>
+</template>
+
+<style scoped>
+.monitor, .streams { display: grid; min-width: 0; gap: 12px; }
+.toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.toolbar strong { margin-right: auto; }
+.streams { grid-template-columns: repeat(auto-fit,minmax(min(100%, 18rem),1fr)); gap: 18px 12px; }
+.quad {
+  grid-template-columns: repeat(auto-fit,minmax(min(100%, max(18rem, 34%)),1fr));
+  width: 100%; max-width: max(40rem, calc((100vh - 14rem) * 16 / 9)); margin-inline: auto;
+}
+dialog[open] {
+  position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  margin: 0; padding: .8rem; border: 0; color: var(--foreground); background: var(--background);
+  display: grid; grid-template-rows: auto minmax(0, 1fr); gap: .8rem; overflow: hidden;
+}
+dialog .streams {
+  grid-template: repeat(3, minmax(0, 1fr)) / repeat(3, minmax(0, 1fr));
+  gap: .7rem;
+}
+.featured > [data-main] { grid-area: 1 / 1 / 3 / 3; }
+/* Up to three thumbnails sit to the right. Larger groups also use the bottom row. */
+.featured:is([data-count="2"],[data-count="3"],[data-count="4"]) > [data-main] { grid-row-end: -1; }
+.featured[data-count="2"] > :not([data-main]) { grid-area: 2 / 3; }
+.featured[data-count="3"] { grid-template-rows: repeat(2, minmax(0, 1fr)); }
+dialog .featured:is([data-count="7"],[data-count="8"],[data-count="9"]) {
+  grid-template: repeat(4, minmax(0, 1fr)) / repeat(4, minmax(0, 1fr));
+}
+.featured:is([data-count="7"],[data-count="8"]) > [data-main] { grid-area: 1 / 1 / 4 / 4; }
+dialog .featured[data-count="9"] { grid-template-rows: repeat(4, minmax(0, 3fr)) minmax(0, 4fr); }
+.featured[data-count="9"] > [data-main] { grid-area: 1 / 1 / 5 / 4; }
+dialog .streams[data-count="1"] > [data-camera] { grid-area: 1 / 1 / -1 / -1; }
+@media (max-width: 760px) {
+  dialog .toolbar strong, dialog .toolbar svg { display: none; }
+  dialog .toolbar { gap: 6px; }
+  dialog .toolbar button { padding: 5px 8px; }
+}
+</style>

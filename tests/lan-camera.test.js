@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
 import LanCamera from "../src/LanCamera.vue";
+import { disableTvNavigation, enableTvNavigation } from "../src/tvNavigation";
 
 vi.mock("@tauri-apps/api/core", () => ({invoke: vi.fn()}));
 let view;
@@ -18,6 +19,7 @@ function keyframe(timestamp) {
 afterEach(() => {
   view?.unmount();
   view = undefined;
+  disableTvNavigation();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   invoke.mockReset();
@@ -118,7 +120,7 @@ async function press(text, root = view) {
   await flushPromises();
 }
 
-function mountCameras(open = args => args.address === address ? "front" : "garage", failFrame = "") {
+function mountCameras(open = args => args.address === address ? "front" : "garage", failFrame = "", devices = cameras) {
   const closed = vi.fn();
   const seen = new Set();
   vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({drawImage:vi.fn()});
@@ -131,7 +133,7 @@ function mountCameras(open = args => args.address === address ? "front" : "garag
     decode(chunk) { this.output({displayWidth:chunk.timestamp,displayHeight:48,close() {}}); }
   });
   invoke.mockImplementation(async (cmd, args) => {
-    if (cmd === "camera_discover") return cameras;
+    if (cmd === "camera_discover") return devices;
     if (cmd === "camera_open") return open(args);
     if (cmd === "camera_stop") return;
     if (cmd !== "camera_frame") throw new Error("Unexpected command " + cmd);
@@ -272,4 +274,156 @@ it("adds a second manual RTSP feed without discovery or reusing the previous log
   expect(stops()).toEqual([]);
   await press("全部停止");
   expect(stops()).toEqual(["front","garage"]);
+});
+
+const wall = '[role="dialog"][aria-modal="true"]';
+const back = () => !window.dispatchEvent(new Event("autobackup-back", {cancelable:true}));
+const visibleFeeds = () => view.get(wall).findAll("[data-camera]").filter(item => item.isVisible());
+const mainFeed = () => visibleFeeds().filter(item => item.element.hasAttribute("data-main"));
+
+async function playTv(count) {
+  enableTvNavigation();
+  const devices = Array.from({length:count}, (_,index) => ({
+    name:"镜头" + String(index + 1).padStart(2, "0"),
+    address:`http://192.168.1.${index + 20}:8000/onvif/device_service`,
+  }));
+  const close = mountCameras(({address}) => devices.find(item => item.address === address).name, "", devices);
+  await press("搜索摄像头");
+  await press("全部播放");
+  expect(calls("camera_open")).toHaveLength(count);
+  return close;
+}
+
+it("offers TV layouts only for multiple cameras on a TV", async () => {
+  await discoverTwo();
+  await press("全部播放");
+  expect(view.text()).not.toMatch(/九宫格|一大多小/);
+  enableTvNavigation();
+  await flushPromises();
+  expect(view.text()).toContain("九宫格");
+  expect(view.text()).toContain("一大多小");
+  await press("停止播放", tile("前门"));
+  expect(view.text()).not.toMatch(/九宫格|一大多小/);
+  expect(view.find(wall).exists()).toBe(false);
+  expect(stops()).toEqual(["front"]);
+});
+
+it("switches TV layouts and promotes a thumbnail with remote OK without recreating any feeds", async () => {
+  const close = await playTv(9);
+  const canvases = view.findAll("canvas").map(item => item.element);
+  expect(canvases).toHaveLength(9);
+  await press("九宫格");
+  expect(visibleFeeds()).toHaveLength(9);
+  expect(mainFeed()).toHaveLength(0);
+  expect(view.get(wall).get('[aria-pressed="true"]').text()).toContain("九宫格");
+  await press("一大多小", view.get(wall));
+  expect(view.get(wall).get('[aria-pressed="true"]').text()).toContain("一大多小");
+  expect(mainFeed()).toHaveLength(1);
+  expect(mainFeed()[0].get("canvas").element).toBe(canvases[0]);
+
+  const promote = tile("镜头09").get('button[aria-label*="设为主画面"]').element;
+  vi.spyOn(promote, "getBoundingClientRect").mockReturnValue(new DOMRect(0,0,120,80));
+  promote.focus();
+  promote.dispatchEvent(new KeyboardEvent("keydown",{key:"DPadCenter",bubbles:true,cancelable:true}));
+  await flushPromises();
+  expect(mainFeed()).toHaveLength(1);
+  expect(mainFeed()[0].get("canvas").element).toBe(canvases[8]);
+  expect(visibleFeeds()).toHaveLength(9);
+  await press("九宫格", view.get(wall));
+  expect(mainFeed()).toHaveLength(0);
+  expect(back()).toBe(true);
+  await flushPromises();
+  expect(view.find(wall).exists()).toBe(false);
+  expect(back()).toBe(false);
+  expect(calls("camera_open")).toHaveLength(9);
+  expect(stops()).toEqual([]);
+  expect(close).not.toHaveBeenCalled();
+  const restored = view.findAll("canvas");
+  canvases.forEach((canvas,i) => expect(restored[i].element).toBe(canvas));
+});
+
+it("pages nine cameras at a time and returns to the list with off-page sessions intact", async () => {
+  const close = await playTv(11);
+  const first = tile("镜头01").get("canvas").element;
+  const tenth = tile("镜头10").get("canvas").element;
+  await press("一大多小");
+  expect(visibleFeeds()).toHaveLength(9);
+  expect(tile("镜头10").isVisible()).toBe(false);
+  await press("下一页", view.get(wall));
+  expect(visibleFeeds()).toHaveLength(2);
+  expect(tile("镜头01").isVisible()).toBe(false);
+  expect(tile("镜头10").text()).toContain("10 · 镜头10");
+  expect(mainFeed()).toHaveLength(1);
+  expect(mainFeed()[0].get("canvas").element).toBe(tenth);
+  await press("九宫格", view.get(wall));
+  expect(visibleFeeds()).toHaveLength(2);
+  await press("上一页", view.get(wall));
+  expect(visibleFeeds()).toHaveLength(9);
+  expect(tile("镜头01").get("canvas").element).toBe(first);
+  await press("返回列表", view.get(wall));
+  expect(view.find(wall).exists()).toBe(false);
+  expect(view.findAll("[data-camera]").filter(item => item.isVisible())).toHaveLength(11);
+  expect(tile("镜头10").get("canvas").element).toBe(tenth);
+  expect(calls("camera_open")).toHaveLength(11);
+  expect(stops()).toEqual([]);
+  expect(close).not.toHaveBeenCalled();
+  await press("停止播放", tile("镜头10"));
+  expect(stops()).toEqual(["镜头10"]);
+  await press("全部停止");
+  expect(new Set(stops()).size).toBe(11);
+  expect(close).toHaveBeenCalledTimes(11);
+});
+
+it("leaves the TV wall and releases even off-page streams when the local network changes", async () => {
+  const close = await playTv(10);
+  await press("九宫格");
+  await press("下一页", view.get(wall));
+  expect(visibleFeeds()).toHaveLength(1);
+  await view.setProps({localIp:"192.168.2.5"});
+  await flushPromises();
+  expect(view.find(wall).exists()).toBe(false);
+  expect(back()).toBe(false);
+  expect(view.find("canvas").exists()).toBe(false);
+  expect(new Set(stops()).size).toBe(10);
+  expect(close).toHaveBeenCalledTimes(10);
+});
+
+it.each(["九宫格", "一大多小"])("backs out of fullscreen to %s before returning to the list", async layout => {
+  await playTv(4);
+  await press(layout);
+  const feed = tile("镜头01");
+  const opener = feed.get('button[aria-label*="全屏"]');
+  opener.element.focus();
+  await opener.trigger("click");
+  expect(feed.get("canvas").element.hasAttribute("data-tv-fullscreen")).toBe(true);
+  expect(back()).toBe(true);
+  await flushPromises();
+  expect(view.find("[data-tv-fullscreen]").exists()).toBe(false);
+  expect(visibleFeeds()).toHaveLength(4);
+  expect(document.activeElement === opener.element).toBe(true);
+  const held = new KeyboardEvent("keydown", {key:"GoBack", repeat:true, cancelable:true, bubbles:true});
+  opener.element.dispatchEvent(held);
+  await flushPromises();
+  expect(held.defaultPrevented).toBe(true);
+  expect(visibleFeeds()).toHaveLength(4);
+  expect(back()).toBe(true);
+  await flushPromises();
+  expect(view.find(wall).exists()).toBe(false);
+  expect(stops()).toEqual([]);
+});
+
+it("returns from a failed TV feed to its own login fields without interrupting healthy streams", async () => {
+  enableTvNavigation();
+  await discoverTwo(undefined, "garage");
+  await press("全部播放");
+  const front = tile("前门").get("canvas").element;
+  await press("九宫格");
+  expect(tile("车库").findAll('input[type="password"]').some(field => field.isVisible())).toBe(false);
+  await press("返回列表重试", tile("车库"));
+  expect(view.find(wall).exists()).toBe(false);
+  expect(tile("车库").get('input[type="password"]').isVisible()).toBe(true);
+  expect(tile("车库").element.contains(document.activeElement)).toBe(true);
+  expect(tile("前门").get("canvas").element).toBe(front);
+  expect(calls("camera_open")).toHaveLength(2);
+  expect(stops()).toEqual(["garage"]);
 });
