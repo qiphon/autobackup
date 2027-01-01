@@ -14,6 +14,9 @@ import { acquireThumbnail } from "./driveThumbnail";
 import { decodeText } from "./driveText";
 import DriveText from "./DriveText.vue";
 import DriveManager from "./DriveManager.vue";
+import DriveFavorites from "./DriveFavorites.vue";
+import DriveFavoriteButton from "./DriveFavoriteButton.vue";
+import { useDriveFavorites } from "./driveFavorites";
 import { child, parent, readPage, type Entry, type DriveChange } from "./driveFiles";
 import PhotoPreview from "./PhotoPreview.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
@@ -29,6 +32,11 @@ function dismiss() {
 type Stream = { ticket: string; url: string; native_video?: boolean; hls?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
+const panel = ref<InstanceType<typeof FeaturePanel>>();
+const listingHeader = ref<HTMLElement>();
+const { favorites, storageNotice, toggle, follow } = useDriveFavorites(!props.gallery);
+const pendingPath = ref("");
+let listingRequest = 0;
 const more = ref(false);
 const loading = ref(false);
 const message = ref("");
@@ -51,6 +59,7 @@ function cancelManagement(refresh: boolean) {
 async function changed(event: DriveChange) {
   operation.value = undefined;
   const { action } = event;
+  follow(directory.value, event);
   // Keep confirmed changes visible even if the subsequent directory read fails.
   if (action === "delete" || action === "move") {
     items.value = items.value.filter(item => item.id !== event.file.id);
@@ -58,8 +67,7 @@ async function changed(event: DriveChange) {
   } else if (action === "rename") {
     event.file.name = event.newName;
   }
-  await load(directory.value);
-  if (disposed) return;
+  if (!await load(directory.value)) return;
   const notice = { mkdir: "已新建文件夹", rename: "已重命名", copy: "已复制", move: "已移动", delete: "已删除" };
   const name = action === "mkdir" ? event.name : action === "copy" || action === "rename" ? event.newName : event.file.name;
   if ((action === "copy" || action === "move") && event.destination !== directory.value) {
@@ -152,28 +160,59 @@ function size(bytes: number) {
   const power = Math.min(3, Math.floor(Math.log(bytes) / Math.log(1024)));
   return (bytes / 1024 ** power).toFixed(1) + ["", " KiB", " MiB", " GiB"][power];
 }
-async function load(path: string, append = false) {
-  if (loading.value) return;
+async function load(path: string, append = false, shortcut = false) {
+  if (loading.value && !shortcut) return false;
+  // A shortcut can supersede the initial root load on a slow connection.
+  const request = ++listingRequest;
+  pendingPath.value = path;
   loading.value = true;
   message.value = "";
+  destination.value = "";
   try {
-    destination.value = "";
     const page = await readPage(path, append ? { items: items.value, offset, more: more.value } : undefined);
+    // Keep the initial root as a fallback if the first shortcut is unavailable.
+    // Once any listing has been displayed, a stale response must never replace it.
+    if (disposed || (request !== listingRequest && (path !== "/" || offset !== 0))) return false;
     items.value = page.items;
     directory.value = path;
     offset = page.offset;
     more.value = page.more;
-  } catch (error) { message.value = String(error); }
-  finally { loading.value = false; }
+  } catch (error) {
+    if (disposed || request !== listingRequest) return false;
+    message.value = shortcut ? "无法打开收藏的文件夹，请检查路径和访问权限。" + String(error) : String(error);
+  } finally {
+    if (request === listingRequest) {
+      loading.value = false;
+      pendingPath.value = "";
+    }
+  }
+  return request === listingRequest;
+}
+function focusListing() {
+  const target = panel.value?.expanded ? listingHeader.value : panel.value?.$el;
+  const button = target?.querySelector("button:enabled");
+  button?.focus({ preventScroll: true });
+  target?.scrollIntoView?.({ block: "nearest" });
+}
+async function openFavorite(path: string) {
+  if (!favorites.value.has(path) || currentFile.value || operation.value) return;
+  panel.value?.reveal();
+  if (pendingPath.value === path) return;
+  const focused = document.activeElement;
+  if (!await load(path, false, true)) return;
+  await nextTick();
+  if (focused === document.activeElement) focusListing();
 }
 async function download(file: Entry) {
   if (saving.value) return;
   destination.value = "";
   saving.value = file.name;
   message.value = "";
-  try { message.value = await invoke<string>("drive_download", { id: file.id, directory: directory.value }); }
-  catch (error) { message.value = String(error); }
+  let result: string;
+  try { result = await invoke<string>("drive_download", { id: file.id, directory: directory.value }); }
+  catch (error) { result = String(error); }
   finally { saving.value = ""; }
+  if (!message.value) message.value = result;
 }
 function release(ticket: string) {
   void invoke("drive_close", { ticket }).catch(() => {});
@@ -498,20 +537,26 @@ onUnmounted(() => { disposed = true; close(); });
 
 <template>
   <section class="drive">
-    <FeaturePanel v-if="!gallery" :inert="!!currentFile" name="drive" label="百度网盘"
+    <DriveFavorites v-if="!gallery" :paths="favorites" :current="directory" :pending="pendingPath"
+      :inert="!!currentFile || !!operation" @open="openFavorite" @remove="toggle" @empty="focusListing" />
+    <p v-if="storageNotice" class="notice" role="status">{{ storageNotice }}</p>
+    <FeaturePanel v-if="!gallery" ref="panel" :inert="!!currentFile" name="drive" label="百度网盘"
       :icon="HardDrive" :note="items.length ? items.length + (more ? '+ 项' : ' 项') : ''"
       :hint="directory === '/' ? '全部文件' : directory">
       <div class="listing">
-        <header>
+        <header ref="listingHeader" :class="{ nested: directory !== '/' }">
           <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
             @click="back"><ArrowLeft :size="18"/></button>
           <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
+          <DriveFavoriteButton v-if="directory !== '/'" :disabled="loading"
+            :saved="favorites.has(directory)" @click="toggle(directory)" />
           <button aria-label="新建文件夹" title="新建文件夹" :disabled="loading || !!saving" @click="manage('mkdir')">
             <FolderPlus :size="18" aria-hidden="true" /><span class="create-label">新建文件夹</span>
           </button>
           <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
         </header>
-        <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+        <p v-if="saving" role="status" class="file-name" :title="saving">正在下载 · {{ saving }}</p>
+        <p v-if="loading || message || !saving" role="status">{{ loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
         <button v-if="destination" class="open-destination" @click="load(destination)"><Folder :size="16"/>打开目标文件夹</button>
         <div v-if="photos.length || hasVideo" class="quality-settings">
           <DriveQuality v-if="hasVideo" video :mode="videoMode" @change="changeQuality(true, $event)" />
@@ -528,7 +573,9 @@ onUnmounted(() => { disposed = true; close(); });
             <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
               {{ playable(file) ? " · 播放" : ["photo", "text"].includes(kind(file)) ? " · 预览" : "" }}</small></span>
           </button>
-          <button v-if="!file.folder" class="file-action" :disabled="!!saving"
+          <DriveFavoriteButton v-if="file.folder" class="file-action" :disabled="loading" :name="file.name"
+            :saved="favorites.has(child(directory, file.name))" @click="toggle(child(directory, file.name))" />
+          <button v-else class="file-action" :disabled="!!saving"
             :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
           <button class="file-action" :disabled="loading || !!saving" aria-haspopup="dialog"
             :aria-label="'更多操作 ' + file.name" title="更多操作" @click="manage('menu', file)"><Ellipsis :size="18" aria-hidden="true"/></button>
@@ -608,6 +655,11 @@ onUnmounted(() => { disposed = true; close(); });
   .create-label, .file-action.remove { display: none; }
   .listing header { gap: 6px; }
   .listing header button { width: 42px; padding: 0; }
+}
+@media (max-width: 420px) {
+  .listing header.nested { flex-wrap: wrap; }
+  .nested strong { flex-basis: 100%; order: -1; }
+  .nested button:first-child { margin-right: auto; }
 }
 .entry-info { flex: 1 1 0%; width: 0; min-width: 0; overflow: hidden; }
 .entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

@@ -1902,6 +1902,35 @@ it("仅含首页的配置确认后生效，旧配置保持本机首页", async (
   expect(invoke).not.toHaveBeenCalledWith("open_browser",{address:homepage});
 });
 
+it.each(["断开连接", "导入加密配置", "仅恢复凭据"])("%s后不向其他网盘账号显示上次收藏的路径", async action => {
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[{id:"42", name:"家庭照片", folder:true}], more:false};
+  const view = await render(App);
+  await click(view, "网盘");
+  await view.get('[aria-label="收藏文件夹 家庭照片"]').trigger("click");
+  const shortcut = '[aria-label="打开 /家庭照片"]';
+  await click(view, "相册备份");
+  await click(view, "网盘");
+  expect(view.find(shortcut).exists()).toBe(true);
+  await click(view, "设置");
+  if (action === "断开连接") {
+    responses.baidu_auth_status = idle;
+    await click(view, action);
+  } else {
+    await view.get("#profile-password").setValue("history-test-pass");
+    responses.local_profile = action === "仅恢复凭据"
+      ? () => { throw "凭据已恢复，但浏览器书签合并失败。"; }
+      : {done:true, folder:"新目录", hasLogin:true};
+    await click(view, "导入加密配置");
+  }
+  view.unmount();
+  responses.baidu_auth_status = connected;
+  const next = await render(App);
+  await click(next, "网盘");
+  expect(next.find(shortcut).exists()).toBe(false);
+  expect(next.find('[aria-label="收藏文件夹 家庭照片"]').exists()).toBe(true);
+});
+
 it("网盘长文件名保留完整标题，紧凑操作按钮有明确的无障碍名称", async () => {
   responses.baidu_auth_status = connected;
   const name = "超长视频文件名" + "abcdefghijklmnop".repeat(8) + ".mp4";

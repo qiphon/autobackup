@@ -14,6 +14,7 @@ import { television, enableTvNavigation, disableTvNavigation } from "./tvNavigat
 import { readTvSettings, type TvSettings } from "./tvSettings";
 import WindowsAdmin from "./WindowsAdmin.vue";
 import Drive from "./Drive.vue";
+import { clearDriveFavorites } from "./driveFavorites";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
 import SystemLog from "./SystemLog.vue";
@@ -295,6 +296,8 @@ function saveBackupFolder() {
 }
 
 watch(status, (next) => {
+  // A new authorization can be for another account using the same App Key.
+  if (next === "pending" || (next === "connected" && !restoringConnection)) clearDriveFavorites();
   if (next === "connected") {
     if (!restoringConnection) void backupConfiguration();
   } else {
@@ -341,7 +344,11 @@ async function reset(forget = false) {
   await run(async () => {
     const clear = forget || status.value === "connected";
     await invoke("baidu_reset_auth", { forget: clear });
-    if (clear) { appKey.value = ""; localStorage.removeItem("autobackup.pending-mode"); }
+    if (clear) {
+      clearDriveFavorites();
+      appKey.value = "";
+      localStorage.removeItem("autobackup.pending-mode");
+    }
     secretKey.value = "";
     status.value = "idle";
     userCode.value = null;
@@ -352,6 +359,7 @@ async function reset(forget = false) {
 const profileRevision = ref(0);
 const fileBusy = ref(false);
 async function restoreProfile(profile: ProfileResult) {
+  clearDriveFavorites();
   if (profile.scopes) saveScopes(profile.scopes);
   if (profile.mode && profile.mode !== "off") localStorage.setItem("autobackup.pending-mode", profile.mode);
   else localStorage.removeItem("autobackup.pending-mode");

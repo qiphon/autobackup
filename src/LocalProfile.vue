@@ -3,6 +3,7 @@ import FeaturePanel from "./FeaturePanel.vue";
 import { ArchiveRestore } from "@lucide/vue";
 import { ref, onMounted } from "vue";
 import { invoke } from "./diagnostics";
+import { clearDriveFavorites } from "./driveFavorites";
 import { readScopes, type ProfileResult } from "./profileSettings";
 
 const props = defineProps<{ folder:string; canExport:boolean; pending:boolean; blocked:boolean }>();
@@ -47,6 +48,8 @@ async function transfer(action:"export"|"import"|"history", historyId?:string) {
     }
   } catch (e) {
     message.value = String(e);
+    // The native importer can replace credentials before merging bookmarks fails.
+    if (message.value.startsWith("凭据已恢复")) clearDriveFavorites();
   } finally {
     password.value = "";
     busy.value = false;
