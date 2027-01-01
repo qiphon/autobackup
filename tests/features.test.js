@@ -2320,6 +2320,59 @@ it("恢复默认浮动按钮外观保留 UA，并应用到当前网页", async (
   expect(invoke).toHaveBeenCalledWith("open_browser", { address:"https://example.org/docs", resume:true, userAgent:"Reader/1" });
 });
 
+it.each(["home", "boot"])("waits for TV startup readiness from %s before opening the live page once", async launch => {
+  responses.screen_platform = "android";
+  let complete;
+  responses.tv_startup = ({action}) => action === "awaitPage"
+    ? new Promise(resolve => { complete = resolve; })
+    : {tv:true, launch, mode:"auto", startPage:"yangshipin", delay:3, network:false};
+  const view = await render(App);
+  expect(invoke).toHaveBeenCalledWith("tv_startup", {action:"awaitPage"});
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "open_browser")).toBe(false);
+  expect(view.text()).toContain("准备打开央视频");
+  complete({ready:true});
+  await flushPromises();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "open_browser")).toHaveLength(1);
+  expect(view.text()).not.toContain("准备打开央视频");
+});
+
+it("keeps a delayed TV startup when unlocking makes the app visible", async () => {
+  responses.screen_platform = "android";
+  let complete;
+  responses.tv_startup = ({action}) => action === "awaitPage"
+    ? new Promise(resolve => { complete = resolve; })
+    : {tv:true, launch:"home", mode:"auto", startPage:"yangshipin"};
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  try {
+    await render(App);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    complete({ready:true});
+    await flushPromises();
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "open_browser")).toHaveLength(1);
+  } finally { hidden.mockRestore(); }
+});
+
+it.each(["key", "hidden", "unmounted", "native"])("cancels a delayed TV page on %s", async reason => {
+  responses.screen_platform = "android";
+  let complete;
+  responses.tv_startup = ({action}) => action === "awaitPage"
+    ? new Promise(resolve => { complete = resolve; })
+    : {tv:true, launch:"home", mode:"auto", startPage:"browser", delay:3};
+  const view = await render(App);
+  expect(typeof complete).toBe("function");
+  if (reason === "key") window.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight"}));
+  if (reason === "hidden") {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try { document.dispatchEvent(new Event("visibilitychange")); }
+    finally { hidden.mockRestore(); }
+  }
+  if (reason === "unmounted") view.unmount();
+  complete({ready:reason !== "native"});
+  await flushPromises();
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "open_browser")).toBe(false);
+});
+
 it.each([
   ["yangshipin", "https://www.yangshipin.cn/tv/home"],
   ["browser", "https://example.org/start"],

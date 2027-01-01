@@ -11,6 +11,8 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import java.text.Collator
 
@@ -23,6 +25,9 @@ internal object TvStartup {
         val boot: Boolean,
         val home: Boolean,
         val selected: Boolean,
+        val homeMismatch: Boolean,
+        val wake: Boolean,
+        val delay: Int,
         val unsupported: Boolean,
         val mode: String,
         val startPage: String,
@@ -34,7 +39,7 @@ internal object TvStartup {
     @Suppress("DEPRECATION")
     private fun automatic(context: Context): Boolean {
         val mode = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
-        return mode == Configuration.UI_MODE_TYPE_TELEVISION ||
+        return mode == Configuration.UI_MODE_TYPE_TELEVISION || TvDiagnostics.isXiaomiTv(context) ||
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
             (Build.VERSION.SDK_INT >= 26 && context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK_ONLY))
@@ -62,24 +67,25 @@ internal object TvStartup {
             if (pm.getComponentEnabledSetting(receiver) == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
                 pm.setComponentEnabledSetting(receiver, PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                     PackageManager.DONT_KILL_APP)
+                TvDiagnostics.record(context, "已登记开机广播")
             }
         } catch (_: RuntimeException) {
             // Some managed TVs restrict component changes. Keep TV navigation available.
-            android.util.Log.w("AutoBackup", "TV boot registration unavailable")
+            TvDiagnostics.record(context, "无法登记开机广播，请检查系统限制")
         }
     }
 
-    private fun selected(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                val roles = context.getSystemService(RoleManager::class.java)
-                if (roles?.isRoleHeld(RoleManager.ROLE_HOME) == true) return true
-            } catch (_: RuntimeException) { /* Fall back to the resolved launcher on vendor ROMs. */ }
-        }
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        return context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-            ?.activityInfo?.packageName == context.packageName
+    fun wakeEnabled(context: Context) = isTv(context) &&
+        preferences(context).getBoolean("wake", TvDiagnostics.isXiaomiTv(context))
+
+    fun delay(context: Context): Int = when (
+        val seconds = preferences(context).getInt("delay", if (TvDiagnostics.isXiaomiTv(context)) 3 else 0)
+    ) {
+        3, 5 -> seconds
+        else -> 0
     }
+
+    private fun homeInUse(context: Context) = TvDiagnostics.home(context).let { it.selected || it.held }
 
     // Only query exported launcher entries. A TV-specific activity wins over its
     // phone counterpart. A component or arbitrary intent supplied by JS is never used.
@@ -132,7 +138,7 @@ internal object TvStartup {
         }
         if (mode != null) {
             val disabling = mode == "off" || (mode == "auto" && !automatic(host))
-            if (disabling && selected(host)) {
+            if (disabling && homeInUse(host)) {
                 // Do not disable the only current Home or leave it without TV navigation.
                 // The user can retry after selecting a replacement in system settings.
                 unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
@@ -150,13 +156,22 @@ internal object TvStartup {
                 "startApp" -> prefs.edit().putString("startPage", "app").apply()
                 "startYangshipin" -> prefs.edit().putString("startPage", "yangshipin").apply()
                 "startBrowser" -> prefs.edit().putString("startPage", "browser").apply()
-                "bootOn", "bootOff" -> set(boot(host), action == "bootOn")
+                "bootOn", "bootOff" -> {
+                    set(boot(host), action == "bootOn")
+                    TvDiagnostics.record(host, if (action == "bootOn") "已登记开机广播" else "已关闭开机广播")
+                }
+                "wakeOn", "wakeOff" -> {
+                    prefs.edit().putBoolean("wake", action == "wakeOn").apply()
+                    TvDiagnostics.record(host, if (action == "wakeOn") "已开启待机恢复" else "已关闭待机恢复")
+                }
+                "delay0", "delay3", "delay5" -> prefs.edit().putInt("delay", action.last().digitToInt()).apply()
+                "clearEvents" -> TvDiagnostics.clear(host)
                 "choose" -> {
                     if (!enabled(host, home(host))) set(home(host), true)
                     unsupported = !chooseHome(host)
                 }
                 "remove" -> {
-                    if (selected(host)) unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
+                    if (homeInUse(host)) unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
                     else set(home(host), false)
                 }
                 "appSettings" -> unsupported = !open(host, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -173,8 +188,10 @@ internal object TvStartup {
             unsupported = action != "status"
         }
         if (action == "status" || mode != null) registerBootIfNeeded(host)
+        val resolved = TvDiagnostics.home(host)
         return State(
-            isTv(host), enabled(host, boot(host)), enabled(host, home(host)), selected(host), unsupported,
+            isTv(host), enabled(host, boot(host)), enabled(host, home(host)), resolved.selected,
+            resolved.mismatch, wakeEnabled(host), delay(host), unsupported,
             prefs.getString("mode", "auto") ?: "auto",
             prefs.getString("startPage", "app") ?: "app",
             applications
@@ -188,7 +205,7 @@ internal object TvStartup {
 
     @Suppress("DEPRECATION")
     private fun chooseHome(host: Activity): Boolean {
-        if (Build.VERSION.SDK_INT >= 29 && !selected(host)) {
+        if (Build.VERSION.SDK_INT >= 29 && !homeInUse(host)) {
             try {
                 val roles = host.getSystemService(RoleManager::class.java)
                 if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_HOME)) {
@@ -203,22 +220,69 @@ internal object TvStartup {
     }
 
     fun shouldLaunch(context: Context) =
-        isTv(context) && enabled(context, boot(context)) && !selected(context)
+        isTv(context) && enabled(context, boot(context)) && !TvDiagnostics.home(context).selected
+
+    private const val SOURCE = "com.qiphon.autobackup.tv.SOURCE"
+
+    // This label is for timing and diagnostics only. No settings or external
+    // destination are accepted from the exported activity's launch intent.
+    fun launchReason(intent: Intent?): String = when {
+        intent?.hasCategory(Intent.CATEGORY_HOME) == true -> "home"
+        intent?.getStringExtra(SOURCE) == "boot" -> "boot"
+        intent?.getStringExtra(SOURCE) == "wake" -> "wake"
+        else -> "manual"
+    }
+
+    fun requestLaunch(context: Context, reason: String): Boolean {
+        val label = if (reason == "boot") "开机" else "唤醒"
+        return try {
+            val pm = context.packageManager
+            val launch = runCatching { pm.getLeanbackLaunchIntentForPackage(context.packageName) }.getOrNull()
+                ?: pm.getLaunchIntentForPackage(context.packageName)
+            if (launch == null) {
+                TvDiagnostics.record(context, "找不到电视启动入口")
+                return false
+            }
+            context.startActivity(launch.putExtra(SOURCE, reason).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            // Android can silently block a background start. Only the activity
+            // lifecycle can confirm that the request actually reached the screen.
+            TvDiagnostics.record(context, "${label}时已请求打开应用，等待前台确认")
+            true
+        } catch (_: RuntimeException) {
+            TvDiagnostics.record(context, "${label}时无法打开应用，请检查自启动权限")
+            false
+        }
+    }
 }
 
 class TvBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        try {
-            if (!TvStartup.shouldLaunch(context)) return
-            val pm = context.packageManager
-            val launch = try {
-                pm.getLeanbackLaunchIntentForPackage(context.packageName)
-            } catch (_: RuntimeException) { null }
-                ?: pm.getLaunchIntentForPackage(context.packageName) ?: return
-            context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (_: RuntimeException) {
-            android.util.Log.w("AutoBackup", "TV boot launch unavailable")
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED || !TvStartup.isTv(context)) return
+        val app = context.applicationContext
+        if (!TvStartup.shouldLaunch(app)) {
+            TvDiagnostics.record(app, "已收到开机广播，由默认桌面接管或自启已关闭")
+            return
         }
+        val seconds = TvStartup.delay(app)
+        TvDiagnostics.record(app, "已收到开机广播，启动延迟 ${seconds} 秒")
+        if (seconds == 0) {
+            TvStartup.requestLaunch(app, "boot")
+            return
+        }
+        // Keep this broadcast bounded to five seconds. Network waiting belongs
+        // to the foreground activity, not to a receiver or background service.
+        val pending = goAsync()
+        val generation = TvRecovery.foregroundGeneration
+        Handler(Looper.getMainLooper()).postDelayed({
+            try {
+                if (generation == TvRecovery.foregroundGeneration && TvStartup.shouldLaunch(app)) {
+                    TvStartup.requestLaunch(app, "boot")
+                } else {
+                    TvDiagnostics.record(app, "已打开应用或启动设置已变化，取消延迟启动")
+                }
+            } finally {
+                pending?.finish()
+            }
+        }, seconds * 1000L)
     }
 }

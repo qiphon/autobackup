@@ -88,6 +88,7 @@
     const chosen = player();
     if (!chosen || restore || fullscreen()) return false;
     const { video } = chosen;
+    window.__autoBackupLive?.entered?.();
     if (gesture && video.requestFullscreen) {
       try {
         video.requestFullscreen().catch(() => fill(chosen));
@@ -105,7 +106,7 @@
     try {
       if (action === "MediaPlay") video.play()?.catch(() => {});
       else if (action === "MediaPause") {
-        window.__autoBackupLive?.leave?.();
+        window.__autoBackupLive?.leave?.(true);
         video.pause();
       }
       else if (action === "MediaFastForward" || action === "MediaRewind") {

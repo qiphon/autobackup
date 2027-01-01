@@ -238,3 +238,205 @@ it("keeps fullscreen when restoring the last station replaces a playing default 
   expect(next.style.position).toBe("fixed");
   expect(window.__autoBackupLive.channel()).toBe("CCTV2");
 });
+
+it("restores a sleeping live player, the latest station and sound on an explicit TV wake", async () => {
+  const {video,channels,play,clicks} = mount();
+  tv("");
+  key("ChannelUp");
+  await vi.advanceTimersByTimeAsync(18000);
+  // The provider fell back to its default station during standby.
+  channels[1].classList.remove("active");
+  channels[0].classList.add("active");
+  video.pause();
+  video.muted = true;
+  video.volume = 0;
+  const next = document.createElement("video");
+  vi.spyOn(next,"paused","get").mockReturnValue(false);
+  channels[1].addEventListener("click", () => {
+    video.replaceWith(next);
+    next.muted = true;
+    next.dispatchEvent(new Event("playing"));
+  });
+  expect(window.__autoBackupLive.wake("CCTV1")).toBe(true);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(clicks.mock.calls).toEqual([[1],[1]]);
+  expect(window.__autoBackupLive.channel()).toBe("CCTV2");
+  expect(next.muted).toBe(false);
+  expect(next.style.position).toBe("fixed");
+  expect(play).toHaveBeenCalledTimes(3);
+});
+
+it("rearms playback and audio on the same media source only after an explicit wake", async () => {
+  const {video,play,clicks} = mount();
+  tv("");
+  await vi.advanceTimersByTimeAsync(2500);
+  video.pause();
+  video.muted = true;
+  video.volume = 0;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(video.paused).toBe(true);
+  // Same two arguments the native browser passes at commit and on wake.
+  window.eval(live)("CCTV1",false);
+  expect(video.paused).toBe(true);
+  window.eval(live)("CCTV1",true);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(play).toHaveBeenCalledTimes(2);
+  expect(clicks).not.toHaveBeenCalled();
+  expect([video.paused,video.muted,video.volume]).toEqual([false,false,1]);
+  expect(window.__autoBackupVideo.isFullscreen()).toBe(true);
+  video.muted = true;
+  window.__autoBackupLive.wake("CCTV1");
+  await Promise.resolve();
+  expect(play).toHaveBeenCalledTimes(2);
+  expect(video.muted).toBe(false);
+});
+
+it("respects remote pause and Back across wake without reviving stale pages", async () => {
+  const {video,play,clicks} = mount();
+  tv("");
+  const api = window.__autoBackupLive;
+  key("MediaPause");
+  expect(api.wake("CCTV2")).toBe(false);
+  await vi.advanceTimersByTimeAsync(20000);
+  expect(video.paused).toBe(true);
+  expect(play).toHaveBeenCalledOnce();
+  key("MediaPlay");
+  video.pause();
+  expect(api.wake("CCTV1")).toBe(true);
+  expect(video.paused).toBe(false);
+  window.__autoBackupVideo.exit();
+  expect(api.wake("CCTV2")).toBe(false);
+  await vi.advanceTimersByTimeAsync(20000);
+  expect(window.__autoBackupVideo.isFullscreen()).toBe(false);
+  expect(clicks).not.toHaveBeenCalled();
+  window.dispatchEvent(new Event("pagehide"));
+  expect(api.wake("CCTV2")).toBe(false);
+});
+
+it("leaves prompts, hidden documents and pages outside the live route alone on wake", () => {
+  const {video,clicks,play} = mount();
+  tv("");
+  video.pause();
+  const api = window.__autoBackupLive;
+  document.body.insertAdjacentHTML("beforeend",'<dialog open></dialog>');
+  expect(api.wake("CCTV2")).toBe(false);
+  document.querySelector("dialog").remove();
+  const hidden = vi.spyOn(document,"hidden","get").mockReturnValue(true);
+  expect(api.wake("CCTV2")).toBe(false);
+  hidden.mockRestore();
+  history.replaceState(null,"","/tv/home/else");
+  expect(api.wake("CCTV2")).toBe(false);
+  expect(clicks).not.toHaveBeenCalled();
+  expect(play).toHaveBeenCalledOnce();
+});
+
+it("does not override an explicit station URL on wake", () => {
+  history.replaceState(null,"","/tv/home?pid=1234");
+  const {video,clicks} = mount();
+  tv("CCTV2");
+  video.pause();
+  expect(window.__autoBackupLive.wake("CCTV2")).toBe(true);
+  expect(video.paused).toBe(false);
+  expect(clicks).not.toHaveBeenCalled();
+});
+
+it("reloads a failed stream at most once per wake and cancels the check on Back", async () => {
+  const {video} = mount();
+  const {api,reload} = wakeProbe();
+  Object.defineProperty(video,"error",{ value:{ code:2 } });
+  api.wake("");
+  api.wake("");
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(reload).toHaveBeenCalledOnce();
+  api.wake("");
+  window.__autoBackupVideo.exit();
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+function wakeProbe(channel = "", waking = false) {
+  const url = new URL(location.href);
+  const reload = vi.fn();
+  url.reload = reload;
+  window.eval(`(location => ${live})`)(url)(channel,waking);
+  return { url, reload, api:window.__autoBackupLive };
+}
+
+it("reloads once after a locked station loses its player and restores the sampled station",async () => {
+  const {video} = mount();
+  const {api,reload} = wakeProbe();
+  key("ChannelUp");
+  video.remove();
+  await Promise.resolve();
+  api.wake("CCTV1");
+  await vi.advanceTimersByTimeAsync(12500);
+  const saved = api.channel();
+  expect(saved).toBe("CCTV2");
+  expect(reload).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(20000);
+  expect(reload).toHaveBeenCalledOnce();
+
+  window.dispatchEvent(new Event("pagehide"));
+  const restored = mount();
+  tv(saved);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(restored.clicks.mock.calls).toEqual([[1]]);
+  expect([restored.video.paused,restored.video.muted,window.__autoBackupVideo.isFullscreen()]).toEqual([false,false,true]);
+});
+
+it("waits for a late station list and reloads once if selecting the saved station leaves no player",async () => {
+  const {video,clicks} = mount();
+  const {api,reload} = wakeProbe();
+  const list = document.querySelector(".channel-list");
+  list.remove();
+  video.remove();
+  api.wake("CCTV2");
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(reload).not.toHaveBeenCalled();
+  document.body.append(list);
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(clicks.mock.calls).toEqual([[1]]);
+  expect(api.channel()).toBe("CCTV2");
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+it("recovers a continuously paused source without media data after bounded play attempts",async () => {
+  const {video,play} = mount();
+  const {api,reload} = wakeProbe();
+  video.pause();
+  play.mockClear().mockResolvedValue(undefined);
+  vi.spyOn(video,"readyState","get").mockReturnValue(1);
+  api.wake("");
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(play).toHaveBeenCalledTimes(4);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+it.each(["station","pause","dialog","navigation","data","progress"])(
+  "leaves a paused wake alone after %s",async change => {
+    const {video,play} = mount();
+    const {api,url,reload} = wakeProbe();
+    video.pause();
+    play.mockResolvedValue(undefined);
+    api.wake("");
+    await vi.advanceTimersByTimeAsync(5000);
+    if (change === "station") key("ChannelUp");
+    if (change === "pause") key("MediaPause");
+    if (change === "dialog") document.body.insertAdjacentHTML("beforeend","<dialog open></dialog>");
+    if (change === "navigation") url.search = "?pid=456";
+    if (change === "data") vi.spyOn(video,"readyState","get").mockReturnValue(2);
+    if (change === "progress") video.currentTime = 5;
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+it("recovers a blank live document even when the wake injection is the first one",async () => {
+  const {api,reload} = wakeProbe("",true);
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(reload).toHaveBeenCalledOnce();
+  api.wake("");
+  expect(key("ChannelUp")).toBe("channels");
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(reload).toHaveBeenCalledOnce();
+});

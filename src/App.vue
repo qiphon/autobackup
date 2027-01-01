@@ -105,6 +105,31 @@ function tvMenu() {
   if (television.value && !confirmingExit.value && !document.querySelector("dialog[open]"))
     settingsOpen.value = !settingsOpen.value;
 }
+const pendingTvPage = ref("");
+function tvVisibilityChanged() {
+  if (document.hidden) cancelTvPage();
+}
+function cancelTvPage() {
+  pendingTvPage.value = "";
+  window.removeEventListener("keydown", cancelTvPage, true);
+  window.removeEventListener("pointerdown", cancelTvPage, true);
+  document.removeEventListener("visibilitychange", tvVisibilityChanged);
+}
+async function waitForTvPage(state: TvSettings) {
+  pendingTvPage.value = state.startPage === "yangshipin" ? "央视频" : "浏览器首页";
+  window.addEventListener("keydown", cancelTvPage, true);
+  window.addEventListener("pointerdown", cancelTvPage, true);
+  document.addEventListener("visibilitychange", tvVisibilityChanged);
+  try {
+    const result = await invoke<{ ready: boolean }>("tv_startup", {action:"awaitPage"});
+    return result.ready && !!pendingTvPage.value;
+  } catch {
+    // A missing readiness probe must not break the existing cold-start action.
+    return !!pendingTvPage.value;
+  } finally {
+    cancelTvPage();
+  }
+}
 async function initializePlatform() {
   const os = await invoke<string>("screen_platform").catch(() => "");
   if (disposed) return;
@@ -121,6 +146,11 @@ async function initializePlatform() {
   // Only cold launch may open a page. Returning from a browser or another app
   // must leave the user's current page and remote focus alone.
   if (!state.tv || settingsOpen.value || page.value !== "backup" || confirmingExit.value) return;
+  if (state.startPage === "app") return;
+  if (state.launch === "home" || state.launch === "boot" || state.launch === "wake") {
+    if (!await waitForTvPage(state) || disposed || settingsOpen.value || page.value !== "backup" ||
+        confirmingExit.value || document.hidden || !television.value) return;
+  }
   if (state.startPage === "yangshipin") await openBrowserTab(true);
   else if (state.startPage === "browser") await openBrowserTab();
 }
@@ -396,6 +426,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   disposed = true;
+  cancelTvPage();
   window.removeEventListener("autobackup-menu", tvMenu);
   if (television.value) disableTvNavigation();
   cancelResume();
@@ -446,6 +477,7 @@ onUnmounted(() => {
         <Settings :size="19" aria-hidden="true" />设置
       </button>
     </nav>
+    <p v-if="pendingTvPage" role="status" class="startup-notice">准备打开{{ pendingTvPage }}，按任意方向键取消。</p>
     <button v-if="persistentSharing && inputState && (settingsOpen || page !== 'lan')" type="button"
       class="sharing-status" @click="settingsOpen = false; page = 'lan'">
       <Network :size="16" aria-hidden="true" />{{ inputState }} · 管理共享
@@ -615,6 +647,8 @@ onUnmounted(() => {
 <style scoped>
 .settings-stack { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .page-title { margin-bottom: 16px; }
+.startup-notice { padding: 12px; margin-bottom: 12px; background: var(--accent);
+  color: var(--accent-foreground); border-radius: var(--radius); }
 .sharing-status { margin-bottom: 12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
   background: var(--accent); color: var(--accent-foreground); }
 .sharing-status svg { flex: none; }

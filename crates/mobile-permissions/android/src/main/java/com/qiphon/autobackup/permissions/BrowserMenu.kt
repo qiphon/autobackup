@@ -133,6 +133,11 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         })
     }
 
+    fun restoreLiveAfterWake(): Boolean {
+        if (!television || pausedForTools || panel != null || confirming) return false
+        return browserVideo?.restoreLiveAfterWake() == true
+    }
+
     fun resumeIfPossible(next: BrowserArgs, nextTelevision: Boolean): Boolean {
         if (!pausedForTools) return false
         if (!next.resume || television != nextTelevision ||

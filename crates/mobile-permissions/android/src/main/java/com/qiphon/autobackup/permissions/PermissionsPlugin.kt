@@ -129,10 +129,17 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private var driveVideo: DriveVideoDialog? = null
 
+    private val tvRecovery = TvRecovery(host) {
+        browserMenu?.let { interrupted ->
+            { browserMenu === interrupted && interrupted.restoreLiveAfterWake() }
+        }
+    }
+
     private fun isTelevision(): Boolean = TvStartup.isTv(host)
 
     override fun load(webView: WebView) {
         TvStartup.registerBootIfNeeded(host)
+        host.runOnUiThread { tvRecovery.attach() }
         // The system can consume media keys before Chromium emits a DOM event.
         // Leave navigation, text entry, volume, Home and Back to their native handlers.
         webView.setOnKeyListener { _, code, event ->
@@ -156,12 +163,23 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        if (intent.hasCategory(Intent.CATEGORY_HOME) && isTelevision()) {
+            TvDiagnostics.record(host, "已收到系统主页请求")
+        }
+    }
+
     @Command
     fun tvStartup(invoke: Invoke) {
         val action = invoke.parseArgs(TvStartupArgs::class.java).action
         val work = Runnable {
             try {
+                if (action == "awaitPage") {
+                    tvRecovery.awaitPage { ready -> invoke.resolve(JSObject().apply { put("ready", ready) }) }
+                    return@Runnable
+                }
                 val state = TvStartup.update(host, action)
+                if (action.startsWith("mode") || action.startsWith("wake")) tvRecovery.configure()
                 invoke.resolve(JSObject().apply {
                     put("tv", state.tv)
                     put("mode", state.mode)
@@ -173,6 +191,18 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                     put("boot", state.boot)
                     put("home", state.home)
                     put("selected", state.selected)
+                    if (state.tv && action != "apps" && !action.startsWith("launch:")) {
+                        put("device", TvDiagnostics.device(host))
+                        put("xiaomi", TvDiagnostics.isXiaomiTv(host))
+                        put("launch", TvStartup.launchReason(host.intent))
+                        put("homeMismatch", state.homeMismatch)
+                        put("wake", state.wake)
+                        put("delay", state.delay)
+                        put("backgroundRestricted", TvDiagnostics.backgroundRestricted(host))
+                        put("bootPermission", TvDiagnostics.bootPermission(host))
+                        put("network", TvDiagnostics.network(host))
+                        put("events", JSONArray(TvDiagnostics.events(host)))
+                    }
                     put("unsupported", state.unsupported)
                 })
             } catch (_: RuntimeException) {

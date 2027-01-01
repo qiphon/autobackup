@@ -20,7 +20,7 @@ private fun isYangshipin(uri: Uri): Boolean =
         "www.yangshipin.cn", "yangshipin.cn", "www.yangshipin.cn:443", "yangshipin.cn:443"
     )
 
-private fun isLivePage(url: String?): Boolean {
+internal fun isLivePage(url: String?): Boolean {
     val uri = Uri.parse(url ?: return false)
     return isYangshipin(uri) && uri.encodedPath in setOf("/tv/home", "/tv/home/")
 }
@@ -47,6 +47,7 @@ internal class BrowserVideo(
     private val preferences by lazy { web.context.getSharedPreferences("browser", 0) }
     private var page: String? = null
     private var attempt = 0
+    private var networkFailure = false
     private var closed = false
     private var retry: Runnable? = null
     private var generation = 0
@@ -85,6 +86,7 @@ internal class BrowserVideo(
 
     fun pageStarted(url: String) {
         invalidate()
+        networkFailure = false
         if (url != page) attempt = 0
         page = url
     }
@@ -93,8 +95,10 @@ internal class BrowserVideo(
     // document, never redirects to another origin, HTTP errors or subresources.
     fun pageFailed(url: String, error: Int) {
         if (closed || !television || page != url || !isLivePage(url) || retry != null ||
-            attempt >= retryDelays.size || error !in setOf(WebViewClient.ERROR_HOST_LOOKUP,
+            error !in setOf(WebViewClient.ERROR_HOST_LOOKUP,
                 WebViewClient.ERROR_CONNECT, WebViewClient.ERROR_IO, WebViewClient.ERROR_TIMEOUT)) return
+        networkFailure = true
+        if (attempt >= retryDelays.size) return
         val task = Runnable {
             retry = null
             if (!closed && dialog.isShowing && page == url && web.url == url) web.loadUrl(url)
@@ -104,11 +108,32 @@ internal class BrowserVideo(
     }
 
     fun pageReady() {
-        if (closed || retry != null) return
+        if (closed || networkFailure) return
         fallback?.let { web.evaluateJavascript(it, null) }
         if (!television || liveDefaults.isBlank() || !isLivePage(web.url)) return
+        installLive(waking = false)
+    }
+
+    fun restoreLiveAfterWake(): Boolean {
+        if (!television || closed || !dialog.isShowing || liveDefaults.isBlank()) return false
+        val url = web.url ?: return false
+        if (!isLivePage(url)) return false
+        web.onResume()
+        if (networkFailure && page == url) {
+            // A failed main document has no player to resume. Retry only the
+            // same live URL, including when retries expired during standby.
+            invalidate()
+            attempt = 0
+            web.loadUrl(url)
+        } else {
+            installLive(waking = true)
+        }
+        return true
+    }
+
+    private fun installLive(waking: Boolean) {
         val saved = preferences.getString(CHANNEL, null)?.takeIf { channelName.matches(it) }.orEmpty()
-        web.evaluateJavascript("($liveDefaults)(${JSONObject.quote(saved)})", null)
+        web.evaluateJavascript("($liveDefaults)(${JSONObject.quote(saved)}, $waking)", null)
         sampleChannel(if (saved.isEmpty()) 3500 else 12500)
     }
 
@@ -151,7 +176,8 @@ internal class BrowserVideo(
         callback = null
         previous?.onCustomViewHidden()
         if (!closed && dialog.isShowing) {
-            if (television && isLivePage(web.url)) {
+            // Android can dismantle the native player as the TV goes to sleep.
+            if (television && dialog.window?.decorView?.hasWindowFocus() == true && isLivePage(web.url)) {
                 web.evaluateJavascript("window.__autoBackupLive && window.__autoBackupLive.leave()", null)
             }
             web.requestFocus()

@@ -11,6 +11,7 @@ const available = ref(false);
 const busy = ref(false);
 const warning = ref("");
 const homeButton = ref<HTMLButtonElement>();
+const refreshButton = ref<HTMLButtonElement>();
 let refreshPending = false;
 const modes = [
   { value: "auto", text: "自动识别", action: "modeAuto" },
@@ -33,7 +34,8 @@ async function update(action: string) {
     const result = await updateTvSettings(action);
     const previous = state.value;
     state.value = result;
-    if (result.selected && (action === "modeOff" || (action === "modeAuto" && result.mode !== "auto"))) {
+    if ((result.selected || result.homeMismatch) &&
+        (action === "modeOff" || (action === "modeAuto" && result.mode !== "auto"))) {
       warning.value = "请先在系统设置中切换默认桌面，再关闭电视模式。";
     } else if (result.unsupported && action === "appSettings") {
       warning.value = "系统未提供应用设置入口。请在「电视系统设置」中查找自启动权限。";
@@ -81,8 +83,10 @@ onUnmounted(() => {
         :aria-pressed="(state.mode ?? 'auto') === option.value" :aria-disabled="busy"
         @click="update(option.action)">{{ option.text }}</button>
     </div>
+    <p v-if="warning" role="alert" class="problem">{{ warning }}</p>
     <p v-if="!state.tv">遥控器无法移动焦点时，可手动启用电视模式。</p>
     <template v-else>
+      <p v-if="state.device">{{ state.device }}</p>
       <h3>电视启动页</h3>
       <div role="group" aria-label="电视启动页">
         <button v-for="option in pages" :key="option.value" type="button"
@@ -94,17 +98,18 @@ onUnmounted(() => {
         <small>启动页在下次启动应用时生效。</small>
       </div>
       <h3>开机自启</h3>
-      <p role="status">
-        <template v-if="state.selected">当前默认桌面为 AutoBackup。开机或按主页键即可进入，关闭开机广播也不影响。</template>
+      <p role="status" :class="{ problem: state.homeMismatch }">
+        <template v-if="state.homeMismatch">默认桌面未生效。系统已授权，请重新选择 AutoBackup 并按主页键验证。关闭桌面入口或电视模式前，请先切换回系统桌面。</template>
+        <template v-else-if="state.selected">当前默认桌面为 AutoBackup。请按主页键验证，关闭开机广播不影响默认桌面。</template>
         <template v-else>
           {{ state.boot ? "已登记开机广播，系统可能限制后台启动。" : "开机自启已关闭。" }}
-          {{ state.home ? "请在系统中选择 AutoBackup 作为默认桌面。" : "建议设为默认桌面，开机或按主页键即可进入 AutoBackup。" }}
+          {{ state.home ? "请在系统中选择 AutoBackup 作为默认桌面。" : "建议设为默认桌面，再按主页键验证。" }}
         </template>
       </p>
       <div>
         <button ref="homeButton" type="button" :class="{primary: !state.selected}" :aria-disabled="busy"
-          @click="update(state.selected ? 'remove' : 'choose')">{{ state.selected ? "切换默认桌面" : "设为默认桌面" }}</button>
-        <button v-if="state.home && !state.selected" type="button" :aria-disabled="busy"
+          @click="update(state.selected ? 'remove' : 'choose')">{{ state.selected || state.homeMismatch ? "切换默认桌面" : "设为默认桌面" }}</button>
+        <button v-if="state.home && !state.selected && !state.homeMismatch" type="button" :aria-disabled="busy"
           @click="homeButton?.focus(); update('remove')">关闭桌面入口</button>
       </div>
       <button type="button" role="switch" :aria-checked="state.boot" :aria-disabled="busy"
@@ -112,12 +117,51 @@ onUnmounted(() => {
         开机广播 <span aria-hidden="true">{{ state.boot ? "已开启" : "已关闭" }}</span>
       </button>
       <small>首次启用电视模式时默认开启开机广播。若开机后未启动，请在应用设置或电视系统设置中允许 AutoBackup 自启动。</small>
+      <template v-if="state.delay != null">
+        <div role="group" aria-label="开机延迟">
+          <span>开机延迟</span>
+          <button v-for="seconds in [0, 3, 5]" :key="seconds" type="button"
+            :aria-pressed="state.delay === seconds" :aria-disabled="busy"
+            @click="update('delay' + seconds)">{{ seconds ? seconds + " 秒" : "不延迟" }}</button>
+        </div>
+        <small>收到开机广播后延迟打开应用。设为默认桌面后，系统直接打开应用，仅延迟打开启动页。网络未就绪时会短暂等待。</small>
+      </template>
+      <template v-if="state.wake != null">
+        <button type="button" role="switch" :aria-checked="state.wake" :aria-disabled="busy"
+          @click="update(state.wake ? 'wakeOff' : 'wakeOn')">
+          待机唤醒时恢复 <span aria-hidden="true">{{ state.wake ? "已开启" : "已关闭" }}</span>
+        </button>
+        <small>待机前正在使用 AutoBackup，且应用仍在运行时，唤醒后会尝试恢复原画面和央视频直播。系统可能限制后台启动。</small>
+      </template>
       <div>
         <button type="button" :aria-disabled="busy" @click="update('appSettings')">应用设置</button>
         <button type="button" :aria-disabled="busy" @click="update('settings')">电视系统设置</button>
       </div>
+      <template v-if="state.events">
+        <h3>启动诊断</h3>
+        <ul class="checks">
+          <li v-if="state.bootPermission != null" :class="{ issue: !state.bootPermission }">
+            {{ state.bootPermission ? "已获开机广播权限" : "缺少开机广播权限" }}
+          </li>
+          <li v-if="state.backgroundRestricted != null" :class="{ issue: state.backgroundRestricted }">
+            {{ state.backgroundRestricted ? "后台运行受限" : "未检测到后台限制" }}
+          </li>
+          <li v-if="state.network != null" :class="{ issue: !state.network }">
+            {{ state.network ? "网络已连接" : "网络未连接" }}
+          </li>
+        </ul>
+        <small v-if="state.xiaomi">小米和 Redmi 电视可能限制第三方桌面。请分别测试系统重启和遥控器待机唤醒，再刷新诊断查看记录。</small>
+        <div>
+          <button ref="refreshButton" type="button" :aria-disabled="busy" @click="update('status')">刷新诊断</button>
+          <button v-if="state.events.length" type="button" :aria-disabled="busy"
+            @click="refreshButton?.focus(); update('clearEvents')">清空记录</button>
+        </div>
+        <ul v-if="state.events.length" class="events" tabindex="0" data-tv-scroll aria-label="启动记录">
+          <li v-for="(event, index) in state.events" :key="index">{{ event }}</li>
+        </ul>
+        <p v-else>暂无启动记录</p>
+      </template>
     </template>
-    <p v-if="warning" role="alert">{{ warning }}</p>
   </section>
   <section v-else-if="available && warning" class="card startup">
     <p role="alert">{{ warning }}</p>
@@ -132,6 +176,12 @@ onUnmounted(() => {
 .startup button[role=switch] { display: flex; justify-content: space-between; }
 .startup button[aria-checked=true] { background: var(--primary); color: var(--primary-foreground); }
 .startup small { color: var(--muted-foreground); line-height: 1.6; }
-.startup [role=alert] { color: var(--destructive); }
+.checks { display: flex; gap: .6rem 1.2rem; flex-wrap: wrap; }
+.events { max-height: 32vh; overflow: auto; padding: 12px; line-height: 1.7; font-variant-numeric: tabular-nums;
+  background: var(--muted); border-radius: var(--radius); }
+.events li + li { border-top: 1px solid var(--border); }
+.checks .issue { color: var(--destructive); }
+.startup [role=alert] { position: sticky; top: 12px; }
+.startup [role=alert] ~ :focus, .startup [role=alert] ~ div :focus { scroll-margin-top: 7rem; }
 :global(.tv .startup button) { min-height: 50px; }
 </style>

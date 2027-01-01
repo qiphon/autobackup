@@ -6,6 +6,8 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.Looper
+import java.time.Duration
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -113,6 +115,13 @@ class TvStartupTest {
         val roles = shadowOf(host.getSystemService(RoleManager::class.java))
         roles.addAvailableRole(RoleManager.ROLE_HOME)
         roles.addHeldRole(RoleManager.ROLE_HOME)
+        assertFalse(update("status").selected)
+        assertTrue(update("status").homeMismatch)
+        assertTrue(TvStartup.shouldLaunch(host))
+        pm.addIntentFilterForActivity(home, IntentFilter(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addCategory(Intent.CATEGORY_DEFAULT)
+        })
         assertTrue(update("status").selected)
         receive()
         assertNull(shadowOf(host).nextStartedActivity)
@@ -131,8 +140,63 @@ class TvStartupTest {
         assertFalse(update("status").selected)
         assertTrue(TvStartup.shouldLaunch(host))
         roles.addHeldRole(RoleManager.ROLE_HOME)
-        assertTrue(update("status").selected)
-        assertFalse(TvStartup.shouldLaunch(host))
+        assertTrue(update("status").homeMismatch)
+        assertTrue(TvStartup.shouldLaunch(host))
+        update("choose")
+        assertEquals(android.provider.Settings.ACTION_HOME_SETTINGS, shadowOf(host).nextStartedActivity.action)
+        assertTrue(update("modeOff").tv)
+        assertTrue(update("remove").home)
+    }
+
+    @Test fun xiaomiDefaultsAndExplicitOverridesSurviveRecreation() {
+        org.robolectric.shadows.ShadowBuild.setModel("MiTV-MSSP3")
+        val state = update("status")
+        assertTrue(state.tv)
+        assertTrue(state.wake)
+        assertEquals(3, state.delay)
+        assertFalse(update("wakeOff").wake)
+        assertEquals(5, update("delay5").delay)
+        assertFalse(update("modeOff").tv)
+        val next = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val restored = TvStartup.update(next, "modeAuto")
+        assertTrue(restored.tv)
+        assertFalse(restored.wake)
+        assertEquals(5, restored.delay)
+        assertEquals(0, update("delay0").delay)
+        assertTrue(update("wakeOn").wake)
+    }
+
+    @Test fun bootStartsAfterDelayAndRechecksPreferenceBeforeLaunching() {
+        activity(host.packageName, "TVEntry", Intent.CATEGORY_LEANBACK_LAUNCHER)
+        val manual = update("modeOn")
+        assertFalse(manual.wake)
+        assertEquals(0, manual.delay)
+        update("delay3")
+        receive()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2999))
+        assertNull(shadowOf(host).nextStartedActivity)
+        update("bootOff")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+        assertNull(shadowOf(host).nextStartedActivity)
+        update("bootOn")
+        receive()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+        assertEquals("boot", TvStartup.launchReason(shadowOf(host).nextStartedActivity))
+        assertTrue(TvDiagnostics.events(host).any { it.contains("开机广播") })
+        update("clearEvents")
+        assertTrue(TvDiagnostics.events(host).isEmpty())
+    }
+
+    @Test fun manualLaunchDuringDelayDoesNotLaunchAgain() {
+        activity(host.packageName, "TVEntry", Intent.CATEGORY_LEANBACK_LAUNCHER)
+        update("modeOn")
+        update("delay3")
+        receive()
+        val opened = TvRecovery(host) { null }
+        opened.resume()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(4))
+        assertNull(shadowOf(host).nextStartedActivity)
+        opened.close()
     }
 
     @Test fun appSettingsTargetsOnlyThisInstallation() {

@@ -9,6 +9,16 @@ export type TvSettings = {
   home: boolean;
   selected: boolean;
   unsupported: boolean;
+  device?: string;
+  xiaomi?: boolean;
+  wake?: boolean;
+  delay?: number;
+  launch?: "boot" | "home" | "manual" | "wake";
+  homeMismatch?: boolean;
+  backgroundRestricted?: boolean;
+  bootPermission?: boolean;
+  network?: boolean;
+  events?: string[];
   apps?: TvApp[];
 };
 

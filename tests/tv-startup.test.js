@@ -134,3 +134,85 @@ it("declares a TV banner and scoped launcher visibility instead of all packages"
   ]);
   expect(xml).not.toContain("QUERY_ALL_PACKAGES");
 });
+
+it("distinguishes Xiaomi Home permission from the actual launcher and refreshes diagnostics", async () => {
+  const state = {
+    tv:true, xiaomi:true, device:"小米电视 5 · HyperOS · Android 9", boot:true, home:true,
+    selected:false, homeMismatch:true, backgroundRestricted:true, bootPermission:false,
+    network:false, events:["12:05 开机广播", "12:00 待机"]
+  };
+  invoke.mockImplementation(async (_name, {action}) => {
+    if (action === "clearEvents") state.events = [];
+    return {...state};
+  });
+  view = mount(TvStartup, {attachTo:document.body, props:{android:true}});
+  await flushPromises();
+  const button = label => view.findAll("button").find(b => b.text() === label);
+  const status = () => view.get("[role=status]").text();
+  expect(view.text()).toContain(state.device);
+  expect(status()).toContain("默认桌面未生效");
+  expect(status()).toContain("主页键");
+  expect(status()).not.toContain("当前默认桌面为 AutoBackup");
+  expect(button("关闭桌面入口")).toBeUndefined();
+  await button("切换默认桌面").trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"choose"});
+  await button("关闭").trigger("click");
+  await flushPromises();
+  expect(view.get("[role=alert]").text()).toContain("默认桌面");
+  expect(view.text()).toContain("后台运行受限");
+  expect(view.text()).toContain("缺少开机广播权限");
+  expect(view.text()).toContain("网络未连接");
+  const log = view.get('[aria-label="启动记录"]');
+  expect(log.attributes("data-tv-scroll")).toBeDefined();
+  expect(log.attributes("tabindex")).toBe("0");
+  expect(log.findAll("li").map(item => item.text())).toEqual(state.events);
+
+  Object.assign(state, {homeMismatch:false, selected:true, bootPermission:true, backgroundRestricted:false, network:true});
+  await button("刷新诊断").trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"status"});
+  expect(status()).toContain("当前默认桌面为 AutoBackup");
+  expect(view.text()).not.toContain("默认桌面未生效");
+  expect(view.text()).not.toContain("后台运行受限");
+  expect(view.find("[role=alert]").exists()).toBe(false);
+  expect(view.text()).toContain("网络已连接");
+  const clear = button("清空记录");
+  clear.element.focus();
+  await clear.trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"clearEvents"});
+  expect(view.text()).toContain("暂无启动记录");
+  expect(document.activeElement).toBe(button("刷新诊断").element);
+});
+
+it("keeps wake recovery independent of boot and sends the selected delay in seconds", async () => {
+  const state = {tv:true, boot:false, delay:3, wake:true};
+  invoke.mockImplementation(async (_name, {action}) => {
+    if (action === "wakeOff" || action === "wakeOn") state.wake = action === "wakeOn";
+    if (action.startsWith("delay")) state.delay = Number(action.slice(5));
+    return {...state};
+  });
+  view = mount(TvStartup, {props:{android:true}});
+  await flushPromises();
+  const [boot, wake] = view.findAll('[role="switch"]');
+  expect(wake.text()).toContain("待机唤醒");
+  for (const enabled of [false, true]) {
+    await wake.trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:enabled ? "wakeOn" : "wakeOff"});
+    expect(wake.attributes("aria-checked")).toBe(String(enabled));
+    expect(boot.attributes("aria-checked")).toBe("false");
+  }
+  const controls = view.get('[aria-label="开机延迟"]');
+  expect(controls.get('[aria-pressed=true]').text()).toBe("3 秒");
+  for (const [index, seconds] of [[2, 5], [0, 0], [1, 3]]) {
+    const button = controls.findAll("button")[index];
+    await button.trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"delay" + seconds});
+    expect(button.attributes("aria-pressed")).toBe("true");
+  }
+  expect(view.emitted("live")).toBeUndefined();
+  expect(view.emitted("change")).toBeUndefined();
+});
