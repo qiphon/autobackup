@@ -2328,7 +2328,9 @@ it.each([
   responses.tv_startup = { tv:true, mode:"on", startPage };
   localStorage.setItem("browser.homepage.v1", "https://example.org/start");
   const view = await render(App);
-  expect(invoke).toHaveBeenCalledWith("open_browser", expect.objectContaining({ address }));
+  expect(invoke).toHaveBeenCalledWith("open_browser", expect.objectContaining({
+    address, desktopMode: true, userAgent: expect.stringContaining("Windows NT"),
+  }));
   expect(localStorage.getItem("browser.homepage.v1")).toBe("https://example.org/start");
   window.dispatchEvent(new Event("focus"));
   await flushPromises();

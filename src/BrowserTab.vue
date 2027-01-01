@@ -6,6 +6,8 @@ const torrents = ref<InstanceType<typeof TorrentDownloads>>();
 import { invoke } from "./diagnostics";
 import { defaultHomepage, savedHomepage, saveHomepage } from "./homepage";
 import { defaults, savedPreferences, storePreferences } from "./browserPreferences";
+import desktopUserAgent from "./desktop-user-agent.txt?raw";
+import { television } from "./tvNavigation";
 import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
@@ -27,10 +29,11 @@ function label(d: DownloadRecord) {
 const agents = {
   system: "",
   mobile: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36",
-  desktop: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+  desktop: desktopUserAgent.trim(),
 };
 type Mode = keyof typeof agents | "custom";
 const mode = ref<Mode>("system");
+const effectiveMode = computed(() => television.value ? "desktop" : mode.value);
 const custom = ref("");
 const color = ref(defaults.color);
 const diameter = ref(defaults.size);
@@ -52,13 +55,17 @@ const foreground = computed(() => {
   const rgb = parseInt(color.value.slice(1), 16);
   return (rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114 > 145000 ? "black" : "white";
 });
-const uaError = computed(() => mode.value === "custom" &&
+const uaError = computed(() => effectiveMode.value === "custom" &&
   (!custom.value.trim() || !/^[ -~]{1,512}$/.test(custom.value))
   ? "请输入 1–512 个可打印的英文字符，不能包含换行。" : "");
 watch([mode, custom, color, diameter], () => {
   if (uaError.value) return;
   try {
-    storePreferences({ mode: mode.value, custom: /^[ -~]{0,512}$/.test(custom.value) ? custom.value : "", color: color.value, size: diameter.value });
+    // TV appearance changes must not save the override or a hidden, unfinished UA draft.
+    const ua = television.value ? savedPreferences() ?? defaults : {
+      mode: mode.value, custom: /^[ -~]{0,512}$/.test(custom.value) ? custom.value : "",
+    };
+    storePreferences({ ...ua, color: color.value, size: diameter.value });
   } catch { error.value = "无法保存浏览器设置，仅本次生效。"; }
 });
 const address = ref("");
@@ -224,13 +231,14 @@ async function open(resume = false, live = false) {
   opening.value = true;
   error.value = "";
   try {
-    const userAgent = live ? agents.desktop : mode.value === "custom" ? custom.value.trim() : agents[mode.value];
+    const selectedMode = live ? "desktop" : effectiveMode.value;
+    const userAgent = selectedMode === "custom" ? custom.value.trim() : agents[selectedMode];
     await invoke("open_browser", {
       address: live ? "https://www.yangshipin.cn/tv/home" : address.value,
       ...(resume ? { resume: true } : {}),
       ...(color.value !== defaults.color || diameter.value !== defaults.size ? { dotColor: color.value, dotSize: diameter.value } : {}),
       ...(userAgent ? { userAgent } : {}),
-      ...(live || mode.value === "desktop" ? { desktopMode: true } : {}),
+      ...(selectedMode === "desktop" ? { desktopMode: true } : {}),
     });
     currentPage.value = "";
   } catch (problem) {
@@ -291,17 +299,19 @@ defineExpose({ openWindow, openLive: () => open(false, true), showTools, refresh
         </form>
       </FeaturePanel>
       <FeaturePanel ref="preferencesPanel" name="browser-options" label="浏览器偏好" :icon="SlidersHorizontal"
-        :pinned="!!uaError" hint="自定义 UA 和小圆点外观" collapsed>
+        :pinned="!!uaError" :hint="television ? '电脑端 UA 和小圆点外观' : '自定义 UA 和小圆点外观'" collapsed>
         <div class="browser-ua">
           <label for="ua-mode">浏览器 UA</label>
-          <select id="ua-mode" v-model="mode">
+          <output v-if="television" id="ua-mode">电脑端 · Windows 桌面布局</output>
+          <select v-else id="ua-mode" v-model="mode">
             <option value="system">系统默认</option>
             <option value="mobile">手机端 · Android</option>
             <option value="desktop">电脑端 · Windows 桌面布局</option>
             <option value="custom">自定义</option>
           </select>
         </div>
-        <textarea v-if="mode === 'custom'" v-model="custom" aria-label="自定义 User-Agent"
+        <small v-if="television">关闭电视模式后恢复原来的 UA 设置。</small>
+        <textarea v-if="effectiveMode === 'custom'" v-model="custom" aria-label="自定义 User-Agent"
           :aria-invalid="!!uaError" rows="3" maxlength="512" placeholder="输入完整的 User-Agent"
           autocapitalize="none" autocomplete="off" spellcheck="false" />
         <small v-if="uaError" role="alert">{{ uaError }}</small>
@@ -312,7 +322,7 @@ defineExpose({ openWindow, openLive: () => open(false, true), showTools, refresh
           <span aria-hidden="true" :style="{ backgroundColor: color, color: foreground, width: diameter + 'px', height: diameter + 'px' }">•••</span>
           <button type="button" @click="color = defaults.color; diameter = defaults.size">恢复默认外观</button>
         </fieldset>
-        <small>更改自动保存在本机。自定义 UA 会明文写入网盘配置，请勿填写私密信息。</small>
+        <small>更改自动保存在本机。<template v-if="!television">自定义 UA 会明文写入网盘配置，请勿填写私密信息。</template></small>
         <button v-if="connected" type="button" :disabled="!!uaError" @click="emit('preferencesSaved')">备份浏览器设置及全部配置</button>
       </FeaturePanel>
     </div>

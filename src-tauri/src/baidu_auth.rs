@@ -274,7 +274,10 @@ async fn open_authorization_page(handle: &AppHandle, url: &str) -> Result<(), St
         tauri_plugin_autobackup_permissions::handle(handle)
             .run_mobile_plugin_async::<serde_json::Value>(
                 "openAuthorizationPage",
-                serde_json::json!({ "url": url }),
+                serde_json::json!({
+                    "url": url,
+                    "desktopUserAgent": crate::browser::DESKTOP_USER_AGENT.trim(),
+                }),
             )
             .await
             .map(|_| ())

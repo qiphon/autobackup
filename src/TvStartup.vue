@@ -10,6 +10,7 @@ const state = ref<TvSettings>();
 const available = ref(false);
 const busy = ref(false);
 const warning = ref("");
+const homeButton = ref<HTMLButtonElement>();
 let refreshPending = false;
 const modes = [
   { value: "auto", text: "自动识别", action: "modeAuto" },
@@ -34,6 +35,10 @@ async function update(action: string) {
     state.value = result;
     if (result.selected && (action === "modeOff" || (action === "modeAuto" && result.mode !== "auto"))) {
       warning.value = "请先在系统设置中切换默认桌面，再关闭电视模式。";
+    } else if (result.unsupported && action === "appSettings") {
+      warning.value = "系统未提供应用设置入口。请在「电视系统设置」中查找自启动权限。";
+    } else if (result.unsupported && action === "settings") {
+      warning.value = "无法打开电视系统设置，请用遥控器进入系统设置。";
     } else {
       warning.value = result.unsupported ? "系统未提供此入口，请从电视系统设置中查找默认桌面。" : "";
     }
@@ -88,20 +93,29 @@ onUnmounted(() => {
         <button type="button" @click="emit('live')"><Play :size="18" aria-hidden="true" />打开央视频</button>
         <small>启动页在下次启动应用时生效。</small>
       </div>
-      <h3>电视启动</h3>
-      <p role="status">{{ state.selected ? "当前默认桌面为 AutoBackup，开机或按主页键即可进入。" :
-        state.home ? "已启用桌面入口，请在系统中选择 AutoBackup 作为默认桌面。" :
-        "设为默认桌面后，开机或按主页键即可进入 AutoBackup。" }}</p>
+      <h3>开机自启</h3>
+      <p role="status">
+        <template v-if="state.selected">当前默认桌面为 AutoBackup。开机或按主页键即可进入，关闭开机广播也不影响。</template>
+        <template v-else>
+          {{ state.boot ? "已登记开机广播，系统可能限制后台启动。" : "开机自启已关闭。" }}
+          {{ state.home ? "请在系统中选择 AutoBackup 作为默认桌面。" : "建议设为默认桌面，开机或按主页键即可进入 AutoBackup。" }}
+        </template>
+      </p>
       <div>
-        <button v-if="!state.selected" type="button" :aria-disabled="busy" @click="update('choose')">设为默认桌面</button>
-        <button v-if="state.home" type="button" :aria-disabled="busy" @click="update('remove')">{{ state.selected ? "切换默认桌面" : "关闭桌面入口" }}</button>
-        <button type="button" :aria-disabled="busy" @click="update('settings')">电视系统设置</button>
+        <button ref="homeButton" type="button" :class="{primary: !state.selected}" :aria-disabled="busy"
+          @click="update(state.selected ? 'remove' : 'choose')">{{ state.selected ? "切换默认桌面" : "设为默认桌面" }}</button>
+        <button v-if="state.home && !state.selected" type="button" :aria-disabled="busy"
+          @click="homeButton?.focus(); update('remove')">关闭桌面入口</button>
       </div>
       <button type="button" role="switch" :aria-checked="state.boot" :aria-disabled="busy"
         @click="update(state.boot ? 'bootOff' : 'bootOn')">
-        开机自启 <span>{{ state.boot ? "已开启" : "已关闭" }}</span>
+        开机广播 <span aria-hidden="true">{{ state.boot ? "已开启" : "已关闭" }}</span>
       </button>
-      <small>部分电视会限制后台启动。已设为默认桌面时不会重复启动。关闭电视模式会同时关闭开机自启和桌面入口。</small>
+      <small>首次启用电视模式时默认开启开机广播。若开机后未启动，请在应用设置或电视系统设置中允许 AutoBackup 自启动。</small>
+      <div>
+        <button type="button" :aria-disabled="busy" @click="update('appSettings')">应用设置</button>
+        <button type="button" :aria-disabled="busy" @click="update('settings')">电视系统设置</button>
+      </div>
     </template>
     <p v-if="warning" role="alert">{{ warning }}</p>
   </section>

@@ -9,6 +9,9 @@ use uuid::Uuid;
 #[cfg(not(mobile))]
 mod dot;
 
+#[cfg(mobile)]
+pub(crate) const DESKTOP_USER_AGENT: &str = include_str!("../../src/desktop-user-agent.txt");
+
 #[derive(Clone)]
 struct DownloadRequest {
     url: Url,
@@ -464,6 +467,9 @@ pub async fn open_browser(
                 Ok(())
             })
         });
+        // Android resolves TV mode when opening or resuming a WebView, including
+        // links outside the browser tab. iOS uses the requested viewport directly.
+        let desktop = desktop_mode.unwrap_or(false);
         let _: serde_json::Value = tauri_plugin_autobackup_permissions::handle(&app)
             .run_mobile_plugin_async(
                 "openBrowser",
@@ -474,7 +480,9 @@ pub async fn open_browser(
                     "videoDefaults": include_str!("browser-video.js"),
                     "liveDefaults": include_str!("browser-live.js"),
                     "remoteNavigation": include_str!("browser-remote.js"),
-                    "desktopViewport": desktop_mode.unwrap_or(false).then_some(include_str!("desktop-viewport.js")),
+                    "desktopUserAgent": DESKTOP_USER_AGENT.trim(),
+                    "desktopMode": desktop,
+                    "desktopViewport": (desktop || cfg!(target_os = "android")).then_some(include_str!("desktop-viewport.js")),
                 }),
             )
             .await

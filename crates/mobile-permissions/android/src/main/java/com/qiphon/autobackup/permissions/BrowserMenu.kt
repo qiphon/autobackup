@@ -133,9 +133,10 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         })
     }
 
-    fun resumeIfPossible(next: BrowserArgs): Boolean {
+    fun resumeIfPossible(next: BrowserArgs, nextTelevision: Boolean): Boolean {
         if (!pausedForTools) return false
-        if (!next.resume || args.userAgent != next.userAgent || args.desktopViewport != next.desktopViewport) {
+        if (!next.resume || television != nextTelevision ||
+            args.userAgent != next.userAgent || args.desktopViewport != next.desktopViewport) {
             browser.dismiss()
             return false
         }

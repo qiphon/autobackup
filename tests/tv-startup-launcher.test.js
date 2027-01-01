@@ -19,7 +19,7 @@ function android(initial) {
   const state = {tv:false, mode:"auto", startPage:"app", home:false, selected:false, boot:false, ...initial};
   invoke.mockImplementation(async (name, {action} = {}) => {
     if (name === "television_mode") return state.tv;
-    if (action === "modeOn") Object.assign(state, {tv:true, mode:"on"});
+    if (action === "modeOn") Object.assign(state, {tv:true, mode:"on", boot:true});
     if (action === "modeOff" && !state.selected) Object.assign(state, {tv:false, mode:"off", home:false, boot:false});
     if (action === "startYangshipin") state.startPage = "yangshipin";
     if (action === "startBrowser") state.startPage = "browser";
@@ -41,9 +41,11 @@ it("allows an unrecognized Android box to opt in, choose the first page and opt 
   expect(view.text()).toContain("自动识别");
   expect(view.text()).not.toContain("开机自启");
   await click("启用");
-  expect(view.emitted("change")[0][0]).toMatchObject({mode:"on", tv:true});
+  expect(view.emitted("change")[0][0]).toMatchObject({mode:"on", tv:true, boot:true, selected:false});
+  expect(view.get("[role=status]").text()).toContain("已登记开机广播");
+  expect(invoke).not.toHaveBeenCalledWith("tv_startup", {action:"choose"});
   await click("央视频直播");
-  expect(view.emitted("change").at(-1)[0]).toMatchObject({startPage:"yangshipin", boot:false});
+  expect(view.emitted("change").at(-1)[0]).toMatchObject({startPage:"yangshipin", boot:true});
   expect(view.emitted("live")).toBeUndefined();
   await click("浏览器首页");
   expect(view.emitted("change").at(-1)[0].startPage).toBe("browser");

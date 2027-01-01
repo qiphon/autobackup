@@ -4,6 +4,7 @@ import { mount, flushPromises } from "@vue/test-utils";
 import { readFileSync } from "node:fs";
 import { invoke } from "@tauri-apps/api/core";
 import TvStartup from "../src/TvStartup.vue";
+import { navigateTv } from "../src/tvNavigation";
 vi.mock("@tauri-apps/api/core", () => ({invoke:vi.fn()}));
 
 let view;
@@ -22,33 +23,82 @@ it("keeps boot and desktop independent and checks the system choice on return", 
   invoke.mockImplementation(async (key, {action} = {}) => {
     if (key === "television_mode") return true;
     if (action === "choose") state.home = true;
+    if (action === "remove" && !state.selected) state.home = false;
     if (action === "bootOn" || action === "bootOff") state.boot = action === "bootOn";
     return {...state};
   });
-  view = mount(TvStartup);
+  view = mount(TvStartup, {attachTo:document.body});
   await flushPromises();
   const toggle = () => view.get('[role=switch]');
+  const status = () => view.get('[role=status]').text();
   expect(toggle().attributes("aria-checked")).toBe("false");
+  expect(status()).toContain("开机自启已关闭");
   await toggle().trigger("click");
   await flushPromises();
   expect(toggle().attributes("aria-checked")).toBe("true");
-  await view.findAll("button").find(button => button.text() === "设为默认桌面").trigger("click");
+  expect(status()).toContain("已登记开机广播");
+  expect(status()).toContain("系统可能限制");
+  expect(status()).toContain("默认桌面");
+  const choose = view.findAll("button").find(button => button.text() === "设为默认桌面");
+  choose.element.focus();
+  await choose.trigger("click");
   await flushPromises();
   expect(view.text()).toContain("请在系统中选择");
+  expect(status()).toContain("已登记开机广播");
   state.selected = true;
   window.dispatchEvent(new Event("focus"));
   await flushPromises();
-  expect(view.text()).toContain("当前默认桌面");
+  expect(status()).toContain("当前默认桌面");
+  expect(document.activeElement.textContent).toContain("切换默认桌面");
   await toggle().trigger("click");
   await flushPromises();
   expect(toggle().attributes("aria-checked")).toBe("false");
+  expect(status()).toContain("当前默认桌面");
+  expect(status()).not.toContain("已关闭");
   expect(view.text()).toContain("切换默认桌面");
   await view.findAll("button").find(button => button.text() === "切换默认桌面").trigger("click");
   expect(invoke).toHaveBeenCalledWith("tv_startup", {action:"remove"});
   state.selected = false;
   window.dispatchEvent(new Event("focus"));
   await flushPromises();
-  expect(view.text()).toContain("关闭桌面入口");
+  const remove = view.findAll("button").find(button => button.text() === "关闭桌面入口");
+  expect(status()).toContain("开机自启已关闭");
+  remove.element.focus();
+  await remove.trigger("click");
+  await flushPromises();
+  expect(view.text()).not.toContain("关闭桌面入口");
+  expect(document.activeElement.textContent).toContain("设为默认桌面");
+});
+
+it("opens manufacturer settings by remote and offers another path when app details are missing", async () => {
+  invoke.mockImplementation(async (_name, {action}) => ({
+    tv:true, boot:true, home:false, selected:false, unsupported:action === "appSettings"
+  }));
+  view = mount(TvStartup, {attachTo:document.body, props:{android:true}});
+  await flushPromises();
+  view.get("section").element.classList.add("app-shell");
+  const settings = ["应用设置","电视系统设置"].map((name, i) => {
+    const button = view.findAll("button").find(item => item.text() === name).element;
+    button.getBoundingClientRect = () => new DOMRect(i * 150, 10, 140, 50);
+    button.scrollIntoView = vi.fn();
+    return button;
+  });
+  const press = key => navigateTv(new KeyboardEvent("keydown", { key, cancelable:true }));
+  settings[0].focus();
+  press("Enter");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"appSettings"});
+  expect(view.get("[role=alert]").text()).toContain("电视系统设置");
+  expect(view.get("[role=alert]").text()).toContain("自启动");
+  press("ArrowRight");
+  expect(document.activeElement).toBe(settings[1]);
+  press("Enter");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"settings"});
+  expect(view.find("[role=alert]").exists()).toBe(false);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"status"});
 });
 
 it("explains missing vendor Home settings", async () => {
@@ -60,7 +110,7 @@ it("explains missing vendor Home settings", async () => {
   expect(view.get('[role=alert]').text()).toContain("系统未提供");
 });
 
-it("keeps HOME and boot opt-in without changing the normal TV launcher", () => {
+it("leaves HOME and boot disabled in the manifest until runtime TV configuration", () => {
   const xml = readFileSync("src-tauri/gen/android/app/src/main/AndroidManifest.xml", "utf8");
   const doc = new DOMParser().parseFromString(xml,"application/xml");
   const alias = doc.querySelector("activity-alias");

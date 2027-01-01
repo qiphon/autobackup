@@ -56,6 +56,7 @@ class DriveVideoArgs {
 
 @InvokeArg
 class AuthorizationPageArgs {
+    lateinit var desktopUserAgent: String
     lateinit var url: String
 }
 
@@ -99,6 +100,8 @@ class BrowserArgs {
     var dotColor: String = "#105442"
     var dotSize: Int = 58
     var resume: Boolean = false
+    lateinit var desktopUserAgent: String
+    var desktopMode: Boolean = false
     var desktopViewport: String? = null
     var githubArtifacts: String? = null
     var liveDefaults: String = ""
@@ -107,6 +110,11 @@ class BrowserArgs {
     var userAgent: String? = null
     lateinit var url: String
     lateinit var downloads: Channel
+
+    internal fun applyDisplayMode(television: Boolean) {
+        if (television) userAgent = desktopUserAgent
+        else if (!desktopMode) desktopViewport = null
+    }
 }
 
 @TauriPlugin(permissions = [
@@ -124,6 +132,7 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     private fun isTelevision(): Boolean = TvStartup.isTv(host)
 
     override fun load(webView: WebView) {
+        TvStartup.registerBootIfNeeded(host)
         // The system can consume media keys before Chromium emits a DOM event.
         // Leave navigation, text entry, volume, Home and Back to their native handlers.
         webView.setOnKeyListener { _, code, event ->
@@ -639,7 +648,9 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
     fun openBrowser(invoke: Invoke) {
         val args = invoke.parseArgs(BrowserArgs::class.java)
         host.runOnUiThread {
-            if (browserMenu?.resumeIfPossible(args) == true) {
+            val television = isTelevision()
+            args.applyDisplayMode(television)
+            if (browserMenu?.resumeIfPossible(args, television) == true) {
                 invoke.resolve(JSObject())
                 return@runOnUiThread
             }
@@ -656,8 +667,8 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             val frame = android.widget.FrameLayout(host)
             frame.addView(web)
             val control = addFloatingExit(frame, dialog, "浏览器操作", true)
-            val video = BrowserVideo(dialog, frame, web, control, args.videoDefaults, args.liveDefaults, isTelevision())
-            val menu = BrowserMenu(host, web, dialog, args, isTelevision(), video)
+            val video = BrowserVideo(dialog, frame, web, control, args.videoDefaults, args.liveDefaults, television)
+            val menu = BrowserMenu(host, web, dialog, args, television, video)
             val fallback = args.desktopViewport?.let { web.configureDesktopViewport(it) }
             web.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
@@ -1270,12 +1281,14 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     @Command
     fun openAuthorizationPage(invoke: Invoke) {
-        val address = invoke.parseArgs(AuthorizationPageArgs::class.java).url
+        val args = invoke.parseArgs(AuthorizationPageArgs::class.java)
+        val address = args.url
         host.runOnUiThread {
             val dialog = Dialog(host, android.R.style.Theme_Material_Light_NoActionBar)
             val frame = android.widget.FrameLayout(host)
             val web = WebView(host)
             val profile = web.beginBrowserSession()
+            if (isTelevision()) web.settings.userAgentString = args.desktopUserAgent
             val origins = mutableSetOf<String>()
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true

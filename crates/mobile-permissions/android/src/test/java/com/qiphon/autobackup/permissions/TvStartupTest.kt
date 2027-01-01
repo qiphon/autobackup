@@ -1,6 +1,7 @@
 package com.qiphon.autobackup.permissions
 
 import android.app.Activity
+import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
@@ -28,12 +29,12 @@ class TvStartupTest {
 
     private fun update(action: String) = TvStartup.update(host, action)
 
-    @Test fun manualModeAndPageSurviveRecreationWithoutOptingInToBoot() {
+    @Test fun manualModeEnablesBootButNeverTakesOverHome() {
         assertFalse(update("status").tv)
         assertTrue(update("modeOn").tv)
         val state = update("startYangshipin")
         assertFalse(state.home)
-        assertFalse(state.boot)
+        assertTrue(state.boot)
         val next = Robolectric.buildActivity(Activity::class.java).setup().get()
         assertEquals(state, TvStartup.update(next, "status"))
         assertEquals("yangshipin", state.startPage)
@@ -43,7 +44,7 @@ class TvStartupTest {
         assertTrue(TvStartup.shouldLaunch(host))
         assertFalse(update("modeAuto").tv)
         assertFalse(TvStartup.shouldLaunch(host))
-        assertFalse(update("modeOn").boot)
+        assertTrue(update("modeOn").boot)
     }
 
     @Test fun disablingOverridesLeanbackAndTurnsOffOptionalComponents() {
@@ -58,7 +59,88 @@ class TvStartupTest {
         assertFalse(state.home)
         assertFalse(TvStartup.isTv(host))
         assertTrue(update("modeAuto").tv)
+        assertTrue(update("status").boot)
+    }
+
+    @Test fun automaticTvDefaultsToBootButPhoneAndExplicitOptOutStayOff() {
         assertFalse(update("status").boot)
+        pm.setSystemFeature(PackageManager.FEATURE_LEANBACK, true)
+        assertTrue(update("status").boot)
+        assertFalse(update("status").home)
+        assertNull(shadowOf(host).nextStartedActivity)
+        assertFalse(update("bootOff").boot)
+        val next = Robolectric.buildActivity(Activity::class.java).setup().get()
+        assertFalse(TvStartup.update(next, "status").boot)
+        assertFalse(TvStartup.update(next, "modeOff").boot)
+        assertFalse(TvStartup.update(next, "modeOn").boot)
+        assertTrue(TvStartup.update(next, "bootOn").boot)
+        assertTrue(TvStartup.shouldLaunch(next))
+    }
+
+    @Test fun existingDisabledReceiverIsAnOptOutAfterUpgrade() {
+        pm.setSystemFeature(PackageManager.FEATURE_LEANBACK, true)
+        host.packageManager.setComponentEnabledSetting(ComponentName(host, TvBootReceiver::class.java),
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+        assertFalse(update("status").boot)
+        assertFalse(TvStartup.shouldLaunch(host))
+    }
+
+    private fun receive(action: String = Intent.ACTION_BOOT_COMPLETED) =
+        TvBootReceiver().onReceive(host, Intent(action))
+
+    @Test fun onlyTelevisionBootCanLaunchAndItPrefersLeanback() {
+        activity(host.packageName, "PhoneEntry", Intent.CATEGORY_LAUNCHER)
+        activity(host.packageName, "TVEntry", Intent.CATEGORY_LEANBACK_LAUNCHER)
+        receive()
+        assertNull(shadowOf(host).nextStartedActivity)
+        update("modeOn")
+        receive(Intent.ACTION_MY_PACKAGE_REPLACED)
+        assertNull(shadowOf(host).nextStartedActivity)
+        receive()
+        val intent = shadowOf(host).nextStartedActivity
+        assertEquals(ComponentName(host.packageName, "TVEntry"), intent.component)
+        assertTrue(intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        update("bootOff")
+        receive()
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test fun bootFallsBackToNormalLauncherAndSkipsSystemHome() {
+        activity(host.packageName, "PhoneEntry", Intent.CATEGORY_LAUNCHER)
+        update("modeOn")
+        receive()
+        assertEquals(ComponentName(host.packageName, "PhoneEntry"), shadowOf(host).nextStartedActivity.component)
+        val roles = shadowOf(host.getSystemService(RoleManager::class.java))
+        roles.addAvailableRole(RoleManager.ROLE_HOME)
+        roles.addHeldRole(RoleManager.ROLE_HOME)
+        assertTrue(update("status").selected)
+        receive()
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test fun requestHomeForResultAndRecheckActualRoleOnReturn() {
+        val roles = shadowOf(host.getSystemService(RoleManager::class.java))
+        roles.addAvailableRole(RoleManager.ROLE_HOME)
+        update("modeOn")
+        assertFalse(update("choose").unsupported)
+        val request = shadowOf(host).nextStartedActivityForResult
+        assertEquals(host.getSystemService(RoleManager::class.java)!!
+            .createRequestRoleIntent(RoleManager.ROLE_HOME).action, request.intent.action)
+        assertTrue(request.requestCode >= 0)
+        // Closing the system prompt without a grant must not count as selecting Home.
+        assertFalse(update("status").selected)
+        assertTrue(TvStartup.shouldLaunch(host))
+        roles.addHeldRole(RoleManager.ROLE_HOME)
+        assertTrue(update("status").selected)
+        assertFalse(TvStartup.shouldLaunch(host))
+    }
+
+    @Test fun appSettingsTargetsOnlyThisInstallation() {
+        update("modeOn")
+        assertFalse(update("appSettings").unsupported)
+        val intent = shadowOf(host).nextStartedActivity
+        assertEquals(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, intent.action)
+        assertEquals("package:" + host.packageName, intent.dataString)
     }
 
     private fun activity(pkg: String, name: String, category: String, exported: Boolean = true) {
