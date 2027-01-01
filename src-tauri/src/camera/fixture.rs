@@ -7,8 +7,7 @@ use tokio::{
     net::TcpListener,
 };
 
-#[tokio::test]
-async fn rtsp_tcp_produces_a_self_contained_avc_keyframe() {
+async fn rtsp_camera() -> (Url, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
     let camera = tokio::spawn(async move {
@@ -72,6 +71,12 @@ async fn rtsp_tcp_produces_a_self_contained_avc_keyframe() {
         rtp.extend(idr);
         socket.write_all(&rtp).await.unwrap();
     });
+    (url, camera)
+}
+
+#[tokio::test]
+async fn rtsp_tcp_produces_a_self_contained_avc_keyframe() {
+    let (url, camera) = rtsp_camera().await;
     let packet = timeout(Duration::from_secs(4), async {
         let mut stream = connect(url, None).await.unwrap();
         next_frame(&mut stream, true).await.unwrap()
@@ -147,4 +152,93 @@ async fn onvif_authenticates_but_does_not_follow_a_different_media_host() {
     .unwrap();
     assert_eq!(result.unwrap_err(), ADDRESS);
     camera.await.unwrap();
+}
+
+#[tokio::test]
+async fn previews_run_concurrently_and_stop_only_the_requested_camera() {
+    timeout(Duration::from_secs(5), async {
+        let preview = Preview::default();
+        let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = Url::parse(&format!("rtsp://{}/live", silent.local_addr().unwrap())).unwrap();
+        let waiting = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        let (_socket, _) = silent.accept().await.unwrap();
+        let wait = preview.frame(&waiting);
+        tokio::pin!(wait);
+        assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
+
+        // A pending read must not block other streams or be cancelled by opening them.
+        let (url_a, camera_a) = rtsp_camera().await;
+        let (url_b, camera_b) = rtsp_camera().await;
+        let a = preview.open(url_a, Ipv4Addr::LOCALHOST, None).unwrap();
+        let b = preview.open(url_b, Ipv4Addr::LOCALHOST, None).unwrap();
+        assert_ne!(a, b);
+        let first = preview.frame(&a).await.unwrap();
+        assert!(!first.is_empty());
+        assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
+        preview.stop(&a).unwrap();
+        preview.stop(&a).unwrap();
+        assert_eq!(preview.frame(&a).await.unwrap_err(), STOPPED);
+        preview.stop(&waiting).unwrap();
+        assert_eq!(wait.await.unwrap_err(), STOPPED);
+        assert_eq!(preview.frame(&b).await.unwrap(), first);
+        preview.stop(&b).unwrap();
+        camera_a.await.unwrap();
+        camera_b.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_early_stream_failure_is_delivered_and_then_reclaimed() {
+    timeout(Duration::from_secs(5), async {
+        let preview = Preview::default();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
+        let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        drop(listener.accept().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(preview.frame(&id).await.unwrap_err().contains("RTSP"));
+        while !preview.0.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(preview.frame(&id).await.unwrap_err(), STOPPED);
+        preview.stop(&id).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_preview_releases_queued_frames_without_a_stop_request() {
+    let preview = Preview::default();
+    let (url, camera) = rtsp_camera().await;
+    let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+    timeout(READER_TIMEOUT + Duration::from_secs(5), async {
+        camera.await.unwrap();
+        while !preview.0.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(preview.frame(&id).await.unwrap_err(), STOPPED);
+}
+
+#[tokio::test]
+async fn full_registry_does_not_evict_live_streams_and_stop_frees_a_slot() {
+    let preview = Preview::default();
+    // A current-thread runtime will not start these tasks until the first await.
+    let url = Url::parse("rtsp://127.0.0.1/live").unwrap();
+    let open = || preview.open(url.clone(), Ipv4Addr::LOCALHOST, None);
+    let ids = (0..MAX_PREVIEWS)
+        .map(|_| open().unwrap())
+        .collect::<Vec<_>>();
+    assert!(open().is_err());
+    assert!(
+        ids.iter()
+            .all(|id| preview.0.lock().unwrap().contains_key(id))
+    );
+    preview.stop(&ids[0]).unwrap();
+    assert!(open().is_ok());
 }

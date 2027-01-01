@@ -126,15 +126,17 @@ it("retains the draft and marks incoming messages while the device panel is clos
 
 it("late TV detection expands every category and nested disclosure without reading private logs", async () => {
   localStorage.setItem("autobackup.panel.manual","closed");
+  localStorage.setItem("autobackup.panel.drive","closed");
   const view = mount(App, {attachTo:document.body});
   await flushPromises();
   const manual = view.get('[data-panel="manual"] .panel-content');
   expect(manual.isVisible()).toBe(false);
   television.value = true;
   await nextTick();
-  expect(manual.isVisible()).toBe(true);
+  expect(view.find('[data-panel="manual"]').exists()).toBe(false);
+  expect(view.get(".app-navigation [aria-current=page]").text()).toBe("网盘");
   const nav = view.findAll(".app-navigation button");
-  for (const [label, name] of [["相册备份","automatic"], ["网盘","drive"], ["局域网互传","lan-connected"],
+  for (const [label, name] of [["网盘","drive"], ["局域网互传","lan-connected"],
     ["浏览器","browser-options"], ["设置","account"]]) {
     await nav.find(button => button.text() === label).trigger("click");
     await flushPromises();
@@ -147,6 +149,7 @@ it("late TV detection expands every category and nested disclosure without readi
   expect(view.get("#system-log").isVisible()).toBe(true);
   expect(invoke.mock.calls.some(([cmd]) => cmd === "read_system_log")).toBe(false);
   expect(localStorage.getItem("autobackup.panel.manual")).toBe("closed");
+  expect(localStorage.getItem("autobackup.panel.drive")).toBe("closed");
 });
 
 it("uses late platform defaults only until the user makes a choice", async () => {

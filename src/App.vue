@@ -97,7 +97,23 @@ async function openBrowserTab(live = false) {
 }
 
 const android = ref(false);
+const platformReady = ref(false);
+const showBackup = computed(() => platformReady.value && !television.value);
+const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
+const driveTab = ref<HTMLButtonElement>();
 let disposed = false;
+
+// Redirect only the removed tab, leaving an explicit navigation in place.
+// Wait for the new tab list before assigning the remote's initial focus.
+watch(television, active => {
+  if (!active || page.value !== "backup") return;
+  page.value = "drive";
+  void nextTick(() => {
+    if (!settingsOpen.value && page.value === "drive" && document.activeElement === document.body)
+      driveTab.value?.focus();
+  });
+}, { immediate: true, flush: "sync" });
+
 function applyTvSettings(state: TvSettings) {
   if (state.tv) enableTvNavigation();
   else disableTvNavigation();
@@ -107,11 +123,16 @@ function tvMenu() {
     settingsOpen.value = !settingsOpen.value;
 }
 const pendingTvPage = ref("");
+const waitingForStartup = ref(false);
 const interruptTvPage = ["keydown", "pointerdown", "autobackup-back", "autobackup-menu", "autobackup-exit"];
 function tvVisibilityChanged() {
   if (document.hidden) cancelTvPage();
 }
 function cancelTvPage() {
+  waitingForStartup.value = false;
+  endTvWait();
+}
+function endTvWait() {
   pendingTvPage.value = "";
   for (const event of interruptTvPage) window.removeEventListener(event, cancelTvPage, true);
   document.removeEventListener("visibilitychange", tvVisibilityChanged);
@@ -129,7 +150,7 @@ async function waitForTvPage(target: TvSettings["startPage"], action: "awaitPage
     return action === "awaitPage" && !!pendingTvPage.value;
   } finally {
     stop();
-    cancelTvPage();
+    endTvWait();
   }
 }
 let restoringLive = false;
@@ -151,27 +172,32 @@ async function initializePlatform() {
   if (disposed) return;
   persistentSharing.value = ["windows", "macos", "linux"].includes(os);
   android.value = os === "android";
-  if (!android.value && !/Android|GoogleTV|SmartTV/i.test(navigator.userAgent)) return;
-  const state = await readTvSettings().catch(() => null);
+  const checkTv = android.value || /Android|GoogleTV|SmartTV/i.test(navigator.userAgent);
+  const state = checkTv ? await readTvSettings().catch(() => null) : null;
   if (disposed) return;
+  // Defer the backup scheduler and permission probes until TV detection completes.
+  platformReady.value = true;
   if (!state) {
     if (/Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
     return;
   }
+  // Check for user navigation before TV mode redirects the initial tab.
+  const untouched = page.value === "backup" && !settingsOpen.value && !confirmingExit.value;
   applyTvSettings(state);
-  // The startup preference only applies on cold launch. Ordinary focus changes
-  // must leave the current page and remote focus alone.
-  if (!state.tv || settingsOpen.value || page.value !== "backup" || confirmingExit.value) return;
+  if (!state.tv || !untouched) return;
   if (state.startPage === "app") return;
   if (state.launch === "home" || state.launch === "boot" || state.launch === "wake") {
-    if (!await waitForTvPage(state.startPage, "awaitPage") || disposed || settingsOpen.value || page.value !== "backup" ||
+    // Don't fetch or briefly expose the drive while booting straight into live TV.
+    waitingForStartup.value = true;
+    const ready = await waitForTvPage(state.startPage, "awaitPage");
+    waitingForStartup.value = false;
+    if (!ready || disposed || settingsOpen.value || page.value !== "drive" ||
         confirmingExit.value || document.hidden || !television.value) return;
   }
   if (state.startPage === "yangshipin") await openBrowserTab(true);
   else if (state.startPage === "browser") await openBrowserTab();
 }
 
-const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
 const persistentSharing = ref(false);
 const sharing = ref(false);
 const inputState = ref("");
@@ -371,7 +397,7 @@ async function restoreProfile(profile: ProfileResult) {
   saveBackupFolder();
   secretKey.value = "";
   savedAppKey.value = null;
-  page.value = "backup";
+  page.value = television.value ? "drive" : "backup";
   restoringConnection = true;
   try { await run(refreshStatus); } finally { restoringConnection = false; }
 }
@@ -492,8 +518,8 @@ onUnmounted(() => {
     </header>
 
     <nav class="app-navigation" aria-label="应用功能">
-      <button type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />{{ macFolders ? "文件备份" : "相册备份" }}</button>
-      <button type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
+      <button v-if="showBackup" type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />{{ macFolders ? "文件备份" : "相册备份" }}</button>
+      <button ref="driveTab" type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
       <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'"><Network :size="19" aria-hidden="true" />局域网互传</button>
       <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab()"><Globe :size="19" aria-hidden="true" />浏览器</button>
       <button v-if="television" type="button" @click="openBrowserTab(true)"><Tv :size="19" aria-hidden="true" />央视频</button>
@@ -512,7 +538,7 @@ onUnmounted(() => {
     <h1 v-if="settingsOpen" class="page-title">设置</h1>
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen" class="page">
-      <template v-if="page === 'drive' && !settingsOpen">
+      <template v-if="page === 'drive' && !settingsOpen && !waitingForStartup">
         <Drive ref="driveView" v-if="status === 'connected'" :key="profileRevision" />
         <section v-else class="card welcome">
           <span class="symbol"><HardDrive :size="28" /></span>
@@ -529,7 +555,8 @@ onUnmounted(() => {
         @input-state="inputState = $event" @sharing="sharing = $event" @cancel-resume="cancelResume" @configuration-changed="backupLanName" />
       <BrowserTab ref="browserTab" @homepage-saved="backupConfiguration()" @preferences-saved="backupConfiguration()"
         :sync-status="backupRunning ? '正在备份配置…' : backupError || (backupPath ? '已备份到百度网盘。' : '')" :folder="savedBackupFolder" :connected="status === 'connected'" :key="profileRevision" v-if="page === 'browser'" />
-      <main v-show="page === 'backup'" class="workspace">
+      <!-- Keep an in-progress upload alive until its queue drains after a mode change. -->
+      <main v-if="showBackup || fileBusy" v-show="page === 'backup'" class="workspace">
         <section class="auth">
           <FileBackup ref="backupView" v-if="status === 'connected'" :key="profileRevision" :mac-folders="macFolders" :folder="savedBackupFolder" @working="fileBusy = $event" />
           <div v-else class="card welcome">
@@ -708,7 +735,7 @@ onUnmounted(() => {
   padding: 5px; margin-bottom: 24px; gap: 3px; background: var(--card);
   border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 16px;
 }
-:global(.tv .app-shell .app-navigation) { grid-template-columns: repeat(7,minmax(0,1fr)); }
+:global(.tv .app-shell .app-navigation) { grid-template-columns: repeat(6,minmax(0,1fr)); }
 :global(.tv .settings-stack .startup) { order: -1; }
 .app-navigation button { border: 0; background: transparent; box-shadow: none; color: var(--muted-foreground); padding: 7px 2px; }
 .app-navigation button:hover { color: var(--foreground); }

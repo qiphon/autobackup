@@ -2349,8 +2349,104 @@ it("恢复默认浮动按钮外观保留 UA，并应用到当前网页", async (
   expect(invoke).toHaveBeenCalledWith("open_browser", { address:"https://example.org/docs", resume:true, userAgent:"Reader/1" });
 });
 
+it("TV defaults to drive browsing without starting backup, even when TV detection is delayed", async () => {
+  responses.screen_platform = "android";
+  responses.baidu_auth_status = connected;
+  responses.drive_list = ({directory}) => ({items: directory === "/" ? [{name:"旅行", id:"1", folder:true}] : [], more:false});
+  let identify;
+  responses.tv_startup = () => new Promise(resolve => { identify = resolve; });
+  const view = mount(App, {attachTo:document.body});
+  await flushPromises();
+  expect(view.find(".workspace").exists()).toBe(false);
+  identify({tv:true, mode:"auto", startPage:"app"});
+  await flushPromises();
+  const nav = view.get(".app-navigation");
+  expect(nav.findAll("button").map(b => b.text())).toEqual(["网盘","局域网互传","浏览器","央视频","应用列表","设置"]);
+  expect(nav.get("[aria-current=page]").text()).toBe("网盘");
+  expect(document.activeElement).toBe(nav.get("[aria-current=page]").element);
+  expect(view.find(".workspace").exists()).toBe(false);
+  expect(invoke.mock.calls.some(([cmd]) => ["backup_permissions", "media_backup", "list_file_backups"].includes(cmd))).toBe(false);
+  await view.get("[data-entry]").trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("drive_list", {directory:"/旅行", offset:0});
+  const back = new Event("autobackup-back", {cancelable:true});
+  window.dispatchEvent(back);
+  await flushPromises();
+  expect(back.defaultPrevented).toBe(true);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "drive_list").at(-1)[1]).toEqual({directory:"/",offset:0});
+});
+
+it("switching TV mode from backup keeps settings accessible and restores the phone tab when disabled", async () => {
+  responses.screen_platform = "android";
+  let tv = false;
+  responses.tv_startup = ({action}) => {
+    if (action === "modeOn" || action === "modeOff") tv = action === "modeOn";
+    return {tv, mode:tv ? "on" : "off", startPage:"app"};
+  };
+  const view = await render(App);
+  const selected = () => view.get(".app-navigation [aria-current=page]").text();
+  expect(selected()).toBe("相册备份");
+  await click(view, "设置");
+  await click(view.get('[aria-label="电视模式"]'), "启用");
+  expect(selected()).toBe("设置");
+  expect(view.get(".app-navigation").text()).not.toContain("相册备份");
+  window.dispatchEvent(new Event("autobackup-back", {cancelable:true}));
+  await flushPromises();
+  expect(selected()).toBe("网盘");
+  expect(view.get(".welcome h1").text()).toBe("百度网盘");
+  await click(view, "前往设置连接百度网盘");
+  expect(selected()).toBe("设置");
+  await click(view.get('[aria-label="电视模式"]'), "关闭");
+  await click(view, "相册备份");
+  expect(selected()).toBe("相册备份");
+  expect(view.get(".workspace .welcome h1").text()).toBe("文件备份");
+});
+
+it("restoring a profile on TV leaves the drive active without mounting file backup", async () => {
+  responses.screen_platform = "android";
+  responses.tv_startup = {tv:true, mode:"on", startPage:"app"};
+  responses.drive_list = {items:[], more:false};
+  responses.local_profile = {done:true, folder:"新目录", hasLogin:true};
+  const view = await render(App);
+  await click(view, "局域网互传");
+  await click(view, "设置");
+  responses.baidu_auth_status = connected;
+  await view.get("#profile-password").setValue("history-test-pass");
+  await click(view, "导入加密配置");
+  await click(view, "关闭设置");
+  expect(view.get(".app-navigation [aria-current=page]").text()).toBe("网盘");
+  expect(view.find(".workspace").exists()).toBe(false);
+  expect(view.find('[data-panel="drive"]').exists()).toBe(true);
+});
+
+it("switching to TV allows an existing upload queue to finish before unmounting backup", async () => {
+  responses.screen_platform = "android";
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items:[], more:false};
+  responses.tv_startup = ({action}) => ({tv:action === "modeOn", mode:action === "modeOn" ? "on" : "off", startPage:"app"});
+  responses.select_backup_sources = {items:[{index:1,name:"a.jpg"},{index:2,name:"b.jpg"}]};
+  let finish;
+  responses.upload_backup_file = ({index}) => index === 1 ? new Promise(resolve => { finish = resolve; }) : undefined;
+  const view = mount(App, {attachTo:document.body});
+  await flushPromises();
+  await click(view, "选择文件");
+  await click(view, "备份 2 个文件");
+  expect(typeof finish).toBe("function");
+  await click(view, "设置");
+  await click(view.get('[aria-label="电视模式"]'), "启用");
+  await click(view, "关闭设置");
+  expect(view.get(".app-navigation [aria-current=page]").text()).toBe("网盘");
+  expect(view.get(".workspace").isVisible()).toBe(false);
+  finish();
+  await flushPromises();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "upload_backup_file").map(([,args]) => args.index)).toEqual([1,2]);
+  expect(view.find(".workspace").exists()).toBe(false);
+});
+
 it.each(["home", "boot"])("waits for TV startup readiness from %s before opening the live page once", async launch => {
   responses.screen_platform = "android";
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items: [], more: false};
   let complete;
   responses.tv_startup = ({action}) => action === "awaitPage"
     ? new Promise(resolve => { complete = resolve; })
@@ -2359,14 +2455,18 @@ it.each(["home", "boot"])("waits for TV startup readiness from %s before opening
   expect(invoke).toHaveBeenCalledWith("tv_startup", {action:"awaitPage"});
   expect(invoke.mock.calls.some(([cmd]) => cmd === "open_browser")).toBe(false);
   expect(view.text()).toContain("准备打开央视频");
+  expect(view.find('[data-panel="drive"]').exists()).toBe(false);
   complete({ready:true});
   await flushPromises();
   expect(invoke.mock.calls.filter(([cmd]) => cmd === "open_browser")).toHaveLength(1);
   expect(view.text()).not.toContain("准备打开央视频");
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "drive_list")).toBe(false);
 });
 
 it("keeps a delayed TV startup when unlocking makes the app visible", async () => {
   responses.screen_platform = "android";
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items: [], more: false};
   let complete;
   responses.tv_startup = ({action}) => action === "awaitPage"
     ? new Promise(resolve => { complete = resolve; })
@@ -2384,13 +2484,19 @@ it("keeps a delayed TV startup when unlocking makes the app visible", async () =
 
 it.each(["key", "hidden", "unmounted", "native"])("cancels a delayed TV page on %s", async reason => {
   responses.screen_platform = "android";
+  responses.baidu_auth_status = connected;
+  responses.drive_list = {items: [], more: false};
   let complete;
   responses.tv_startup = ({action}) => action === "awaitPage"
     ? new Promise(resolve => { complete = resolve; })
     : {tv:true, launch:"home", mode:"auto", startPage:"browser", delay:3};
   const view = await render(App);
   expect(typeof complete).toBe("function");
-  if (reason === "key") window.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight"}));
+  if (reason === "key") {
+    window.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight"}));
+    await flushPromises();
+    expect(view.find('[data-panel="drive"]').exists()).toBe(true);
+  }
   if (reason === "hidden") {
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     try { document.dispatchEvent(new Event("visibilitychange")); }
@@ -2451,7 +2557,7 @@ async function warmTv(check, tv = true) {
   return render(App);
 }
 
-it.each(["相册备份", "浏览器", "网盘", "局域网互传", "设置"])("opens the official live page once after TV recovery from %s", async tab => {
+it.each(["浏览器", "网盘", "局域网互传", "设置"])("opens the official live page once after TV recovery from %s", async tab => {
   let finish;
   const view = await warmTv(() => new Promise(resolve => { finish = resolve; }));
   await click(view, tab);
@@ -2485,7 +2591,7 @@ it.each([false, undefined, "true", "rejected"])("requires a confirmed native TV 
   expect(liveChecks()).toHaveLength(1);
   expect(webLaunches()).toHaveLength(0);
   expect(view.text()).not.toContain("准备打开央视频");
-  expect(view.get("nav [aria-current=page]").text()).toBe("相册备份");
+  expect(view.get("nav [aria-current=page]").text()).toBe("网盘");
 });
 
 it.each(["key", "back", "navigation", "exit", "hidden", "dialog", "unmount"])("cancels a pending TV recovery after %s", async reason => {
@@ -2498,8 +2604,8 @@ it.each(["key", "back", "navigation", "exit", "hidden", "dialog", "unmount"])("c
   const hidden = vi.spyOn(document, "hidden", "get");
   try {
     if (reason === "navigation") {
+      await click(view, "局域网互传");
       await click(view, "网盘");
-      await click(view, "相册备份");
     } else if (reason === "key") window.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight"}));
     else if (reason === "hidden") {
       hidden.mockReturnValue(true);

@@ -68,8 +68,14 @@ export function enterTvFullscreen(target: HTMLElement, opener: HTMLElement) {
 export function exitTvFullscreen(opener?: HTMLElement): boolean {
   if (opener && session?.opener !== opener) return false;
   if (!session && !document.fullscreenElement) return false;
-  if (session) restore(session);
-  if (document.fullscreenElement) void document.exitFullscreen?.()?.catch(() => {});
+  const active = session;
+  if (document.fullscreenElement && document.exitFullscreen) {
+    // Native fullscreen keeps the opener inert until exit completes. The
+    // fullscreenchange handler may also restore it first.
+    void document.exitFullscreen()?.then(() => {
+      if (active) restore(active);
+    }).catch(() => {});
+  } else if (active) restore(active);
   return true;
 }
 

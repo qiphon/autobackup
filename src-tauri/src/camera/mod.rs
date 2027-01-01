@@ -1,4 +1,4 @@
-//! One local, user-initiated camera preview. No HTTP listener, file cache or
+//! Local, user-initiated camera previews. No HTTP listener, file cache or
 //! credentials in the player URL. The webview pulls one access unit at a time.
 mod discovery;
 #[cfg(test)]
@@ -12,13 +12,14 @@ use retina::{
 };
 use roxmltree::{Document, ParsingOptions};
 use std::{
+    collections::HashMap,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tauri::{State, WebviewWindow, ipc::Response};
 use tokio::{
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, mpsc, oneshot},
     time::timeout,
 };
 use url::Url;
@@ -27,6 +28,9 @@ use uuid::Uuid;
 const ADDRESS: &str = "请输入内网 IPv4 地址的 ONVIF 或 RTSP 链接，账号密码请分开填写。";
 const OFFLINE: &str = "视频流已断开，请检查摄像头和网络后重试。";
 const STOPPED: &str = "播放已停止。";
+// Match the maximum number of replies processed in one discovery pass.
+const MAX_PREVIEWS: usize = 256;
+const READER_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn main_only(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
@@ -176,7 +180,7 @@ async fn play(
         // A suspended/reloaded webview cannot accumulate unbounded frames
         // or leave the camera connected indefinitely.
         if !matches!(
-            timeout(Duration::from_secs(4), tx.send(Ok(packet))).await,
+            timeout(READER_TIMEOUT, tx.send(Ok(packet))).await,
             Ok(Ok(()))
         ) {
             return Ok(());
@@ -185,18 +189,81 @@ async fn play(
 }
 
 struct Live {
-    id: String,
     frames: Arc<AsyncMutex<mpsc::Receiver<Packet>>>,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Drop for Live {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    // Dropping this entry interrupts even a pending connection or frame read.
+    _stop: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
-pub struct Preview(Mutex<Option<Live>>);
+pub struct Preview(Arc<Mutex<HashMap<String, Live>>>);
+
+impl Preview {
+    fn open(&self, url: Url, ip: Ipv4Addr, creds: Option<Credentials>) -> Result<String, String> {
+        let id = Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::channel(2);
+        let (stop, cancelled) = oneshot::channel();
+        {
+            let mut sessions = self.0.lock().map_err(|_| STOPPED)?;
+            if sessions.len() >= MAX_PREVIEWS {
+                return Err("摄像头预览数量已达上限，请先停止部分画面。".into());
+            }
+            sessions.insert(
+                id.clone(),
+                Live {
+                    frames: Arc::new(AsyncMutex::new(rx)),
+                    _stop: stop,
+                },
+            );
+        }
+
+        let sessions = Arc::downgrade(&self.0);
+        let key = id.clone();
+        tokio::spawn(async move {
+            let stream = async {
+                if let Err(error) = play(url, ip, creds, &tx).await {
+                    // A connection can fail before the webview's first frame request.
+                    // Wait for the queue to drain, but never retain it for an absent reader.
+                    let _ = timeout(READER_TIMEOUT, async {
+                        if tx.send(Err(error)).await.is_ok() {
+                            let _ = tx.reserve_many(tx.max_capacity()).await;
+                        }
+                    })
+                    .await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancelled => return,
+                _ = stream => {}
+            }
+            if let Some(sessions) = sessions.upgrade()
+                && let Ok(mut sessions) = sessions.lock()
+            {
+                sessions.remove(&key);
+            }
+        });
+        Ok(id)
+    }
+
+    async fn frame(&self, id: &str) -> Packet {
+        // Clone only this receiver. A slow camera must never hold the registry
+        // lock while awaiting network data or block another camera's stop.
+        let frames = self
+            .0
+            .lock()
+            .map_err(|_| STOPPED)?
+            .get(id)
+            .ok_or(STOPPED)?
+            .frames
+            .clone();
+        frames.lock().await.recv().await.ok_or(STOPPED)?
+    }
+
+    fn stop(&self, id: &str) -> Result<(), String> {
+        self.0.lock().map_err(|_| STOPPED)?.remove(id);
+        Ok(())
+    }
+}
 
 #[tauri::command]
 pub async fn camera_discover(
@@ -228,19 +295,7 @@ pub async fn camera_open(
     #[cfg(target_os = "android")]
     request_lan(&window).await?;
     let creds = (!username.is_empty()).then_some(Credentials { username, password });
-    let id = Uuid::new_v4().to_string();
-    let (tx, rx) = mpsc::channel(2);
-    let task = tokio::spawn(async move {
-        if let Err(error) = play(url, ip, creds, &tx).await {
-            let _ = tx.try_send(Err(error));
-        }
-    });
-    *state.0.lock().map_err(|_| STOPPED)? = Some(Live {
-        id: id.clone(),
-        frames: Arc::new(AsyncMutex::new(rx)),
-        task,
-    });
-    Ok(id)
+    state.open(url, ip, creds)
 }
 
 #[tauri::command]
@@ -250,22 +305,7 @@ pub async fn camera_frame(
     id: String,
 ) -> Result<Response, String> {
     main_only(&window)?;
-    let frames = state
-        .0
-        .lock()
-        .map_err(|_| STOPPED)?
-        .as_ref()
-        .filter(|s| s.id == id)
-        .ok_or(STOPPED)?
-        .frames
-        .clone();
-    frames
-        .lock()
-        .await
-        .recv()
-        .await
-        .ok_or(STOPPED)?
-        .map(Response::new)
+    state.frame(&id).await.map(Response::new)
 }
 
 #[tauri::command]
@@ -275,11 +315,7 @@ pub fn camera_stop(
     id: String,
 ) -> Result<(), String> {
     main_only(&window)?;
-    let mut active = state.0.lock().map_err(|_| STOPPED)?;
-    if active.as_ref().is_some_and(|s| s.id == id) {
-        *active = None;
-    }
-    Ok(())
+    state.stop(&id)
 }
 
 #[cfg(test)]

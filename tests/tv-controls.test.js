@@ -138,6 +138,29 @@ it("retains the preview on TV fullscreen exit, supports media keys and restores 
   expect(document.activeElement).toBe(button);
   expect(view.find("dialog").exists()).toBe(true);
 });
+it("refocuses the initiating TV button after native fullscreen stops making it inert", async () => {
+  const video = await videoPreview();
+  const button = view.get('button[aria-label="视频全屏"]').element;
+  video.requestFullscreen = vi.fn(async () => {
+    Object.defineProperty(document, "fullscreenElement", {value:video, configurable:true});
+    button.blur();
+    button.disabled = true;
+  });
+  document.exitFullscreen = vi.fn(async () => {
+    await Promise.resolve();
+    delete document.fullscreenElement;
+    button.disabled = false;
+    document.dispatchEvent(new Event("fullscreenchange"));
+  });
+  button.focus();
+  press("Enter");
+  await flushPromises();
+  expect(document.fullscreenElement).toBe(video);
+  expect(press("Escape")).toBe(true);
+  await flushPromises();
+  expect(document.activeElement === button).toBe(true);
+});
+
 it("leaves browser cast fullscreen on OK and clears the overlay when stopped", async () => {
   invoke.mockResolvedValue([1,"YWJj"]);
   view = mount(BrowserCast,{attachTo:"#mount",props:{source:"Peer"}});
