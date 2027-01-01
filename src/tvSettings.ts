@@ -12,6 +12,10 @@ export type TvSettings = {
   device?: string;
   xiaomi?: boolean;
   wake?: boolean;
+  liveRecovery?: boolean;
+  liveAccess?: boolean;
+  accessibilityOn?: boolean;
+  liveBound?: boolean;
   delay?: number;
   launch?: "boot" | "home" | "manual" | "wake";
   homeMismatch?: boolean;

@@ -216,3 +216,102 @@ it("keeps wake recovery independent of boot and sends the selected delay in seco
   expect(view.emitted("live")).toBeUndefined();
   expect(view.emitted("change")).toBeUndefined();
 });
+
+it("offers live recovery only on supported TVs and never changes settings on mount", async () => {
+  invoke.mockResolvedValue({tv:true, startPage:"app", boot:true});
+  view = mount(TvStartup, {props:{android:true}});
+  await flushPromises();
+  expect(view.text()).not.toContain("央视频自动恢复");
+  expect(invoke.mock.calls).toEqual([["tv_startup", {action:"status"}]]);
+});
+
+it("requires explicit live recovery and separate system consent, then rechecks binding on return", async () => {
+  const state = {
+    tv:true, device:"小米电视 5", startPage:"browser", boot:false, wake:false,
+    liveRecovery:false, liveAccess:false, accessibilityOn:false, liveBound:false
+  };
+  invoke.mockImplementation(async (_name, {action}) => {
+    if (action === "liveOn") Object.assign(state, {liveRecovery:true, startPage:"yangshipin", boot:true, wake:true});
+    if (action === "liveOff") Object.assign(state, {liveRecovery:false, liveBound:false});
+    return {...state};
+  });
+  view = mount(TvStartup, {attachTo:document.body, props:{android:true}});
+  await flushPromises();
+  const toggle = view.get('[aria-label="央视频增强恢复"]');
+  expect(toggle.attributes("aria-checked")).toBe("false");
+  expect(view.text()).toContain("即使待机前在使用其他应用");
+  expect(view.text()).toContain("开机广播");
+  expect(view.text()).toContain("不读取屏幕内容");
+  expect(view.text()).not.toContain("打开无障碍设置");
+  expect(invoke).toHaveBeenCalledTimes(1);
+  toggle.element.focus();
+  await toggle.trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"liveOn"});
+  expect(view.emitted("change").at(-1)[0]).toMatchObject({startPage:"yangshipin", boot:true, wake:true});
+  expect(view.emitted("live")).toBeUndefined();
+  expect(toggle.attributes("aria-checked")).toBe("true");
+  expect(document.activeElement).toBe(toggle.element);
+  expect(view.text()).toContain("请在无障碍设置中开启「AutoBackup 电视直播恢复」");
+  const settings = view.findAll("button").find(b => b.text() === "打开无障碍设置");
+  await settings.trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"liveSettings"});
+  const returned = async patch => {
+    Object.assign(state, patch);
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"status"});
+  };
+  await returned({liveAccess:true});
+  expect(view.text()).toContain("无障碍总开关已关闭");
+  await returned({accessibilityOn:true});
+  expect(view.text()).toContain("已登记，正在等待系统连接");
+  expect(view.text()).not.toContain("直播恢复服务已连接");
+  await returned({liveBound:true});
+  expect(view.text()).toContain("直播恢复服务已连接");
+  await returned({wake:false, boot:false});
+  expect(view.text()).toContain("开机广播和待机恢复均已关闭");
+  await returned({wake:true, boot:true});
+  await toggle.trigger("click");
+  await flushPromises();
+  expect(invoke).toHaveBeenLastCalledWith("tv_startup", {action:"liveOff"});
+  expect(toggle.attributes("aria-checked")).toBe("false");
+  expect(view.text()).toContain("关闭后保留启动页、开机广播和待机恢复设置");
+  expect(view.text()).toContain("撤销授权");
+  expect(view.text()).not.toContain("直播恢复服务已连接");
+  expect(view.get('[aria-label="电视启动页"] [aria-pressed=true]').text()).toBe("央视频直播");
+});
+
+it("explains how to find the correct accessibility service when the vendor shortcut is absent", async () => {
+  invoke.mockImplementation(async (_name, {action}) => ({
+    tv:true, startPage:"yangshipin", liveRecovery:true, liveAccess:false, liveBound:false,
+    unsupported:action === "liveSettings"
+  }));
+  view = mount(TvStartup, {props:{android:true}});
+  await flushPromises();
+  await view.findAll("button").find(b => b.text() === "打开无障碍设置").trigger("click");
+  await flushPromises();
+  const warning = view.get('[role=alert]').text();
+  expect(warning).toContain("电视系统设置");
+  expect(warning).toContain("AutoBackup 电视直播恢复");
+  expect(warning).not.toContain("默认桌面");
+});
+
+it("ships TV live recovery disabled and isolated from the keyboard and screen controls", () => {
+  const parse = path => new DOMParser().parseFromString(
+    readFileSync("crates/mobile-permissions/android/src/main/" + path, "utf8"), "application/xml");
+  const manifest = parse("AndroidManifest.xml");
+  const service = [...manifest.querySelectorAll("service")].find(node =>
+    node.getAttribute("android:name")?.endsWith(".TvLiveService"));
+  expect(service.getAttribute("android:enabled")).toBe("false");
+  expect(service.getAttribute("android:permission")).toBe("android.permission.BIND_ACCESSIBILITY_SERVICE");
+  expect(service.querySelector("action").getAttribute("android:name")).toBe("android.accessibilityservice.AccessibilityService");
+  expect(service.querySelector("meta-data").getAttribute("android:resource")).toBe("@xml/autobackup_tv_live");
+  const policy = parse("res/xml/autobackup_tv_live.xml").documentElement;
+  expect(policy.tagName).toBe("accessibility-service");
+  expect(policy.hasAttribute("android:accessibilityEventTypes")).toBe(false);
+  for (const ability of ["canRetrieveWindowContent","canRequestFilterKeyEvents","canPerformGestures"]) {
+    expect(policy.getAttribute("android:" + ability)).toBe("false");
+  }
+});

@@ -75,6 +75,8 @@ internal object TvStartup {
         }
     }
 
+    fun bootEnabled(context: Context) = enabled(context, boot(context))
+
     fun wakeEnabled(context: Context) = isTv(context) &&
         preferences(context).getBoolean("wake", TvDiagnostics.isXiaomiTv(context))
 
@@ -144,6 +146,7 @@ internal object TvStartup {
                 unsupported = !open(host, Intent(Settings.ACTION_HOME_SETTINGS))
             } else {
                 if (disabling) {
+                    TvLive.setEnabled(host, false)
                     // Suspend registration without recording an explicit boot opt-out.
                     if (enabled(host, boot(host))) host.packageManager.setComponentEnabledSetting(
                         boot(host), PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, PackageManager.DONT_KILL_APP)
@@ -153,9 +156,18 @@ internal object TvStartup {
             }
         } else if (isTv(host)) {
             when (action) {
-                "startApp" -> prefs.edit().putString("startPage", "app").apply()
+                "startApp", "startBrowser" -> {
+                    TvLive.setEnabled(host, false)
+                    prefs.edit().putString("startPage", if (action == "startApp") "app" else "browser").apply()
+                }
                 "startYangshipin" -> prefs.edit().putString("startPage", "yangshipin").apply()
-                "startBrowser" -> prefs.edit().putString("startPage", "browser").apply()
+                "liveOn" -> {
+                    set(boot(host), true)
+                    prefs.edit().putString("startPage", "yangshipin").putBoolean("wake", true).apply()
+                    TvLive.setEnabled(host, true)
+                }
+                "liveOff" -> TvLive.setEnabled(host, false)
+                "liveSettings" -> unsupported = !open(host, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 "bootOn", "bootOff" -> {
                     set(boot(host), action == "bootOn")
                     TvDiagnostics.record(host, if (action == "bootOn") "已登记开机广播" else "已关闭开机广播")
@@ -256,10 +268,24 @@ internal object TvStartup {
 }
 
 class TvBootReceiver : BroadcastReceiver() {
+    // Only needed for a vendor without a readable BOOT_COUNT, in which
+    // case we can accept one protected boot broadcast per cold process.
+    private companion object { var bootReceived = false }
+
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED || !TvStartup.isTv(context)) return
         val app = context.applicationContext
-        if (!TvStartup.shouldLaunch(app)) {
+        val enhanced = TvLive.enabled(app)
+        if (enhanced) {
+            val cycle = TvLiveCycle(app)
+            cycle.noteBoot(allowMissingCounter = !bootReceived && TvRecovery.foregroundGeneration == 0L)
+            bootReceived = true
+            if (!TvStartup.bootEnabled(app) || cycle.due() != "boot") return
+            TvDiagnostics.record(app, "已收到开机广播，准备恢复央视频")
+            // Even a resolved HOME can be ignored by a vendor at boot. If
+            // Android has already bound our service, it owns this launch.
+            TvLive.service?.let { it.schedule(); return }
+        } else if (!TvStartup.shouldLaunch(app)) {
             TvDiagnostics.record(app, "已收到开机广播，由默认桌面接管或自启已关闭")
             return
         }
@@ -275,7 +301,11 @@ class TvBootReceiver : BroadcastReceiver() {
         val generation = TvRecovery.foregroundGeneration
         Handler(Looper.getMainLooper()).postDelayed({
             try {
-                if (generation == TvRecovery.foregroundGeneration && TvStartup.shouldLaunch(app)) {
+                if (enhanced && TvLive.bound) {
+                    TvLive.service?.schedule()
+                } else if (generation == TvRecovery.foregroundGeneration && (if (enhanced)
+                        TvLive.allowed(app, "boot") && TvLiveCycle(app).due() == "boot"
+                    else TvStartup.shouldLaunch(app))) {
                     TvStartup.requestLaunch(app, "boot")
                 } else {
                     TvDiagnostics.record(app, "已打开应用或启动设置已变化，取消延迟启动")

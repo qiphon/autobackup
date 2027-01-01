@@ -106,28 +106,43 @@ function tvMenu() {
     settingsOpen.value = !settingsOpen.value;
 }
 const pendingTvPage = ref("");
+const interruptTvPage = ["keydown", "pointerdown", "autobackup-back", "autobackup-menu", "autobackup-exit"];
 function tvVisibilityChanged() {
   if (document.hidden) cancelTvPage();
 }
 function cancelTvPage() {
   pendingTvPage.value = "";
-  window.removeEventListener("keydown", cancelTvPage, true);
-  window.removeEventListener("pointerdown", cancelTvPage, true);
+  for (const event of interruptTvPage) window.removeEventListener(event, cancelTvPage, true);
   document.removeEventListener("visibilitychange", tvVisibilityChanged);
 }
-async function waitForTvPage(state: TvSettings) {
-  pendingTvPage.value = state.startPage === "yangshipin" ? "央视频" : "浏览器首页";
-  window.addEventListener("keydown", cancelTvPage, true);
-  window.addEventListener("pointerdown", cancelTvPage, true);
+async function waitForTvPage(target: TvSettings["startPage"], action: "awaitPage" | "awaitLive") {
+  pendingTvPage.value = target === "yangshipin" ? "央视频" : "浏览器首页";
+  const stop = watch([page, settingsOpen, confirmingExit, television], cancelTvPage, {flush:"sync"});
+  for (const event of interruptTvPage) window.addEventListener(event, cancelTvPage, true);
   document.addEventListener("visibilitychange", tvVisibilityChanged);
   try {
-    const result = await invoke<{ ready: boolean }>("tv_startup", {action:"awaitPage"});
-    return result.ready && !!pendingTvPage.value;
+    const result = await invoke<{ ready: boolean }>("tv_startup", {action});
+    return result.ready === true && !!pendingTvPage.value;
   } catch {
-    // A missing readiness probe must not break the existing cold-start action.
-    return !!pendingTvPage.value;
+    // Legacy cold starts can proceed without a probe. Warm events always need native confirmation.
+    return action === "awaitPage" && !!pendingTvPage.value;
   } finally {
+    stop();
     cancelTvPage();
+  }
+}
+let restoringLive = false;
+function canRestoreLive() {
+  return !disposed && television.value && !document.hidden && !confirmingExit.value &&
+    !document.querySelector("dialog[open]");
+}
+async function restoreTvLive() {
+  if (restoringLive || !canRestoreLive()) return;
+  restoringLive = true;
+  try {
+    if (await waitForTvPage("yangshipin", "awaitLive") && canRestoreLive()) await openBrowserTab(true);
+  } finally {
+    restoringLive = false;
   }
 }
 async function initializePlatform() {
@@ -143,12 +158,12 @@ async function initializePlatform() {
     return;
   }
   applyTvSettings(state);
-  // Only cold launch may open a page. Returning from a browser or another app
-  // must leave the user's current page and remote focus alone.
+  // The startup preference only applies on cold launch. Ordinary focus changes
+  // must leave the current page and remote focus alone.
   if (!state.tv || settingsOpen.value || page.value !== "backup" || confirmingExit.value) return;
   if (state.startPage === "app") return;
   if (state.launch === "home" || state.launch === "boot" || state.launch === "wake") {
-    if (!await waitForTvPage(state) || disposed || settingsOpen.value || page.value !== "backup" ||
+    if (!await waitForTvPage(state.startPage, "awaitPage") || disposed || settingsOpen.value || page.value !== "backup" ||
         confirmingExit.value || document.hidden || !television.value) return;
   }
   if (state.startPage === "yangshipin") await openBrowserTab(true);
@@ -396,7 +411,10 @@ async function confirmExit() {
 }
 onMounted(() => {
   window.addEventListener("autobackup-menu", tvMenu);
-  void initializePlatform();
+  void initializePlatform().then(() => {
+    // A cold launch already handled its target. Only warm activities need this signal.
+    if (!disposed && android.value) window.addEventListener("autobackup-tv-live", restoreTvLive);
+  });
   void resumeLan();
   window.addEventListener("online", networkReady);
   void invoke<boolean>("supports_mac_folder_backup").then(value => { macFolders.value = !!value; });
@@ -428,6 +446,7 @@ onUnmounted(() => {
   disposed = true;
   cancelTvPage();
   window.removeEventListener("autobackup-menu", tvMenu);
+  window.removeEventListener("autobackup-tv-live", restoreTvLive);
   if (television.value) disableTvNavigation();
   cancelResume();
   window.removeEventListener("online", networkReady);

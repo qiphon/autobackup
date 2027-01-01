@@ -1,0 +1,4 @@
+<resources>
+    <string name="autobackup_tv_live_label">AutoBackup 电视直播恢复</string>
+    <string name="autobackup_tv_live_description">供希望免按键看直播的电视用户使用。系统开机或从待机唤醒时，根据你的选择打开 AutoBackup 并播放央视频。即使待机前在其他应用中也会尝试打开。不读取窗口内容、不监听按键、不执行手势。可在这里关闭服务，或在 AutoBackup 电视模式中关闭增强恢复。</string>
+</resources>

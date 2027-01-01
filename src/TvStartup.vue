@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { Play, Tv } from "@lucide/vue";
 import { invoke } from "./diagnostics";
 import { updateTvSettings, type TvSettings } from "./tvSettings";
@@ -7,6 +7,10 @@ import { updateTvSettings, type TvSettings } from "./tvSettings";
 const props = defineProps<{android?: boolean}>();
 const emit = defineEmits<{ change: [state: TvSettings]; live: [] }>();
 const state = ref<TvSettings>();
+const liveConnected = computed(() => {
+  const tv = state.value;
+  return tv?.liveRecovery && tv.liveAccess && tv.accessibilityOn && tv.liveBound;
+});
 const available = ref(false);
 const busy = ref(false);
 const warning = ref("");
@@ -37,6 +41,8 @@ async function update(action: string) {
     if ((result.selected || result.homeMismatch) &&
         (action === "modeOff" || (action === "modeAuto" && result.mode !== "auto"))) {
       warning.value = "请先在系统设置中切换默认桌面，再关闭电视模式。";
+    } else if (result.unsupported && action === "liveSettings") {
+      warning.value = "请从「电视系统设置 → 无障碍」找到「AutoBackup 电视直播恢复」。";
     } else if (result.unsupported && action === "appSettings") {
       warning.value = "系统未提供应用设置入口。请在「电视系统设置」中查找自启动权限。";
     } else if (result.unsupported && action === "settings") {
@@ -97,6 +103,32 @@ onUnmounted(() => {
         <button type="button" @click="emit('live')"><Play :size="18" aria-hidden="true" />打开央视频</button>
         <small>启动页在下次启动应用时生效。</small>
       </div>
+      <template v-if="state.liveRecovery != null">
+        <h3>央视频自动恢复</h3>
+        <p id="tv-live-help">开启后将启动页设为央视频直播，同时打开开机广播和待机恢复。即使待机前在使用其他应用，唤醒后也会尝试播放央视频。</p>
+        <small>需要单独授权「AutoBackup 电视直播恢复」。此服务不读取屏幕内容、不接管按键，也不授予远程控制权限。</small>
+        <button type="button" role="switch" aria-label="央视频增强恢复" aria-describedby="tv-live-help"
+          :aria-checked="state.liveRecovery" :aria-disabled="busy"
+          @click="update(state.liveRecovery ? 'liveOff' : 'liveOn')">
+          央视频增强恢复
+          <span aria-hidden="true">{{ !state.liveRecovery ? "已关闭" : liveConnected ? "已连接" : "待设置" }}</span>
+        </button>
+        <template v-if="state.liveRecovery || state.liveAccess">
+          <p aria-live="polite">
+            <template v-if="!state.liveRecovery">增强恢复已关闭。系统仍保留登记，可在无障碍设置中撤销授权。</template>
+            <template v-else-if="!state.liveAccess">请在无障碍设置中开启「AutoBackup 电视直播恢复」。</template>
+            <template v-else-if="!state.accessibilityOn">无障碍总开关已关闭，请在系统中开启。</template>
+            <template v-else-if="!liveConnected">服务已登记，正在等待系统连接。稍后请重新检查。</template>
+            <template v-else>直播恢复服务已连接。{{ !state.boot && !state.wake ? "开机广播和待机恢复均已关闭，请按需开启。" : "应用被系统回收后，需系统重新连接服务才能恢复。" }}</template>
+          </p>
+          <div>
+            <button type="button" :class="{primary: state.liveRecovery && !liveConnected}" :aria-disabled="busy"
+              @click="update('liveSettings')">打开无障碍设置</button>
+            <button type="button" :aria-disabled="busy" @click="update('status')">重新检查</button>
+          </div>
+        </template>
+        <small>切换启动页或关闭电视模式会停用增强恢复。单独关闭后保留启动页、开机广播和待机恢复设置。</small>
+      </template>
       <h3>开机自启</h3>
       <p role="status" :class="{ problem: state.homeMismatch }">
         <template v-if="state.homeMismatch">默认桌面未生效。系统已授权，请重新选择 AutoBackup 并按主页键验证。关闭桌面入口或电视模式前，请先切换回系统桌面。</template>
@@ -131,7 +163,8 @@ onUnmounted(() => {
           @click="update(state.wake ? 'wakeOff' : 'wakeOn')">
           待机唤醒时恢复 <span aria-hidden="true">{{ state.wake ? "已开启" : "已关闭" }}</span>
         </button>
-        <small>待机前正在使用 AutoBackup，且应用仍在运行时，唤醒后会尝试恢复原画面和央视频直播。系统可能限制后台启动。</small>
+        <small v-if="liveConnected">开启后，电视唤醒时会尝试播放央视频。强行停止应用或系统限制后台启动时可能无法恢复。</small>
+        <small v-else>待机前正在使用 AutoBackup，且应用仍在运行时，唤醒后会尝试恢复原画面和央视频直播。系统可能限制后台启动。</small>
       </template>
       <div>
         <button type="button" :aria-disabled="busy" @click="update('appSettings')">应用设置</button>

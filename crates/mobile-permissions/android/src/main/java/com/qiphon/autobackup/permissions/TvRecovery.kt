@@ -31,6 +31,9 @@ internal class TvRecovery(
     private val keyguard by lazy { host.getSystemService(KeyguardManager::class.java) }
     private val interactive get() = power?.isInteractive == true
     private val unlocked get() = keyguard?.isKeyguardLocked == false
+    var openLive: (() -> Unit)? = null
+    private var liveReason: String? = null
+    private var liveUntil = 0L
     private var registered = false
     private var visible = false
     private var closed = false
@@ -87,6 +90,8 @@ internal class TvRecovery(
 
     fun close() {
         closed = true
+        TvLive.left(this, false)
+        openLive = null
         unregister()
         handler.removeCallbacksAndMessages(null)
     }
@@ -96,6 +101,7 @@ internal class TvRecovery(
         visible = true
         foregroundGeneration++
         if (!TvStartup.isTv(host)) return
+        TvLive.arrived(host, this, first)
         if (first) {
             first = false
             val source = when (TvStartup.launchReason(host.intent)) {
@@ -116,7 +122,9 @@ internal class TvRecovery(
         // Some TVs pause the activity before delivering SCREEN_OFF.
         if (!interactive) sleep()
         else if (unlocked) cancelWake() // Home pressed during the wake grace period.
+        TvLive.left(this, interactive && unlocked)
         visible = false
+        liveReason = null
         departures++
     }
 
@@ -124,6 +132,9 @@ internal class TvRecovery(
         if (!registered || !visible || closed) return
         if (sleeping && !opening) return
         cancelWake()
+        // Xiaomi can reclaim the process after onPause but before SCREEN_OFF.
+        if (TvLive.enabled(host)) TvLiveCycle(host).sleep()
+        if (TvLive.bound) return
         sleeping = true
         interruptedLive = captureLive()
         TvDiagnostics.record(host, "应用在前台时进入待机")
@@ -131,10 +142,16 @@ internal class TvRecovery(
 
     private val checkWake = Runnable {
         if (!sleeping || !interactive || !unlocked) return@Runnable
+        if (TvLive.bound) {
+            cancelWake()
+            TvLive.service?.schedule()
+            return@Runnable
+        }
         if (host.isFinishing || host.isDestroyed || !TvStartup.wakeEnabled(host)) {
             cancelWake()
         } else if (visible) {
             val restoreLive = interruptedLive
+            if (TvLive.enabled(host)) TvLiveCycle(host).consume()
             cancelWake()
             TvDiagnostics.record(host, "待机唤醒 · 应用已进入前台")
             if (restoreLive == null) return@Runnable
@@ -167,6 +184,39 @@ internal class TvRecovery(
         opening = false
         handler.removeCallbacks(checkWake)
         handler.removeCallbacks(expire)
+    }
+
+    /** A warm singleTask has no cold Vue startup. Reuse the current live
+     * browser when possible, or let the main WebView open the fixed live URL. */
+    fun recoverLive(reason: String) {
+        if (closed || !visible || !TvLive.allowed(host, reason)) return
+        cancelWake()
+        val restore = captureLive()
+        if (restore != null) {
+            val current = generation
+            awaitNetwork(0, { current == generation && visible && TvLive.bound && TvLive.allowed(host, reason) }) {
+                if (it) {
+                    TvDiagnostics.record(host, if (restore()) "已请求恢复央视频直播"
+                        else "浏览器已切换页面或正在操作，保留当前内容")
+                }
+            }
+        } else {
+            liveReason = reason
+            liveUntil = SystemClock.elapsedRealtime() + 4000
+            openLive?.invoke()
+        }
+    }
+
+    fun awaitLive(done: (Boolean) -> Unit) {
+        // The WebView event is a notification, never authority to start playback.
+        val reason = liveReason
+        liveReason = null
+        if (reason == null || SystemClock.elapsedRealtime() > liveUntil || !visible) {
+            done(false)
+            return
+        }
+        val current = departures
+        awaitNetwork(0, { current == departures && TvLive.bound && TvLive.allowed(host, reason) }, done)
     }
 
     fun awaitPage(done: (Boolean) -> Unit) {

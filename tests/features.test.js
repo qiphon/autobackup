@@ -2408,3 +2408,119 @@ it("respects forced-off TV mode and an opt-in startup page", async () => {
     expect(document.documentElement.classList.contains("tv")).toBe(false);
   } finally { ua.mockRestore(); }
 });
+
+const wakeLive = () => window.dispatchEvent(new CustomEvent("autobackup-tv-live", {
+  detail: {address:"https://example.org/not-the-target"},
+}));
+const liveChecks = () => invoke.mock.calls.filter(([cmd,args]) => cmd === "tv_startup" && args?.action === "awaitLive");
+const webLaunches = () => invoke.mock.calls.filter(([cmd]) => cmd === "open_browser");
+
+async function warmTv(check, tv = true) {
+  responses.screen_platform = "android";
+  responses.tv_startup = ({action}) => action === "awaitLive"
+    ? check() : {tv, mode:"auto", startPage:"app"};
+  return render(App);
+}
+
+it.each(["相册备份", "浏览器", "网盘", "局域网互传", "设置"])("opens the official live page once after TV recovery from %s", async tab => {
+  let finish;
+  const view = await warmTv(() => new Promise(resolve => { finish = resolve; }));
+  await click(view, tab);
+  invoke.mockClear();
+  window.dispatchEvent(new Event("focus"));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await flushPromises();
+  expect(liveChecks()).toHaveLength(0);
+  wakeLive();
+  wakeLive();
+  await flushPromises();
+  expect(liveChecks()).toHaveLength(1);
+  expect(webLaunches()).toHaveLength(0);
+  expect(view.text()).toContain("准备打开央视频");
+  finish({ready:true});
+  await flushPromises();
+  expect(webLaunches()).toEqual([["open_browser", expect.objectContaining({
+    address:"https://www.yangshipin.cn/tv/home", desktopMode:true,
+  })]]);
+  expect(view.get("nav [aria-current=page]").text()).toBe("浏览器");
+  expect(view.text()).not.toContain("准备打开央视频");
+});
+
+it.each([false, undefined, "true", "rejected"])("requires a confirmed native TV recovery when readiness is %s", async value => {
+  const view = await warmTv(() => {
+    if (value === "rejected") throw new Error("unavailable");
+    return value === undefined ? undefined : {ready:value};
+  });
+  wakeLive();
+  await flushPromises();
+  expect(liveChecks()).toHaveLength(1);
+  expect(webLaunches()).toHaveLength(0);
+  expect(view.text()).not.toContain("准备打开央视频");
+  expect(view.get("nav [aria-current=page]").text()).toBe("相册备份");
+});
+
+it.each(["key", "back", "navigation", "exit", "hidden", "dialog", "unmount"])("cancels a pending TV recovery after %s", async reason => {
+  let finish;
+  const view = await warmTv(() => new Promise(resolve => { finish = resolve; }));
+  wakeLive();
+  await flushPromises();
+  expect(liveChecks()).toHaveLength(1);
+  const dialog = document.createElement("dialog");
+  const hidden = vi.spyOn(document, "hidden", "get");
+  try {
+    if (reason === "navigation") {
+      await click(view, "网盘");
+      await click(view, "相册备份");
+    } else if (reason === "key") window.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowRight"}));
+    else if (reason === "hidden") {
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      hidden.mockReturnValue(false);
+    } else if (reason === "dialog") {
+      dialog.open = true;
+      document.body.append(dialog);
+    } else if (reason === "unmount") view.unmount();
+    else window.dispatchEvent(new Event("autobackup-" + reason));
+    finish({ready:true});
+    await flushPromises();
+    expect(webLaunches()).toHaveLength(0);
+  } finally { dialog.remove(); hidden.mockRestore(); }
+});
+
+it("ignores TV recovery during initialization, while hidden, in a dialog and after unmount", async () => {
+  responses.screen_platform = "android";
+  let finish;
+  responses.tv_startup = ({action}) => action === "awaitPage"
+    ? new Promise(resolve => { finish = resolve; })
+    : {tv:true, launch:"boot", startPage:"yangshipin"};
+  const view = await render(App);
+  wakeLive();
+  finish({ready:true});
+  await flushPromises();
+  expect(webLaunches()).toHaveLength(1);
+  const dialog = document.createElement("dialog");
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  try {
+    wakeLive();
+    hidden.mockReturnValue(false);
+    dialog.open = true;
+    document.body.append(dialog);
+    wakeLive();
+  } finally { dialog.remove(); hidden.mockRestore(); }
+  window.dispatchEvent(new Event("autobackup-exit"));
+  await flushPromises();
+  wakeLive();
+  view.unmount();
+  wakeLive();
+  await flushPromises();
+  expect(liveChecks()).toHaveLength(0);
+  expect(webLaunches()).toHaveLength(1);
+});
+
+it("ignores TV recovery on an Android phone", async () => {
+  await warmTv(() => ({ready:true}), false);
+  wakeLive();
+  await flushPromises();
+  expect(liveChecks()).toHaveLength(0);
+  expect(webLaunches()).toHaveLength(0);
+});

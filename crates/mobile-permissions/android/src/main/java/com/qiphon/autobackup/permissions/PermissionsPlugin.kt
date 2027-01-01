@@ -139,7 +139,14 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     override fun load(webView: WebView) {
         TvStartup.registerBootIfNeeded(host)
-        host.runOnUiThread { tvRecovery.attach() }
+        host.runOnUiThread {
+            tvRecovery.openLive = {
+                if (driveVideo == null && browserMenu == null) {
+                    webView.evaluateJavascript("window.dispatchEvent(new Event('autobackup-tv-live'))", null)
+                }
+            }
+            tvRecovery.attach()
+        }
         // The system can consume media keys before Chromium emits a DOM event.
         // Leave navigation, text entry, volume, Home and Back to their native handlers.
         webView.setOnKeyListener { _, code, event ->
@@ -174,12 +181,18 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         val action = invoke.parseArgs(TvStartupArgs::class.java).action
         val work = Runnable {
             try {
+                if (action == "awaitLive") {
+                    tvRecovery.awaitLive { ready -> invoke.resolve(JSObject().apply {
+                        put("ready", ready && browserMenu == null && driveVideo == null)
+                    }) }
+                    return@Runnable
+                }
                 if (action == "awaitPage") {
                     tvRecovery.awaitPage { ready -> invoke.resolve(JSObject().apply { put("ready", ready) }) }
                     return@Runnable
                 }
                 val state = TvStartup.update(host, action)
-                if (action.startsWith("mode") || action.startsWith("wake")) tvRecovery.configure()
+                if (action.startsWith("mode") || action.startsWith("wake") || action == "liveOn") tvRecovery.configure()
                 invoke.resolve(JSObject().apply {
                     put("tv", state.tv)
                     put("mode", state.mode)
@@ -197,6 +210,10 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
                         put("launch", TvStartup.launchReason(host.intent))
                         put("homeMismatch", state.homeMismatch)
                         put("wake", state.wake)
+                        put("liveRecovery", TvLive.enabled(host))
+                        put("liveAccess", TvLive.registered(host))
+                        put("accessibilityOn", TvLive.accessibilityOn(host))
+                        put("liveBound", TvLive.bound)
                         put("delay", state.delay)
                         put("backgroundRestricted", TvDiagnostics.backgroundRestricted(host))
                         put("bootPermission", TvDiagnostics.bootPermission(host))
