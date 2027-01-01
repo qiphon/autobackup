@@ -7,7 +7,7 @@ use tokio::{
     net::TcpListener,
 };
 
-async fn rtsp_camera() -> (Url, tokio::task::JoinHandle<()>) {
+pub(super) async fn rtsp_camera(timestamps: &'static [u32]) -> (Url, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
     let camera = tokio::spawn(async move {
@@ -69,17 +69,23 @@ async fn rtsp_camera() -> (Url, tokio::task::JoinHandle<()>) {
             1,
         ];
         rtp.extend(idr);
-        socket.write_all(&rtp).await.unwrap();
+        for (index, timestamp) in timestamps.iter().enumerate() {
+            rtp[6..8].copy_from_slice(&(1 + index as u16).to_be_bytes());
+            rtp[8..12].copy_from_slice(&timestamp.to_be_bytes());
+            socket.write_all(&rtp).await.unwrap();
+        }
     });
     (url, camera)
 }
 
 #[tokio::test]
 async fn rtsp_tcp_produces_a_self_contained_avc_keyframe() {
-    let (url, camera) = rtsp_camera().await;
+    let (url, camera) = rtsp_camera(&[9000]).await;
     let packet = timeout(Duration::from_secs(4), async {
         let mut stream = connect(url, None).await.unwrap();
-        next_frame(&mut stream, true).await.unwrap()
+        next_frame(&mut stream, true, &recording::Recorder::default(), "test")
+            .await
+            .unwrap()
     })
     .await
     .unwrap();
@@ -167,8 +173,8 @@ async fn previews_run_concurrently_and_stop_only_the_requested_camera() {
         assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
 
         // A pending read must not block other streams or be cancelled by opening them.
-        let (url_a, camera_a) = rtsp_camera().await;
-        let (url_b, camera_b) = rtsp_camera().await;
+        let (url_a, camera_a) = rtsp_camera(&[9000]).await;
+        let (url_b, camera_b) = rtsp_camera(&[9000]).await;
         let a = preview.open(url_a, Ipv4Addr::LOCALHOST, None).unwrap();
         let b = preview.open(url_b, Ipv4Addr::LOCALHOST, None).unwrap();
         assert_ne!(a, b);
@@ -212,7 +218,7 @@ async fn an_early_stream_failure_is_delivered_and_then_reclaimed() {
 #[tokio::test]
 async fn abandoned_preview_releases_queued_frames_without_a_stop_request() {
     let preview = Preview::default();
-    let (url, camera) = rtsp_camera().await;
+    let (url, camera) = rtsp_camera(&[9000]).await;
     let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
     timeout(READER_TIMEOUT + Duration::from_secs(5), async {
         camera.await.unwrap();

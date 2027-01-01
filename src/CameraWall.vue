@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { ArrowLeft, ChevronLeft, ChevronRight, Grid2X2, Grid3X3, LayoutPanelLeft, Square } from "@lucide/vue";
+import { ArrowLeft, ChevronLeft, ChevronRight, CloudUpload, Grid2X2, Grid3X3, LayoutPanelLeft, Square } from "@lucide/vue";
 import { computed, nextTick, ref, watch } from "vue";
 import CameraPreview from "./CameraPreview.vue";
+import { recordingLabels } from "./cameraCloud";
 import { pageSize, type Camera, type CameraView, type Login } from "./cameraMemory";
 import { exitTvFullscreen } from "./tvMedia";
 import { television, tvKeyName } from "./tvNavigation";
 
 export type CameraStream = Camera & Partial<Login> & { host: string; resume?: boolean; localIp?: string };
 type Layout = "nine" | "featured";
-const props = defineProps<{ streams: CameraStream[]; view: CameraView; android?: boolean }>();
+const props = defineProps<{ streams: CameraStream[]; view: CameraView; android?: boolean; recording?: string[] }>();
 const emit = defineEmits<{
   started: [index: number]; playing: [index: number, login: Login]; change: [view: CameraView];
-  stop: [index: number]; stopAll: [];
+  stop: [index: number]; stopAll: []; record: []; stopRecording: [];
 }>();
 const mobile = computed(() => props.android && !television.value);
 const supportsWall = computed(() => television.value || props.android);
@@ -66,7 +67,16 @@ function restore(launch?: AbortSignal, wake = false) {
 function openGrid() {
   if (mobile.value && props.streams.length > 1) show("nine");
 }
-defineExpose({ focusCamera, restore, openGrid });
+const labels = computed(() => recordingLabels(props.streams.map(stream => stream.name)));
+const recordable = computed(() => previews.value.flatMap(item => item.recordable ?? [])
+  .sort((a,b) => a.channel - b.channel)
+  .map(({id,channel}) => ({id, name:labels.value[channel-1]})));
+function record() {
+  if (props.recording?.length) return emit("stopRecording");
+  leave();
+  void nextTick(() => emit("record"));
+}
+defineExpose({ focusCamera, restore, openGrid, recordable });
 
 function show(mode: Layout, remember = true) {
   if (!layout.value) {
@@ -131,7 +141,7 @@ watch(supportsWall, enabled => { if (!enabled) leave(); });
 </script>
 
 <template>
-  <div class="monitor" :class="{mobile}">
+  <div class="monitor" :class="{mobile, recordable:!!recording}">
     <dialog ref="dialog" data-camera-wall :role="layout ? 'dialog' : undefined" :aria-modal="layout ? true : undefined"
       aria-label="摄像头多画面" @cancel="back"></dialog>
     <!-- Move the existing players into the dialog without replacing decoders or canvases. -->
@@ -154,6 +164,10 @@ watch(supportsWall, enabled => { if (!enabled) leave(); });
               下一页<ChevronRight :size="16" aria-hidden="true" />
             </button>
           </template>
+          <button v-if="recording" type="button" class="record" :class="{live:recording.length}" @click="record">
+            <component :is="recording.length ? Square : CloudUpload" :size="16" aria-hidden="true" />
+            {{ recording.length ? "停止录像" : "网盘录像" }}
+          </button>
           <button type="button" @click="leave()"><ArrowLeft :size="16" aria-hidden="true" />返回列表</button>
         </template>
         <button v-else type="button" @click="$emit('stopAll')">
@@ -162,7 +176,7 @@ watch(supportsWall, enabled => { if (!enabled) leave(); });
       </div>
       <div ref="grid" class="streams" :class="[layout, {quad: !layout && streams.length === 4, automaticGrid}]" :data-count="count">
         <CameraPreview ref="previews" v-for="(camera, index) in streams" :key="camera.address" v-bind="camera"
-          :channel="index + 1" :off-page="!!layout && (index < first || index >= first + count)"
+          :recording="recording" :channel="index + 1" :off-page="!!layout && (index < first || index >= first + count)"
           :layout="layout" :main="layout === 'featured' && index === main"
           @playing="emit('playing', index, $event)" @promote="promote(index)" @manage="leave(index)"
           @started="$emit('started', index)" @stop="$emit('stop', index)" />
@@ -175,6 +189,7 @@ watch(supportsWall, enabled => { if (!enabled) leave(); });
 .monitor, .streams { display: grid; min-width: 0; gap: 12px; }
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .toolbar strong { margin-right: auto; }
+.live { color: var(--destructive); background: var(--danger-muted); }
 .streams { grid-template-columns: repeat(auto-fit,minmax(min(100%, 18rem),1fr)); gap: 18px 12px; }
 .quad {
   grid-template-columns: repeat(auto-fit,minmax(min(100%, max(18rem, 34%)),1fr));
@@ -236,5 +251,10 @@ dialog .streams[data-count="1"] > [data-camera] { grid-area: 1 / 1 / -1 / -1; }
   .mobile .toolbar [data-layout] { grid-row: 1; }
   .mobile > .toolbar [data-layout] { grid-row: 2; }
   .mobile dialog .toolbar button:last-child { grid-area: 1 / 3; }
+  .mobile.recordable dialog .toolbar { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .mobile.recordable dialog .toolbar > * { grid-column: span 2; }
+  .mobile.recordable dialog .toolbar [data-layout] { grid-column: span 3; }
+  .mobile.recordable dialog .toolbar .record,
+  .mobile.recordable dialog .toolbar button:last-child { grid-column: span 3; grid-row: 2; }
 }
 </style>

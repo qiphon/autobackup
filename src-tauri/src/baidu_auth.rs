@@ -157,10 +157,25 @@ async fn renew(handle: &AppHandle, state: &mut AuthState) -> Result<(), String> 
     )
     .await?;
     *state = AuthState::Failed("百度网盘授权已失效，请重新授权。".into());
+    handle.state::<crate::camera::Preview>().1.reset();
     Ok(())
 }
 
 impl AuthSession {
+    // The same Arc survives token refresh. A logout, import or new login
+    // creates a different session even if it uses the same Baidu app key.
+    pub(crate) async fn recording_credentials(
+        &self,
+        handle: &AppHandle,
+    ) -> Result<(std::sync::Weak<OAuthApp>, Arc<Tokens>), String> {
+        let mut state = self.0.lock().await;
+        renew(handle, &mut state).await?;
+        match &*state {
+            AuthState::Connected { tokens, app, .. } => Ok((Arc::downgrade(app), Arc::clone(tokens))),
+            _ => Err("请先连接百度网盘。".into()),
+        }
+    }
+
     pub(crate) async fn config_backup_credentials(
         &self,
         handle: &AppHandle,
@@ -406,6 +421,7 @@ pub async fn baidu_reset_auth(
         auth_storage::save(&handle, None).await?;
     }
     *state = AuthState::Idle;
+    handle.state::<crate::camera::Preview>().1.reset();
     crate::drive::clear_thumbnails(&handle);
     Ok(())
 }
@@ -509,6 +525,7 @@ pub async fn local_profile(
         return Err(error);
     }
     *state = AuthState::Idle;
+    handle.state::<crate::camera::Preview>().1.reset();
     crate::drive::clear_thumbnails(&handle);
     drop(state);
     if let Some(items) = settings.as_ref().and_then(|s| s.bookmarks.as_ref()) {

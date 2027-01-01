@@ -10,7 +10,7 @@ import { enterTvFullscreen, exitTvFullscreen } from "./tvMedia";
 
 const props = defineProps<{
   name: string; address: string; host: string; username?: string; password?: string;
-  resume?: boolean; localIp?: string;
+  resume?: boolean; localIp?: string; recording?: string[];
   channel: number; layout?: "nine" | "featured"; main?: boolean; offPage: boolean;
 }>();
 const emit = defineEmits<{ started: []; playing: [login: Login]; stop: []; promote: []; manage: [] }>();
@@ -37,7 +37,12 @@ function startOnTv(signal: AbortSignal, single: boolean, wake: boolean) {
     expandReady();
   }
 }
-defineExpose({startOnTv});
+// A resumed or off-page feed is recordable once it has actually decoded.
+const decodedId = ref<string>();
+const recordable = computed(() => decodedId.value ?
+  {id: decodedId.value, channel:props.channel} : undefined);
+const recordingNow = computed(() => decodedId.value && props.recording?.includes(decodedId.value));
+defineExpose({startOnTv, recordable});
 const tile = ref<HTMLButtonElement>();
 const promote = computed(() => props.layout === "featured" && !props.main);
 const action = computed(() => error.value ? "返回列表重试" : promote.value ? "设为主画面" : "全屏");
@@ -60,7 +65,7 @@ function release() {
   if (tile.value) exitTvFullscreen(tile.value);
   ++revision;
   if (session) close(session);
-  session = undefined;
+  session = decodedId.value = undefined;
   if (decoder && decoder.state !== "closed") decoder.close();
   decoder = undefined;
   ready.value = false;
@@ -96,6 +101,7 @@ async function play() {
           // Keep the reference frames for instant page changes, but skip hidden canvas uploads.
           if (request !== revision) return;
           // camera_open only allocates a session. A decoded frame confirms the login.
+          decodedId.value ??= id;
           if (login) {
             username.value = "";
             emit("playing", login);
@@ -160,7 +166,7 @@ onBeforeUnmount(release);
 
 <template>
   <section v-show="!offPage" data-camera :class="{ compact: layout }" :data-main="main ? '' : undefined" :aria-label="name + ' ' + host">
-    <header v-if="!layout"><strong class="file-name" :title="name">{{ name }}</strong><small>{{ host }}</small></header>
+    <header v-if="!layout"><strong class="file-name" :title="name">{{ name }}</strong><small v-if="recordingNow" class="recording">录像中</small><small>{{ host }}</small></header>
     <form v-if="error && !layout" autocomplete="off" @submit.prevent="retry">
       <p role="alert" class="error">{{ error }}</p>
       <CameraAccount v-model:username="username" v-model:password="password" />
@@ -171,6 +177,7 @@ onBeforeUnmount(release);
       <span v-if="!ready" role="status">正在连接摄像头，等待首帧…</span>
     </div>
     <button v-if="layout" ref="tile" type="button" class="tile" :aria-label="name + ' ' + host + ' ' + action" @click="select">
+      <span v-if="recordingNow" class="recording">录像中</span>
       <span v-if="error" class="failed">无法播放 · 返回列表重试</span>
       <span class="caption">
         <span v-if="main" class="badge">主画面</span>
@@ -214,6 +221,9 @@ canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; }
 .badge { background: var(--primary); color: var(--primary-foreground); border-radius: .3rem; padding: .1em .4em; text-shadow: none; }
 .hint { margin-left: auto; display: none; }
 .tile:is(:focus,:hover) .hint { display: inline; }
+.recording { color: var(--destructive); background: var(--danger-muted); font-size: 12px;
+  font-weight: 600; padding: .1em .45em; border-radius: .4em; }
+.tile .recording { position: absolute; top: .4em; left: .4em; }
 .failed { font-size: .9em; padding-bottom: 1.5rem; }
 @media (max-width: 760px) {
   .compact .tile { font-size: 12px; }

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { Cctv, Grid2X2, Play, Plus, Search } from "@lucide/vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import CameraAccount from "./CameraAccount.vue";
+import CameraRecorder from "./CameraRecorder.vue";
+import { cameraCloudKey } from "./cameraCloud";
 import CameraWall, { type CameraStream } from "./CameraWall.vue";
 import { invoke } from "./diagnostics";
 import { television } from "./tvNavigation";
@@ -31,6 +33,8 @@ const username = ref("");
 const password = ref("");
 const error = ref("");
 const wall = ref<InstanceType<typeof CameraWall>>();
+const cloud = inject(cameraCloudKey, null);
+const recorder = ref<InstanceType<typeof CameraRecorder>>();
 const searchButton = ref<HTMLButtonElement>();
 const playAllButton = ref<HTMLButtonElement>();
 let manualNumber = 0;
@@ -268,8 +272,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <CameraRecorder v-if="cloud" ref="recorder" :streams="wall?.recordable ?? []" />
   <template v-if="streams.length">
     <CameraWall ref="wall" :android="android" :streams="streams" :view="view" @started="streams[$event].password = ''"
+      :recording="recorder?.active" @record="recorder?.reveal()" @stop-recording="recorder?.stop()"
       @playing="confirmed" @change="changeView" @stop="stop" @stop-all="stopAll" />
     <div class="actions">
       <button type="button" :disabled="searching" :aria-expanded="adding" @click="toggleAdd">

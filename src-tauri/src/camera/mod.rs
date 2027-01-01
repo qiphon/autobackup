@@ -1,16 +1,18 @@
-//! Local, user-initiated camera previews. No HTTP listener, video cache or
+//! Local, user-initiated camera previews. Opt-in recording uses the same stream. No HTTP listener or
 //! credentials in the player URL. The webview pulls one access unit at a time.
 mod discovery;
 #[cfg(test)]
 mod fixture;
 pub(crate) mod memory;
+mod mp4;
 mod onvif;
+pub(crate) mod recording;
 mod store;
 
 use futures_util::StreamExt;
 use retina::{
     client::{Credentials, Demuxed, Session, SessionOptions, SetupOptions, TeardownPolicy},
-    codec::{CodecItem, FrameFormat, ParametersRef},
+    codec::{CodecItem, FrameFormat, ParametersRef, VideoParametersCodec},
 };
 use roxmltree::{Document, ParsingOptions};
 use std::{
@@ -103,12 +105,12 @@ async fn connect(url: Url, creds: Option<Credentials>) -> Result<Demuxed, String
         .iter()
         .position(|s| s.media() == "video" && matches!(s.encoding_name(), "h264" | "h265"))
         .ok_or("没有可播放的视频轨道，请在摄像头设置中开启 H.264。")?;
-    // Interleaved TCP avoids opening incoming UDP ports. SIMPLE inserts
-    // parameter sets on keyframes as required by WebCodecs Annex B input.
+    // MP4 samples go straight to the optional recorder. The preview copy
+    // below converts their length prefixes to WebCodecs Annex B start codes.
     session
         .setup(
             index,
-            SetupOptions::default().frame_format(FrameFormat::SIMPLE),
+            SetupOptions::default().frame_format(FrameFormat::MP4),
         )
         .await
         .map_err(|_| "无法建立 RTSP 播放会话，请确认摄像头支持 TCP 传输。")?;
@@ -120,7 +122,25 @@ async fn connect(url: Url, creds: Option<Credentials>) -> Result<Demuxed, String
         .map_err(|_| OFFLINE.into())
 }
 
-async fn next_frame(stream: &mut Demuxed, first: bool) -> Result<Vec<u8>, String> {
+fn append_nals(packet: &mut Vec<u8>, mut data: &[u8]) -> Result<(), String> {
+    while !data.is_empty() {
+        let n = u32::from_be_bytes(*data.first_chunk::<4>().ok_or(OFFLINE)?) as usize;
+        if n == 0 || n > data.len() - 4 {
+            return Err(OFFLINE.into());
+        }
+        packet.extend_from_slice(&[0, 0, 0, 1]);
+        packet.extend_from_slice(&data[4..4 + n]);
+        data = &data[4 + n..];
+    }
+    Ok(())
+}
+
+async fn next_frame(
+    stream: &mut Demuxed,
+    first: bool,
+    recorder: &recording::Recorder,
+    id: &str,
+) -> Result<Vec<u8>, String> {
     while let Some(item) = stream.next().await {
         let CodecItem::VideoFrame(frame) = item.map_err(|_| OFFLINE)? else {
             continue;
@@ -129,16 +149,11 @@ async fn next_frame(stream: &mut Demuxed, first: bool) -> Result<Vec<u8>, String
         if first && !key {
             continue;
         }
-        let codec = if key {
-            let Some(ParametersRef::Video(params)) =
-                stream.streams()[frame.stream_id()].parameters()
-            else {
-                continue;
-            };
-            params.rfc6381_codec()
-        } else {
-            ""
+        let params = match stream.streams()[frame.stream_id()].parameters() {
+            Some(ParametersRef::Video(params)) => params,
+            _ => continue,
         };
+        let codec = if key { params.rfc6381_codec() } else { "" };
         let micros = (frame.timestamp().elapsed_secs() * 1_000_000.0) as i64;
         if frame.data().len() > 8 * 1024 * 1024 || codec.len() > 255 {
             return Err("视频帧过大，请切换至低码率视频流。".into());
@@ -148,7 +163,27 @@ async fn next_frame(stream: &mut Demuxed, first: bool) -> Result<Vec<u8>, String
         packet.push(codec.len() as u8);
         packet.extend_from_slice(&micros.to_le_bytes());
         packet.extend_from_slice(codec.as_bytes());
-        packet.extend_from_slice(frame.data());
+        // Keep keyframes self-contained for new or reset WebCodecs decoders.
+        if key || frame.has_new_parameters() {
+            let mut param = |nal: &[u8]| {
+                packet.extend_from_slice(&[0, 0, 0, 1]);
+                packet.extend_from_slice(nal);
+            };
+            match params.codec_params() {
+                VideoParametersCodec::H264 { sps, pps } => {
+                    param(sps);
+                    param(pps);
+                }
+                VideoParametersCodec::H265 { vps, sps, pps } => {
+                    param(vps);
+                    param(sps);
+                    param(pps);
+                }
+                _ => return Err(OFFLINE.into()),
+            }
+        }
+        append_nals(&mut packet, frame.data())?;
+        recorder.capture(id, frame, params, micros);
         return Ok(packet);
     }
     Err(OFFLINE.into())
@@ -161,6 +196,8 @@ async fn play(
     ip: Ipv4Addr,
     creds: Option<Credentials>,
     tx: &mpsc::Sender<Packet>,
+    recorder: &recording::Recorder,
+    id: &str,
 ) -> Result<(), String> {
     let mut stream = timeout(Duration::from_secs(20), async {
         let stream = if url.scheme() == "rtsp" {
@@ -174,9 +211,12 @@ async fn play(
     .map_err(|_| "连接摄像头超时，请检查地址和网络。")??;
     let mut first = true;
     loop {
-        let packet = timeout(Duration::from_secs(12), next_frame(&mut stream, first))
-            .await
-            .map_err(|_| "等待画面超时，请检查摄像头的视频流配置。")??;
+        let packet = timeout(
+            Duration::from_secs(12),
+            next_frame(&mut stream, first, recorder, id),
+        )
+        .await
+        .map_err(|_| "等待画面超时，请检查摄像头的视频流配置。")??;
         first = false;
         // A suspended/reloaded webview cannot accumulate unbounded frames
         // or leave the camera connected indefinitely.
@@ -196,7 +236,16 @@ struct Live {
 }
 
 #[derive(Default)]
-pub struct Preview(Arc<Mutex<HashMap<String, Live>>>);
+pub struct Preview(
+    Arc<Mutex<HashMap<String, Live>>>,
+    pub(crate) recording::Recorder,
+);
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.1.reset();
+    }
+}
 
 impl Preview {
     fn open(&self, url: Url, ip: Ipv4Addr, creds: Option<Credentials>) -> Result<String, String> {
@@ -219,9 +268,10 @@ impl Preview {
 
         let sessions = Arc::downgrade(&self.0);
         let key = id.clone();
+        let recorder = self.1.clone();
         tokio::spawn(async move {
             let stream = async {
-                if let Err(error) = play(url, ip, creds, &tx).await {
+                if let Err(error) = play(url, ip, creds, &tx, &recorder, &key).await {
                     // A connection can fail before the webview's first frame request.
                     // Wait for the queue to drain, but never retain it for an absent reader.
                     let _ = timeout(READER_TIMEOUT, async {
@@ -241,6 +291,7 @@ impl Preview {
                 && let Ok(mut sessions) = sessions.lock()
             {
                 sessions.remove(&key);
+                recorder.end(&key);
             }
         });
         Ok(id)
@@ -262,6 +313,7 @@ impl Preview {
 
     fn stop(&self, id: &str) -> Result<(), String> {
         self.0.lock().map_err(|_| STOPPED)?.remove(id);
+        self.1.end(id);
         Ok(())
     }
 }

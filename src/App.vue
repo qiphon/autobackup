@@ -14,6 +14,7 @@ import { television, enableTvNavigation, disableTvNavigation } from "./tvNavigat
 import { readTvSettings, type TvSettings } from "./tvSettings";
 import WindowsAdmin from "./WindowsAdmin.vue";
 import Drive from "./Drive.vue";
+import { cameraCloudKey, clearCameraFolder } from "./cameraCloud";
 import { clearDriveFavorites } from "./driveFavorites";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
@@ -26,7 +27,7 @@ import { savedPreferences } from "./browserPreferences";
 import { listen } from "@tauri-apps/api/event";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
-import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, provide, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ArrowUpRight, Check, CircleAlert, CloudUpload,
   Image, KeyRound, LoaderCircle, LockKeyhole, Video,
@@ -289,6 +290,21 @@ const folderHint = "第一级填写「我的应用数据」下的应用名。可
 const folderStorageKey = "autobackup.baidu-app-folder";
 const backupFolder = ref(localStorage.getItem(folderStorageKey) ?? "AutoBackup");
 const savedBackupFolder = ref(backupFolder.value);
+const replayFolder = ref<string>();
+provide(cameraCloudKey, {
+  connected: computed(() => status.value === "connected"),
+  backupFolder: savedBackupFolder,
+  openReplay(folder) {
+    if (status.value !== "connected") return connectDrive();
+    replayFolder.value = folder;
+    settingsOpen.value = false;
+    page.value = "drive";
+  },
+});
+watch([page, settingsOpen, status], () => {
+  if (page.value !== "drive" || settingsOpen.value || status.value !== "connected")
+    replayFolder.value = undefined;
+});
 const backupRunning = ref(false);
 const backupPath = ref("");
 const backupError = ref("");
@@ -355,7 +371,10 @@ function saveBackupFolder() {
 
 watch(status, (next) => {
   // A new authorization can be for another account using the same App Key.
-  if (next === "pending" || (next === "connected" && !restoringConnection)) clearDriveFavorites();
+  if (next === "pending" || (next === "connected" && !restoringConnection)) {
+    clearDriveFavorites();
+    clearCameraFolder();
+  }
   if (next === "connected") {
     if (!restoringConnection) void backupConfiguration();
   } else {
@@ -404,6 +423,7 @@ async function reset(forget = false) {
     await invoke("baidu_reset_auth", { forget: clear });
     if (clear) {
       clearDriveFavorites();
+      clearCameraFolder();
       appKey.value = "";
       localStorage.removeItem("autobackup.pending-mode");
     }
@@ -418,6 +438,7 @@ const profileRevision = ref(0);
 const fileBusy = ref(false);
 async function restoreProfile(profile: ProfileResult) {
   clearDriveFavorites();
+  clearCameraFolder();
   if (profile.scopes) saveScopes(profile.scopes);
   if (profile.mode && profile.mode !== "off") localStorage.setItem("autobackup.pending-mode", profile.mode);
   else localStorage.removeItem("autobackup.pending-mode");
@@ -577,7 +598,7 @@ onUnmounted(() => {
     <UpdatePrompt :expanded="settingsOpen" @close="settingsOpen = false" />
     <div v-show="!settingsOpen" class="page">
       <template v-if="page === 'drive' && !settingsOpen && !waitingForStartup">
-        <Drive ref="driveView" v-if="status === 'connected'" :key="profileRevision" />
+        <Drive ref="driveView" :replay-folder="replayFolder" v-if="status === 'connected'" :key="profileRevision" />
         <section v-else class="card welcome">
           <span class="symbol"><HardDrive :size="28" /></span>
           <h1>百度网盘</h1>

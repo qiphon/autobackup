@@ -2,7 +2,7 @@
 import TvMediaControls from "./TvMediaControls.vue";
 import { television } from "./tvNavigation";
 import { reasonFor } from "./operationLog";
-import { HardDrive, Folder, Image, Film, Music, File, FileText, ArrowLeft, RefreshCw, Download, Trash2, Ellipsis, FolderPlus } from "@lucide/vue";
+import { Cctv, HardDrive, Folder, Image, Film, Music, File, FileText, ArrowLeft, RefreshCw, Download, Trash2, Ellipsis, FolderPlus } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { Channel } from "@tauri-apps/api/core";
 import { invoke, record, convertFileSrc } from "./diagnostics";
@@ -14,6 +14,7 @@ import { acquireThumbnail } from "./driveThumbnail";
 import { decodeText } from "./driveText";
 import DriveText from "./DriveText.vue";
 import DriveManager from "./DriveManager.vue";
+import CameraReplay from "./CameraReplay.vue";
 import DriveFavorites from "./DriveFavorites.vue";
 import DriveFavoriteButton from "./DriveFavoriteButton.vue";
 import { useDriveFavorites } from "./driveFavorites";
@@ -23,15 +24,21 @@ import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
-const props = defineProps<{ gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
+const props = defineProps<{ replayFolder?: string; gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
 const emit = defineEmits<{ dismiss: [] }>();
+const replaying = ref(!props.gallery && props.replayFolder !== undefined);
+const replay = ref<InstanceType<typeof CameraReplay>>();
+const replayButton = ref<HTMLButtonElement>();
 function dismiss() {
+  const id = currentFile.value?.id;
   close();
+  if (id && replay.value) void nextTick(() => replay.value?.focusClip(id));
   if (props.gallery) emit("dismiss");
 }
 type Stream = { ticket: string; url: string; native_video?: boolean; hls?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
+const mediaDirectory = computed(() => replay.value?.directory ?? directory.value);
 const panel = ref<InstanceType<typeof FeaturePanel>>();
 const listingHeader = ref<HTMLElement>();
 const { favorites, storageNotice, toggle, follow } = useDriveFavorites(!props.gallery);
@@ -160,6 +167,24 @@ function size(bytes: number) {
   const power = Math.min(3, Math.floor(Math.log(bytes) / Math.log(1024)));
   return (bytes / 1024 ** power).toFixed(1) + ["", " KiB", " MiB", " GiB"][power];
 }
+function enterReplay() {
+  if (operation.value || currentFile.value || saving.value) return;
+  ++listingRequest;
+  loading.value = false;
+  pendingPath.value = message.value = "";
+  replaying.value = true;
+}
+function exitReplay() {
+  replaying.value = false;
+  message.value = "";
+  if (offset === 0) void load("/");
+  void nextTick(() => replayButton.value?.focus());
+}
+function stepClip(direction: "previous" | "next") {
+  const clip = replay.value?.neighbors?.[direction];
+  if (clip) void open(clip);
+}
+
 async function load(path: string, append = false, shortcut = false) {
   if (loading.value && !shortcut) return false;
   // A shortcut can supersede the initial root load on a slow connection.
@@ -172,7 +197,7 @@ async function load(path: string, append = false, shortcut = false) {
     const page = await readPage(path, append ? { items: items.value, offset, more: more.value } : undefined);
     // Keep the initial root as a fallback if the first shortcut is unavailable.
     // Once any listing has been displayed, a stale response must never replace it.
-    if (disposed || (request !== listingRequest && (path !== "/" || offset !== 0))) return false;
+    if (disposed || replaying.value || (request !== listingRequest && (path !== "/" || offset !== 0))) return false;
     items.value = page.items;
     directory.value = path;
     offset = page.offset;
@@ -209,7 +234,7 @@ async function download(file: Entry) {
   saving.value = file.name;
   message.value = "";
   let result: string;
-  try { result = await invoke<string>("drive_download", { id: file.id, directory: directory.value }); }
+  try { result = await invoke<string>("drive_download", { id: file.id, directory: mediaDirectory.value }); }
   catch (error) { result = String(error); }
   finally { saving.value = ""; }
   if (!message.value) message.value = result;
@@ -254,7 +279,7 @@ async function playNative() {
   player?.load();
   try {
     await invoke("drive_native_video", { ticket: current.ticket, position });
-    if (preview.value === current) close();
+    if (preview.value === current) dismiss();
   } catch (error) {
     if (preview.value === current) fail(String(error));
   }
@@ -479,7 +504,7 @@ async function open(file: Entry, options: { retry?: boolean; automatic?: boolean
         }
       };
     }
-    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id, progress, ...(quality ? {quality} : {}) });
+    const result = await invoke<string | Stream>("drive_preview", { directory: mediaDirectory.value, id: file.id, progress, ...(quality ? {quality} : {}) });
     const ticket = typeof result === "string" ? result : result.ticket;
     if (disposed || current !== attempt) return release(ticket);
     clearTimeout(timer);
@@ -515,6 +540,7 @@ async function open(file: Entry, options: { retry?: boolean; automatic?: boolean
 function back() {
   if (operation.value) { manager.value?.cancel(); return true; }
   if (currentFile.value) dismiss();
+  else if (replaying.value) exitReplay();
   else if (directory.value !== "/") {
     if (!loading.value) void load(parent(directory.value));
   } else return false;
@@ -525,6 +551,7 @@ function setSpeed() {
   if (media.value) media.value.playbackRate = speed.value;
 }
 onMounted(() => {
+  if (replaying.value) return;
   if (!props.gallery) return void load("/");
   directory.value = props.gallery.directory;
   items.value = props.gallery.files.map(file => ({ ...file, folder: false }));
@@ -537,10 +564,18 @@ onUnmounted(() => { disposed = true; close(); });
 
 <template>
   <section class="drive">
-    <DriveFavorites v-if="!gallery" :paths="favorites" :current="directory" :pending="pendingPath"
+    <template v-if="replaying">
+      <p v-if="saving" role="status" class="file-name" :title="saving">正在下载 · {{ saving }}</p>
+      <p v-else-if="message" role="status">{{ message }}</p>
+      <CameraReplay ref="replay" :folder="replayFolder" :playing-id="currentFile?.id" :saving="saving"
+        :inert="!!currentFile" @play="open" @download="download" @exit="exitReplay" />
+    </template>
+    <DriveFavorites v-if="!gallery && !replaying" :paths="favorites" :current="directory" :pending="pendingPath"
       :inert="!!currentFile || !!operation" @open="openFavorite" @remove="toggle" @empty="focusListing" />
-    <p v-if="storageNotice" class="notice" role="status">{{ storageNotice }}</p>
-    <FeaturePanel v-if="!gallery" ref="panel" :inert="!!currentFile" name="drive" label="百度网盘"
+    <button v-if="!gallery && !replaying" ref="replayButton" type="button" :inert="!!currentFile || !!operation"
+      :disabled="!!saving" @click="enterReplay"><Cctv :size="18" aria-hidden="true" />摄像头回放</button>
+    <p v-if="storageNotice && !replaying" class="notice" role="status">{{ storageNotice }}</p>
+    <FeaturePanel v-if="!gallery && !replaying" ref="panel" :inert="!!currentFile" name="drive" label="百度网盘"
       :icon="HardDrive" :note="items.length ? items.length + (more ? '+ 项' : ' 项') : ''"
       :hint="directory === '/' ? '全部文件' : directory">
       <div class="listing">
@@ -586,7 +621,14 @@ onUnmounted(() => { disposed = true; close(); });
       </div>
     </FeaturePanel>
     <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="dismiss" @keydown="photoKey">
-      <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="dismiss">关闭预览</button></header>
+      <header>
+        <div v-if="replay?.current" :title="currentFile.name" class="clip-heading">
+          <strong class="file-name">{{ replay.current.name }}</strong>
+          <time :datetime="replay.current.iso">{{ replay.current.time }}</time>
+        </div>
+        <strong v-else class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong>
+        <button @click="dismiss">关闭预览</button>
+      </header>
       <div v-if="!nativePlaying && (kind(currentFile) === 'video' || kind(currentFile) === 'photo')" class="quality-settings">
         <DriveQuality :video="kind(currentFile) === 'video'" :mode="kind(currentFile) === 'video' ? videoMode : photoMode"
           @change="changeQuality(kind(currentFile!) === 'video', $event)" />
@@ -631,6 +673,11 @@ onUnmounted(() => { disposed = true; close(); });
         <span aria-live="polite">{{ photoIndex + 1 }} / {{ photos.length }}</span>
         <button :disabled="photoIndex === photos.length - 1" @click="stepPhoto(1)">下一张</button>
       </nav>
+      <nav v-if="!nativePlaying && replay?.neighbors && (replay.neighbors.previous || replay.neighbors.next)"
+        class="photo-nav" aria-label="切换录像">
+        <button :disabled="!replay.neighbors.previous" @click="stepClip('previous')">上一段</button>
+        <button :disabled="!replay.neighbors.next" @click="stepClip('next')">下一段</button>
+      </nav>
       <footer v-if="!nativePlaying">
         <label v-if="preview && playable(preview.file)">倍速
           <select v-model.number="speed" aria-label="播放速度" @change="setSpeed">
@@ -638,7 +685,7 @@ onUnmounted(() => { disposed = true; close(); });
           </select>
         </label>
         <small v-if="gallery && message" role="status">{{ message }}</small>
-        <button :disabled="!!saving" @click="download(currentFile); if (!gallery) close()">下载原文件</button>
+        <button :disabled="!!saving" @click="download(currentFile); if (!gallery) dismiss()">下载原文件</button>
       </footer>
     </div>
     <DriveManager v-if="operation" ref="manager" v-bind="operation" :directory="directory" :listing="{ items, more, offset }"
@@ -665,7 +712,8 @@ onUnmounted(() => { disposed = true; close(); });
 .entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }
 header, article, footer { display: flex; align-items: center; gap: 10px; }
-strong, .entry { flex: 1; min-width: 0; }
+strong, .entry, .clip-heading { flex: 1; min-width: 0; }
+.clip-heading time { color: var(--muted-foreground); font-size: 14px; }
 header strong { font-size: 18px; }
 header button { flex: none; }
 article { border-top: 1px solid var(--border); padding-top: 8px; gap: 6px; }
