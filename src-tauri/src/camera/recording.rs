@@ -31,6 +31,7 @@ const LOGIN: &str = "网盘授权已变化，已停止上传。";
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Selected {
+    lease: Option<String>,
     id: String,
     name: String,
 }
@@ -39,6 +40,7 @@ pub(crate) struct Selected {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
     active: Vec<String>,
+    ticket: String,
     finishing: usize,
     pending: usize,
     failed: usize,
@@ -65,6 +67,7 @@ struct Clip {
 #[derive(Default)]
 struct Progress {
     active: BTreeMap<String, mpsc::Sender<Sample>>,
+    cloud: BTreeMap<String, (String, Target)>,
     writers: usize,
     pending: usize,
     failed: Vec<Clip>,
@@ -81,6 +84,7 @@ enum Target {
 }
 
 struct Batch {
+    ticket: String,
     owner: Weak<OAuthApp>,
     folder: String,
     cache: PathBuf,
@@ -93,6 +97,7 @@ struct Batch {
 impl Batch {
     fn new(folder: String, cache: PathBuf, owner: Weak<OAuthApp>) -> Self {
         Self {
+            ticket: Uuid::new_v4().simple().to_string(),
             owner,
             folder,
             cache,
@@ -106,7 +111,12 @@ impl Batch {
     fn status(&self) -> Status {
         let p = self.progress.lock().unwrap();
         Status {
-            active: p.active.keys().cloned().collect(),
+            active: p.active.keys().chain(p.cloud.keys()).cloned().collect(),
+            ticket: if p.cloud.is_empty() {
+                String::new()
+            } else {
+                self.ticket.clone()
+            },
             finishing: p.writers - p.active.len(),
             pending: p.pending,
             failed: p.failed.len(),
@@ -115,6 +125,12 @@ impl Batch {
             error: p.error.clone(),
             last_file: p.last_file.clone(),
         }
+    }
+
+    fn stop(&self) {
+        let mut p = self.progress.lock().unwrap();
+        p.active.clear();
+        p.cloud.clear();
     }
 
     fn upload(self: &Arc<Self>, target: Target, mut clip: Clip) {
@@ -139,6 +155,7 @@ impl Batch {
                 Err(message) => {
                     if message == LOGIN {
                         p.active.clear();
+                        p.cloud.clear();
                     }
                     p.error = message;
                     p.failed.push(clip);
@@ -383,18 +400,27 @@ impl Recorder {
         }
         if let Some(old) = current.as_ref() {
             let p = old.progress.lock().unwrap();
-            if p.writers != 0 || p.pending != 0 {
+            if p.writers != 0 || !p.cloud.is_empty() || p.pending != 0 {
                 return Err(BLOCKED.into());
             }
         }
         let batch = Arc::new(batch);
         for (index, source) in streams.into_iter().enumerate() {
+            let name = camera_label(&source.name, index + 1);
+            if source.id.starts_with("qh-") {
+                batch
+                    .progress
+                    .lock()
+                    .unwrap()
+                    .cloud
+                    .insert(source.id, (name, target.clone()));
+                continue;
+            }
             let (tx, rx) = mpsc::channel(120);
             let mut p = batch.progress.lock().unwrap();
             p.writers += 1;
             p.active.insert(source.id.clone(), tx);
             drop(p);
-            let name = camera_label(&source.name, index + 1);
             let worker = batch.clone();
             let target = target.clone();
             tokio::task::spawn_blocking(move || {
@@ -453,16 +479,99 @@ impl Recorder {
         p.error = SLOW.into();
     }
 
+    // Only an explicitly selected, still-live feed may submit completed movies.
+    // Recheck the batch identifier after reading the request body: a new user
+    // may have selected the same camera with a different folder in the meantime.
+    pub(super) fn accepts(&self, id: &str, ticket: &str) -> bool {
+        self.current().is_some_and(|batch| {
+            batch.ticket == ticket && batch.progress.lock().unwrap().cloud.contains_key(id)
+        })
+    }
+
+    pub(super) async fn movie(
+        &self,
+        id: &str,
+        ticket: &str,
+        bytes: axum::body::Bytes,
+        started: i64,
+    ) -> Result<(), String> {
+        use std::io::{Seek, Write};
+        let batch = self
+            .current()
+            .filter(|b| b.ticket == ticket)
+            .ok_or(super::STOPPED)?;
+        let ext = if bytes.get(4..8) == Some(b"ftyp") {
+            "mp4"
+        } else if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            "webm"
+        } else {
+            return Err("无法识别 360 录像格式。".into());
+        };
+        if !(64..=24 * MIB).contains(&bytes.len()) {
+            return Err(SPACE.into());
+        }
+        let (name, target) = {
+            let mut p = batch.progress.lock().unwrap();
+            let selected = p.cloud.get(id).cloned().ok_or(super::STOPPED)?;
+            if p.pending >= MAX_PENDING {
+                p.cloud.remove(id);
+                p.error = "网盘上传积压，已停止该路录像。请处理待上传的分段。".into();
+                return Err(p.error.clone());
+            }
+            p.pending += 1;
+            selected
+        };
+        // Reserve before writing. A stop after acceptance must not drop the
+        // final clip or allow the next batch to replace this one.
+        let cache = batch.cache.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut file = tempfile::tempfile_in(cache)?;
+            file.write_all(&bytes)?;
+            file.rewind()?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await;
+        let Ok(Ok(file)) = result else {
+            let mut p = batch.progress.lock().unwrap();
+            p.pending -= 1;
+            p.cloud.remove(id);
+            p.error = SPACE.into();
+            return Err(SPACE.into());
+        };
+        let now = chrono::Utc::now();
+        let start = chrono::DateTime::from_timestamp(started, 0)
+            .filter(|time| time.timestamp().abs_diff(now.timestamp()) <= 120)
+            .unwrap_or(now);
+        batch.upload(
+            target,
+            Clip {
+                file,
+                path: format!(
+                    "/apps/{}/camera_{}_{}_{}.{}",
+                    batch.folder,
+                    start.format("%Y%m%d_%H%M%S"),
+                    name,
+                    Uuid::new_v4().simple(),
+                    ext
+                ),
+                checkpoint: None,
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn end(&self, id: &str) {
         if let Some(batch) = self.current() {
-            batch.progress.lock().unwrap().active.remove(id);
+            let mut p = batch.progress.lock().unwrap();
+            p.active.remove(id);
+            p.cloud.remove(id);
         }
     }
 
     pub(crate) fn reset(&self) {
         if let Some(batch) = self.0.lock().unwrap().take() {
             batch.cancelled.store(true, Ordering::Release);
-            batch.progress.lock().unwrap().active.clear();
+            batch.stop();
         }
     }
 }
@@ -495,6 +604,16 @@ pub(crate) async fn camera_record_start(
         .await
         .map_err(|_| "检查网盘目录超时，未开始录像，请重试。")?
         .map_err(|_| "无法检查网盘目录。")??;
+    if streams.iter().any(|s| s.id.starts_with("qh-")) {
+        let ids = streams
+            .iter()
+            .map(|s| (s.id.clone(), s.lease.clone().unwrap_or_default()))
+            .collect::<Vec<_>>();
+        return app.state::<super::qihoo::Account>().with_live(
+            ids.iter().map(|(id, lease)| (id.as_str(), lease.as_str())),
+            || state.1.start(streams, batch, Target::Baidu(app.clone())),
+        );
+    }
     let live = state.0.lock().map_err(|_| super::STOPPED)?;
     if streams.iter().any(|source| !live.contains_key(&source.id)) {
         return Err("摄像头或网盘已断开，请重新连接。".into());
@@ -519,12 +638,20 @@ pub(crate) fn camera_record_status(
 pub(crate) fn camera_record_stop(
     window: WebviewWindow,
     state: State<'_, Preview>,
+    feed: Option<String>,
+    ticket: Option<String>,
 ) -> Result<Status, String> {
     main_only(&window)?;
     let Some(batch) = state.1.current() else {
         return Ok(Status::default());
     };
-    batch.progress.lock().unwrap().active.clear();
+    if let Some(feed) = feed {
+        if ticket.as_deref() == Some(batch.ticket.as_str()) {
+            batch.progress.lock().unwrap().cloud.remove(&feed);
+        }
+    } else if ticket.as_ref().is_none_or(|t| t == &batch.ticket) {
+        batch.stop();
+    }
     Ok(batch.status())
 }
 
@@ -559,7 +686,7 @@ pub(crate) fn camera_record_discard(
     };
     {
         let mut p = batch.progress.lock().unwrap();
-        if p.writers > 0 || p.failed.len() != p.pending {
+        if p.writers > 0 || !p.cloud.is_empty() || p.failed.len() != p.pending {
             return Err("请等待录像和上传结束。".into());
         }
         p.failed.clear();

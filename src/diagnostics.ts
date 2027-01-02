@@ -31,6 +31,7 @@ function stepFor(command: string, input?: InvokeArgs): Step | undefined {
     case "cloud_targets": step = fields(args.request).action; break;
     case "mouse_position": step = args.mode === "capture" ? "backgroundInput" : args.mode === "release" ? "releaseInput" : args.mode; break;
     case "media_backup": step = args.mode ?? "status"; break;
+    case "camera360_account": return args.action === "refresh" ? "list" : args.action === "status" ? "status" : undefined;
     case "lan_library": case "backup_permissions": case "tv_startup": case "mac_folder_backup":
     case "browser_bookmarks": case "bt_tasks": case "local_profile": step = args.action; break;
   }

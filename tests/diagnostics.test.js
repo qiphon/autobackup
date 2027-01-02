@@ -201,3 +201,13 @@ it("网盘操作只记录动作类型，不记录文件名或路径", async () =
     .toEqual(["copy", "driveMove", "rename", "mkdir"]);
   expect(JSON.stringify(logs())).not.toContain("private");
 });
+
+it("360 云台授权和本机预览地址不进入系统日志",async()=>{
+  native.mockImplementation(async cmd=>cmd==="camera360_open"
+    ? {url:"http://127.0.0.1:3388/private",lease:"private-lease"} : {});
+  await invoke("camera360_account",{action:"authorize",appKey:"private-key",appSecret:"private-secret"});
+  await invoke("camera360_open",{device:"private-device"});
+  await invoke("camera360_ptz",{device:"private-device",lease:"private-lease",direction:6});
+  expect(logs().filter(x=>x.state==="ok").map(x=>x.event)).toEqual(["camera360_account","camera360_open","camera360_ptz"]);
+  expect(JSON.stringify(logs())).not.toContain("private");
+});

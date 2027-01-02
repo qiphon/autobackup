@@ -154,6 +154,7 @@ pub fn run() {
         .manage(input::Input::default())
         .manage(cast::Cast::default())
         .manage(camera::Preview::default())
+        .manage(camera::qihoo::Account::default())
         .manage(camera::memory::Memory::default())
         .manage(lan_sharing::Nearby::default())
         .manage(lan_library::Playback::default())
@@ -236,6 +237,10 @@ pub fn run() {
             #[cfg(target_os = "android")]
             android_lan::preview_lan_file,
             camera::camera_discover,
+            camera::qihoo::camera360_account,
+            camera::qihoo::camera360_open,
+            camera::qihoo::camera360_stop,
+            camera::qihoo::camera360_ptz,
             camera::memory::camera_memory,
             camera::camera_open,
             camera::camera_frame,

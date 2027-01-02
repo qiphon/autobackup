@@ -150,3 +150,12 @@ it("相册预览不显示回放入口",async()=>{
   expect(calls("drive_list")).toHaveLength(0);
   expect(calls("drive_preview")[0]).toMatchObject({directory:"/照片",id:"1"});
 });
+
+it("同一回放目录支持 360 录制的 WebM 分段",async()=>{
+  const movie=clip("1","121212","D816");
+  movie.name=movie.name.replace(".mp4",".webm");
+  invoke.mockImplementation(async cmd=>cmd==="drive_list"?{items:[movie],more:false}:null);
+  const view=await render();
+  await click(view,"摄像头回放");
+  expect(rows(view)[0].attributes("title")).toBe(movie.name);
+});

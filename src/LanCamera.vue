@@ -67,7 +67,7 @@ function changeView(next: CameraView) {
   if (remembered.size) persist();
 }
 async function activate(launch?: AbortSignal, returning?: Set<string>) {
-  // The user may already be editing a camera while the returning LAN tab
+  // The user may already be editing a camera while the camera tab
   // waits for the current interface. Never replace that new interaction.
   if (document.hidden || searching.value || launch?.aborted || (returning && entered)) return;
   if (loading) {
@@ -293,7 +293,7 @@ onBeforeUnmount(() => {
   </template>
   <div v-if="!streams.length || adding" class="camera">
     <div class="actions">
-      <button ref="searchButton" type="button" :disabled="searching" @pointerdown="manual" @focus="!entered && activate()" @click="search">
+      <button ref="searchButton" type="button" :disabled="searching" @pointerdown="manual" @focus="!passive && !entered && activate()" @click="search">
         <Search :size="16" aria-hidden="true" />{{ searching ? "正在搜索…" : "搜索摄像头" }}
       </button>
       <button v-if="!searching && devices && (devices.length > 1 || mobileGrid) && remaining.length" ref="playAllButton" type="button" class="primary"

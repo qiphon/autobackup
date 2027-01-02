@@ -10,6 +10,7 @@ let package = Package(
     ],
     dependencies: [.package(name: "Tauri", path: "../.tauri/tauri-api")],
     targets: [
-        .target(name: "PermissionsPlugin", dependencies: [.byName(name: "Tauri")], path: "Sources")
+        .target(name: "PermissionsPlugin", dependencies: [.byName(name: "Tauri")], path: "Sources"),
+        .testTarget(name: "PermissionsPluginTests", dependencies: ["PermissionsPlugin"], path: "Tests")
     ]
 )

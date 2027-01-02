@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Cloud, PanelsTopLeft, Settings, Images, HardDrive, Network, Globe, Tv } from "@lucide/vue";
+import { Cloud, PanelsTopLeft, Settings, Images, HardDrive, Cctv, Network, Globe, Tv } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { record, reasonFor } from "./operationLog";
@@ -15,6 +15,7 @@ import { readTvSettings, type TvSettings } from "./tvSettings";
 import WindowsAdmin from "./WindowsAdmin.vue";
 import Drive from "./Drive.vue";
 import { cameraCloudKey, clearCameraFolder } from "./cameraCloud";
+import CameraTab from "./CameraTab.vue";
 import { cameraTabKey } from "./cameraMemory";
 import { clearDriveFavorites } from "./driveFavorites";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
@@ -28,7 +29,7 @@ import { savedPreferences } from "./browserPreferences";
 import { listen } from "@tauri-apps/api/event";
 import BrowserTab from "./BrowserTab.vue";
 import UpdatePrompt from "./UpdatePrompt.vue";
-import { computed, provide, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, provide, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
   ArrowUpRight, Check, CircleAlert, CloudUpload,
   Image, KeyRound, LoaderCircle, LockKeyhole, Video,
@@ -101,7 +102,7 @@ async function openBrowserTab(live = false) {
 const android = ref(false);
 const platformReady = ref(false);
 const showBackup = computed(() => platformReady.value && !television.value);
-const page = ref<"backup" | "drive" | "lan" | "browser">("backup");
+const page = ref<"backup" | "drive" | "camera" | "lan" | "browser">("backup");
 const driveTab = ref<HTMLButtonElement>();
 let disposed = false;
 
@@ -124,10 +125,9 @@ function tvMenu() {
   if (television.value && !confirmingExit.value && !document.querySelector("dialog[open]"))
     settingsOpen.value = !settingsOpen.value;
 }
-const lanView = ref<InstanceType<typeof LanTransfer>>();
 const pendingTvPage = ref("");
 const waitingForStartup = ref(false);
-let cameraLaunch: AbortController | undefined;
+const cameraLaunch = shallowRef<AbortController>();
 let deferredWake: Event | undefined;
 const interruptTvPage = ["keydown", "pointerdown", "autobackup-back", "autobackup-menu", "autobackup-exit"];
 function tvVisibilityChanged() {
@@ -140,8 +140,8 @@ function tvVisibilityChanged() {
 }
 function cancelTvPage() {
   deferredWake = undefined;
-  cameraLaunch?.abort();
-  cameraLaunch = undefined;
+  cameraLaunch.value?.abort();
+  cameraLaunch.value = undefined;
   waitingForStartup.value = false;
   pendingTvPage.value = "";
 }
@@ -161,16 +161,14 @@ async function waitForTvPage(target: TvSettings["startPage"], action: "awaitPage
     pendingTvPage.value = "";
   }
 }
-async function openTvCameras() {
+function openTvCameras() {
   if (!television.value || disposed || document.hidden || confirmingExit.value) return;
   cancelTvPage();
   settingsOpen.value = false;
-  page.value = "lan";
+  page.value = "camera";
   // The network probe may finish well before the local key store or first
   // frame. A remote action during that gap still cancels automatic expansion.
-  const launch = cameraLaunch = new AbortController();
-  await nextTick();
-  if (!launch.signal.aborted) await lanView.value?.openTvCameras(launch.signal);
+  cameraLaunch.value = new AbortController();
 }
 let restoringPage = false;
 function canRestorePage(camera: boolean) {
@@ -190,7 +188,7 @@ async function restoreTvPage(event: Event) {
   try {
     const ready = await waitForTvPage(camera ? "camera" : "yangshipin", camera ? "awaitCamera" : "awaitLive");
     if (!ready || !canRestorePage(camera)) return;
-    if (camera) await openTvCameras();
+    if (camera) openTvCameras();
     else await openBrowserTab(true);
   } finally {
     restoringPage = false;
@@ -227,7 +225,7 @@ async function initializePlatform() {
     if (!ready || disposed || settingsOpen.value || page.value !== "drive" ||
         confirmingExit.value || document.hidden || !television.value) return;
   }
-  if (state.startPage === "camera") await openTvCameras();
+  if (state.startPage === "camera") openTvCameras();
   else if (state.startPage === "yangshipin") await openBrowserTab(true);
   else if (state.startPage === "browser") await openBrowserTab();
 }
@@ -478,6 +476,17 @@ const backupView = ref<InstanceType<typeof FileBackup>>();
 const driveView = ref<InstanceType<typeof Drive>>();
 const exitDialog = ref<HTMLDialogElement>();
 const confirmingExit = ref(false);
+const cameraView = ref<InstanceType<typeof CameraTab>>();
+const cameraVisible = computed(() => page.value === "camera" && !settingsOpen.value && !confirmingExit.value);
+const finishingCamera = ref(false);
+// Leave the sandbox mounted, but hidden, while MediaRecorder delivers the tail.
+watch(cameraVisible, visible => {
+  if (visible || finishingCamera.value) return;
+  const pending = cameraView.value?.finish();
+  if (!pending) return;
+  finishingCamera.value = true;
+  void pending.finally(() => { finishingCamera.value = false; });
+});
 const exitError = ref("");
 async function requestExit() {
   if (confirmingExit.value) return;
@@ -581,6 +590,7 @@ onUnmounted(() => {
     <nav class="app-navigation" aria-label="应用功能">
       <button v-if="showBackup" type="button" :aria-current="!settingsOpen && page === 'backup' ? 'page' : undefined" @click="settingsOpen = false; page = 'backup'"><Images :size="19" aria-hidden="true" />{{ macFolders ? "文件备份" : "相册备份" }}</button>
       <button ref="driveTab" type="button" :aria-current="!settingsOpen && page === 'drive' ? 'page' : undefined" @click="settingsOpen = false; page = 'drive'"><HardDrive :size="19" aria-hidden="true" />网盘</button>
+      <button type="button" :aria-current="!settingsOpen && page === 'camera' ? 'page' : undefined" @click="settingsOpen = false; page = 'camera'"><Cctv :size="19" aria-hidden="true" />摄像头</button>
       <button type="button" :aria-current="!settingsOpen && page === 'lan' ? 'page' : undefined" @click="settingsOpen = false; page = 'lan'"><Network :size="19" aria-hidden="true" />局域网互传</button>
       <button type="button" :aria-current="!settingsOpen && page === 'browser' ? 'page' : undefined" @click="openBrowserTab()"><Globe :size="19" aria-hidden="true" />浏览器</button>
       <button v-if="television" type="button" @click="openBrowserTab(true)"><Tv :size="19" aria-hidden="true" />央视频</button>
@@ -608,9 +618,10 @@ onUnmounted(() => {
           <button data-variant="primary" @click="connectDrive">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
         </section>
       </template>
+      <CameraTab ref="cameraView" v-if="cameraVisible || finishingCamera" v-show="cameraVisible" :android="android" :launch="cameraLaunch?.signal" />
       <!-- The desktop control and clipboard leases belong to the sharing
            session. Switching pages must not unmount their owner. -->
-      <LanTransfer ref="lanView" :android="android" :settings-open="settingsOpen || confirmingExit" v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
+      <LanTransfer :android="android" :settings-open="settingsOpen || confirmingExit" v-if="page === 'lan' || (persistentSharing && sharing)" v-show="page === 'lan'"
         :visible="page === 'lan' && (!persistentSharing || !settingsOpen)" :sync-status="lanSyncStatus"
         :resume-notice="resumeNotice" :waiting="waitingForLan"
         @input-state="inputState = $event" @sharing="sharing = $event" @cancel-resume="cancelResume" @configuration-changed="backupLanName" />
@@ -792,11 +803,11 @@ onUnmounted(() => {
 .connection[data-state=pending] .connection-dot { background: #d68c12; }
 .header-settings { background: transparent; border: none; box-shadow: none; }
 .app-navigation {
-  display: grid; grid-template-columns: repeat(5,minmax(0,1fr));
+  display: grid; grid-template-columns: repeat(6,minmax(0,1fr));
   padding: 5px; margin-bottom: 24px; gap: 3px; background: var(--card);
   border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 16px;
 }
-:global(.tv .app-shell .app-navigation) { grid-template-columns: repeat(6,minmax(0,1fr)); }
+:global(.tv .app-shell .app-navigation) { grid-template-columns: repeat(7,minmax(0,1fr)); }
 :global(.tv .settings-stack .startup) { order: -1; }
 .app-navigation button { border: 0; background: transparent; box-shadow: none; color: var(--muted-foreground); padding: 7px 2px; }
 .app-navigation button:hover { color: var(--foreground); }
@@ -826,6 +837,7 @@ onUnmounted(() => {
     position: fixed; inset: auto 0 0; z-index: 20; margin: 0;
     border-radius: 0; border-width: 1px 0 0; gap: 0; background: var(--card);
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    grid-template-columns: 1fr 1fr 1fr 1.25fr 1fr 1fr;
   }
   .app-navigation button { flex-direction: column; font-size: 12px; gap: 4px; }
   .app-navigation button[aria-current] { background: var(--accent); color: var(--accent-foreground); box-shadow: none; }

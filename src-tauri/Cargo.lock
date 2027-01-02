@@ -320,6 +320,7 @@ version = "1.0.1"
 dependencies = [
  "arboard",
  "autobackup-lan",
+ "axum",
  "backup-storage",
  "baidu-netdisk",
  "base64 0.22.1",
@@ -333,6 +334,7 @@ dependencies = [
  "keyring",
  "libc",
  "librqbit",
+ "md5",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

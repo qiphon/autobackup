@@ -163,6 +163,29 @@ final class PermissionsPlugin: Plugin {
         readCredential(invoke, service: ".baidu-auth")
     }
 
+    private struct CameraLoginArgs: Decodable { let desktopUserAgent: String }
+
+    @objc func camera360Login(_ invoke: Invoke) {
+        guard !invoke.isContextual, let args = try? invoke.parseArgs(CameraLoginArgs.self),
+              !args.desktopUserAgent.isEmpty else {
+            invoke.reject("无法打开 360 登录页", code: "unavailable")
+            return
+        }
+        DispatchQueue.main.async {
+            guard let host = self.manager.viewController, !host.isBeingDismissed,
+                  host.viewIfLoaded?.window != nil else {
+                invoke.reject("无法打开 360 登录页", code: "unavailable")
+                return
+            }
+            guard host.presentedViewController == nil else {
+                invoke.reject("请先关闭当前窗口", code: "busy")
+                return
+            }
+            let login = Camera360Login(invoke: invoke, desktopAgent: args.desktopUserAgent)
+            host.present(login, animated: true)
+        }
+    }
+
     private struct CameraKeyArgs: Decodable { let clear: Bool }
     private let cameraService = ".camera-playback-key-v1"
 

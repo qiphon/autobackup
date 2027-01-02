@@ -4,12 +4,12 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId, wat
 import { cameraCloudKey, readCameraFolder, saveCameraFolder, validCameraFolder } from "./cameraCloud";
 import { invoke } from "./diagnostics";
 
-type Feed = { id: string; name: string };
+type Feed = { id: string; name: string; lease?: string };
 type Recording = {
-  active: string[]; finishing: number; pending: number; failed: number; uploaded: number;
+  active: string[]; ticket?: string; finishing: number; pending: number; failed: number; uploaded: number;
   folder: string; error: string; lastFile: string;
 };
-const props = defineProps<{ streams: Feed[] }>();
+const props = defineProps<{ streams: Feed[]; beforeStop?: () => Promise<void> }>();
 const { connected, backupFolder, openReplay } = inject(cameraCloudKey)!;
 const limit = 9;
 const panelId = useId();
@@ -24,6 +24,7 @@ const discarding = ref(false);
 const folder = ref(readCameraFolder(backupFolder.value));
 const valid = computed(() => validCameraFolder(folder.value.trim()));
 const active = computed(() => status.value?.active ?? []);
+const ticket = computed(() => status.value?.ticket);
 const locked = computed(() => !!(active.value.length || status.value?.finishing || status.value?.pending));
 const discardable = computed(() => !active.value.length && !status.value?.finishing &&
   !!status.value?.failed && status.value.pending === status.value.failed);
@@ -65,7 +66,9 @@ async function request(action: "status" | "start" | "stop" | "retry" | "discard"
     const args = action === "start" ? {
       streams: chosen.value,
       folder: folder.value.trim(),
-    } : undefined;
+    } : action === "stop" && ticket.value ? {ticket:ticket.value} : undefined;
+    if (action === "stop") await props.beforeStop?.();
+    if (current !== revision) return;
     const result = await invoke<Recording>("camera_record_" + action, args);
     if (current !== revision) return;
     status.value = result;
@@ -85,8 +88,12 @@ async function request(action: "status" | "start" | "stop" | "retry" | "discard"
     }
   }
 }
+let stopping: Promise<void> | undefined;
 function stop() {
-  if (active.value.length) void request("stop");
+  if (stopping) return stopping;
+  if (!active.value.length) return;
+  stopping = request("stop").finally(() => { stopping = undefined; });
+  return stopping;
 }
 function reveal() {
   if (!expanded.value) folder.value = readCameraFolder(backupFolder.value);
@@ -94,7 +101,7 @@ function reveal() {
   void request("status");
   void nextTick(() => focusButton(trigger.value));
 }
-defineExpose({active, reveal, stop});
+defineExpose({active, ticket, reveal, stop});
 
 function refresh() {
   clearTimeout(timer);
@@ -158,7 +165,8 @@ onBeforeUnmount(() => {
           </div>
         </fieldset>
         <small v-else-if="!locked">播放摄像头，画面出现后即可选择录像。</small>
-        <small>每路约每分钟保存一段无声 MP4，从下一个关键帧开始。停止播放、离开摄像头页或应用进入后台会结束录像。请仅录制获授权的画面。</small>
+        <small v-if="beforeStop">每路约每分钟保存一段无声 MP4 或 WebM，取决于系统录制支持。请仅录制获授权的画面。离开前请先停止录像，避免丢失最后一段。</small>
+        <small v-else>每路约每分钟保存一段无声 MP4，从下一个关键帧开始。停止播放、离开摄像头页或应用进入后台会结束录像。请仅录制获授权的画面。</small>
         <div class="actions">
           <button v-if="!active.length" type="button" class="primary" :disabled="busy || !canStart" @click="request('start')">
             <CloudUpload :size="17" aria-hidden="true" />开始录像

@@ -9,7 +9,6 @@ use uuid::Uuid;
 #[cfg(not(mobile))]
 mod dot;
 
-#[cfg(mobile)]
 pub(crate) const DESKTOP_USER_AGENT: &str = include_str!("../../src/desktop-user-agent.txt");
 
 #[derive(Clone)]

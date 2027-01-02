@@ -136,7 +136,7 @@ it("late TV detection expands every category and nested disclosure without readi
   expect(view.find('[data-panel="manual"]').exists()).toBe(false);
   expect(view.get(".app-navigation [aria-current=page]").text()).toBe("网盘");
   const nav = view.findAll(".app-navigation button");
-  for (const [label, name] of [["网盘","drive"], ["局域网互传","lan-connected"],
+  for (const [label, name] of [["网盘","drive"], ["摄像头","lan-camera"], ["局域网互传","lan-connected"],
     ["浏览器","browser-options"], ["设置","account"]]) {
     await nav.find(button => button.text() === label).trigger("click");
     await flushPromises();

@@ -72,6 +72,8 @@ it.each(["boot","wake","home"])("waits for %s readiness and restores the feature
   await flushPromises();
   expect(calls("drive_list")).toEqual([]);
   expect(calls("open_browser")).toEqual([]);
+  expect(view.get(".app-navigation [aria-current=page]").text()).toBe("摄像头");
+  expect(calls("lan_history")).toEqual([]);
   expect(calls("camera_discover")).toEqual([]);
   expect(calls("camera_memory")).toEqual([{action:"load",localIp:null}]);
   expect(calls("camera_open")).toEqual(saved.streams.map(({address})=>({address,username:"",password:"",resume:true,localIp:null})));
@@ -226,4 +228,17 @@ it("refreshes a sleeping LAN session's address before restoring the TV grid", as
   await flushPromises();
   expect(calls("camera_memory").at(-1).localIp).toBe("192.168.1.8");
   expect(view.get(wall).findAll("[data-camera]")).toHaveLength(3);
+});
+
+it("a confirmed LAN wake returns from another provider to the standalone camera viewer",async()=>{
+  await launch({},null);
+  const source = view.get("[aria-label=摄像头来源]");
+  await source.findAll("button").find(b=>b.text()==="360 摄像机").trigger("click");
+  await flushPromises();
+  expect(source.get("[aria-pressed=true]").text()).toBe("360 摄像机");
+  responses.camera_memory = () => history(1);
+  event();
+  await flushPromises();
+  expect(source.get("[aria-pressed=true]").text()).toBe("局域网");
+  expect(view.find(single).exists()).toBe(true);
 });

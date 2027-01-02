@@ -2361,7 +2361,7 @@ it("TV defaults to drive browsing without starting backup, even when TV detectio
   identify({tv:true, mode:"auto", startPage:"app"});
   await flushPromises();
   const nav = view.get(".app-navigation");
-  expect(nav.findAll("button").map(b => b.text())).toEqual(["网盘","局域网互传","浏览器","央视频","应用列表","设置"]);
+  expect(nav.findAll("button").map(b => b.text())).toEqual(["网盘","摄像头","局域网互传","浏览器","央视频","应用列表","设置"]);
   expect(nav.get("[aria-current=page]").text()).toBe("网盘");
   expect(document.activeElement).toBe(nav.get("[aria-current=page]").element);
   expect(view.find(".workspace").exists()).toBe(false);

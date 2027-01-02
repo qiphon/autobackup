@@ -7,10 +7,21 @@ export type Login = { username: string; password: string };
 export type CameraView = { layout: "list" | "nine" | "featured"; page: number; featured: string[] };
 export type Playback = CameraView & { streams: Camera[] };
 
-// The LAN component may be destroyed on tab changes. Keep the return
-// intent in this App instance only, never in web storage or a global.
+export type CameraNetwork = {
+  interfaces?: { name: string; ip: string }[];
+  address?: string;
+  network_changed?: boolean;
+};
+
+// Keep return intent and interface preferences in this App instance only.
 export const cameraTabKey: InjectionKey<{
-  watched?: { addresses: Set<string>; selection: string };
+  source?: "lan" | "360";
+  cloudSelection?: string[];
+  // Undefined permits the first vault lookup. Null records a consumed return.
+  watched?: { addresses: Set<string>; selection: string } | null;
+  selection?: string;
+  lanSelection?: string;
+  liveNetwork?: CameraNetwork;
 }> = Symbol("cameraTab");
 
 export function listView(): CameraView {

@@ -8,6 +8,7 @@ use tokio::time::{sleep, timeout};
 
 fn stream(id: &str) -> Selected {
     Selected {
+        lease: None,
         id: id.to_owned(),
         name: "前门".into(),
     }
@@ -257,4 +258,84 @@ fn retry_confirms_a_lost_create_response_and_does_not_upload_twice() {
     server.join().unwrap();
     drop(owner);
     assert_eq!(job.send(&client, "token", &mut clip).unwrap_err(), LOGIN);
+}
+
+#[tokio::test]
+async fn cloud_recording_only_accepts_selected_feeds_in_the_current_batch() {
+    let cache = tempfile::tempdir().unwrap();
+    let recorder = Recorder::default();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let saved = output.clone();
+    let sink = Target::Local(Arc::new(move |clip| {
+        let mut data = Vec::new();
+        clip.file.read_to_end(&mut data).unwrap();
+        saved.lock().unwrap().push((clip.path.clone(), data));
+        Ok(())
+    }));
+    let mut mp4 = vec![0; 100];
+    mp4[4..8].copy_from_slice(b"ftyp");
+    let mut webm = vec![1; 100];
+    webm[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let start = || {
+        recorder.start(
+            vec![stream("qh-a"), stream("qh-b")],
+            batch(&cache),
+            sink.clone(),
+        )
+    };
+    let status = start().unwrap();
+    assert!(start().is_err());
+    let token = &status.ticket;
+    assert!(recorder.accepts("qh-a", token));
+    assert!(!recorder.accepts("qh-c", token));
+    assert!(
+        recorder
+            .movie("qh-a", token, vec![0; 66].into(), 0)
+            .await
+            .is_err()
+    );
+    assert!(
+        recorder
+            .movie("qh-c", token, mp4.clone().into(), 0)
+            .await
+            .is_err()
+    );
+    recorder
+        .movie("qh-a", token, mp4.clone().into(), 0)
+        .await
+        .unwrap();
+    recorder.end("qh-a");
+    assert_eq!(recorder.current().unwrap().status().active, ["qh-b"]);
+    recorder
+        .movie("qh-b", token, webm.clone().into(), 0)
+        .await
+        .unwrap();
+    let job = recorder.current().unwrap();
+    job.stop();
+    assert_eq!(settled(&job).await.uploaded, 2);
+    let next = start().unwrap();
+    assert_ne!(token, &next.ticket);
+    assert!(
+        recorder
+            .movie("qh-a", token, mp4.clone().into(), 0)
+            .await
+            .is_err()
+    );
+    recorder.reset();
+    let clips = output.lock().unwrap();
+    assert!(
+        clips
+            .iter()
+            .any(|(path, data)| path.ends_with(".mp4") && *data == mp4)
+    );
+    assert!(
+        clips
+            .iter()
+            .any(|(path, data)| path.ends_with(".webm") && *data == webm)
+    );
+    assert!(
+        clips
+            .iter()
+            .all(|(path, _)| path.starts_with("/apps/AutoBackup/监控/院内/camera_"))
+    );
 }

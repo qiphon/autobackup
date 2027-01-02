@@ -1,5 +1,7 @@
 {
   "commands": {
+    "camera360_account": "360 摄像机账号", "camera360_open": "连接 360 摄像机",
+    "camera360_stop": "停止 360 预览", "camera360_ptz": "360 云台步进",
     "camera_record_start": "开始网盘录像", "camera_record_stop": "停止网盘录像",
     "camera_record_retry": "重试上传录像", "camera_record_discard": "清除未上传录像",
     "camera_discover": "搜索局域网摄像头", "camera_open": "创建摄像头会话", "camera_stop": "停止摄像头预览",
@@ -89,7 +91,7 @@
   },
   "steps": {
     "cameraFirst": "解码首帧", "cameraLive": "持续播放", "cameraConnect": "连接视频流",
-    "backup": "文件备份", "drive": "网盘", "lan": "局域网互传", "browser": "浏览器", "settings": "设置",
+    "backup": "文件备份", "drive": "网盘", "camera": "摄像头", "lan": "局域网互传", "browser": "浏览器", "settings": "设置",
     "foreground": "进入前台", "background": "进入后台", "exit": "退出", "window": "窗口脚本", "promise": "异步任务",
     "vue": "组件运行", "release": "Release 通道", "actions": "Actions 通道",
     "status": "读取状态", "list": "查询列表", "start": "发起授权", "finish": "提交确认", "toggle": "切换启用状态",

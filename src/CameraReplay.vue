@@ -24,7 +24,7 @@ const clock = new Intl.DateTimeFormat("zh-CN", {
 });
 function segment(file: Entry) {
   if (file.folder) return;
-  const parts = /^camera_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(.+)_[0-9a-f]{32}\.mp4$/i.exec(file.name);
+  const parts = /^camera_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(.+)_[0-9a-f]{32}\.(?:mp4|webm)$/i.exec(file.name);
   if (!parts) return;
   const [,year,month,day,hour,minute,second,name] = parts;
   const iso = `${year}-${month}-${day}T${hour}:${minute}:${second}.000Z`;
@@ -128,6 +128,7 @@ header, form, .filters, .clip { display: flex; align-items: center; gap: 10px; }
 form, .filters { flex-wrap: wrap; }
 form { align-items: flex-end; }
 @media (max-width: 360px) {
+  form label { flex-basis:100%; }
   form svg { display: none; }
 }
 .clip { border-top: 1px solid var(--border); padding-top: 8px; }

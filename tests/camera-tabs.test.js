@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
+import Camera360 from "../src/Camera360.vue";
 import App from "../src/App.vue";
 
 vi.mock("@tauri-apps/api/core", () => ({invoke: vi.fn(), Channel: class {}}));
@@ -25,8 +26,8 @@ async function enter(platform = "android") {
   await press(lan);
 }
 async function jump() {
-  panel().element.scrollIntoView = vi.fn();
-  await press("局域网摄像头",app.get("#lan-links"));
+  await press("摄像头");
+  expect(app.get(".app-navigation [aria-current=page]").text()).toBe("摄像头");
   await flushPromises();
 }
 
@@ -63,12 +64,16 @@ beforeEach(() => {
 });
 afterEach(()=>{
   app?.unmount();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-it("reopens only a watched panel after changing Android tabs, including a temporary shortcut expansion",async()=>{
+it("opens a standalone camera tab and restores only the group being watched across Android tabs",async()=>{
+  localStorage.setItem("autobackup.panel.lan-camera","closed");
   await enter();
+  expect(app.find("[data-panel=lan-camera]").exists()).toBe(false);
+  expect(app.get("#lan-links").text()).not.toContain("摄像头");
   await press("网盘");
   await press(lan);
   expect(calls("camera_memory")).toEqual([]);
@@ -77,16 +82,16 @@ it("reopens only a watched panel after changing Android tabs, including a tempor
   await press("返回列表",panel());
   await press("网盘");
   expect(calls("camera_stop")).toHaveLength(2);
-  await press(lan);
+  await jump();
   expect(calls("camera_open")).toHaveLength(4);
   expect(panel().get("[data-main]").text()).toContain("庭院");
   expect(calls("camera_discover")).toEqual([]);
   expect(calls("camera_record_start")).toEqual([]);
   await press("返回列表",panel());
-  await panel().get(".panel-heading").trigger("click");
-  await press("网盘");
   await press(lan);
+  expect(calls("camera_stop")).toHaveLength(4);
   expect(calls("camera_open")).toHaveLength(4);
+  expect(app.find("[data-panel=lan-camera]").exists()).toBe(false);
 });
 
 it("waits for a manual login to be saved before using the vault on a fast tab return",async()=>{
@@ -107,7 +112,7 @@ it("waits for a manual login to be saved before using the vault on a fast tab re
   await flushPromises();
   try {
     await press("网盘");
-    await press(lan);
+    await jump();
     expect(calls("camera_open")).toHaveLength(1);
   } finally { done(); }
   await flushPromises();
@@ -115,8 +120,55 @@ it("waits for a manual login to be saved before using the vault on a fast tab re
   expect(JSON.stringify(localStorage)).not.toMatch(/secret|192\.168/);
   await press("停止播放",panel());
   await press("网盘");
-  await press(lan);
+  await jump();
   expect(calls("camera_open")).toHaveLength(2);
+});
+
+it("starts without LAN transfer and waits for an explicit TV camera selection and the current address",async()=>{
+  responses.tv_startup = {tv:true, mode:"on", startPage:"app"};
+  let finish;
+  responses.lan_sharing_status = () => new Promise(resolve=>{finish=resolve;});
+  responses.screen_platform = "android";
+  app = mount(App,{attachTo:document.body});
+  await flushPromises();
+  expect(calls("camera_memory")).toEqual([]);
+  await jump();
+  expect(calls("camera_open")).toEqual([]);
+  expect(calls("lan_history")).toEqual([]);
+  finish({enabled:true,devices:[],connections:[],address:"192.168.1.3:4433"});
+  await flushPromises();
+  expect(calls("camera_memory")).toEqual([{action:"load",localIp:"192.168.1.3"}]);
+  expect(calls("camera_open")).toHaveLength(2);
+  await press("返回列表",panel());
+  await jump();
+  expect(calls("camera_open")).toHaveLength(2);
+});
+
+it("cancels a pending restore after leaving cameras for transfers",async()=>{
+  let finish;
+  responses.camera_memory = ()=>new Promise(resolve=>{finish=resolve;});
+  await enter();
+  await jump();
+  await press(lan);
+  finish(saved);
+  await flushPromises();
+  expect(calls("camera_open")).toEqual([]);
+});
+
+it("uses the selected LAN interface and lets the camera tab choose a separate adapter",async()=>{
+  saved = null;
+  responses.lan_sharing_status.interfaces = [{name:"en0",ip:"192.168.1.4"},{name:"en1",ip:"192.168.2.4"}];
+  responses.camera_discover = [];
+  await enter();
+  await app.get("#lan-interface").setValue("192.168.2.4");
+  await jump();
+  expect(calls("camera_memory")).toEqual([{action:"load",localIp:"192.168.2.4"}]);
+  await panel().get("#camera-interface").setValue("192.168.1.4");
+  await press("搜索摄像头",panel());
+  expect(calls("camera_discover")).toEqual([{localIp:"192.168.1.4"}]);
+  await press("网盘");
+  await jump();
+  expect(panel().get("#camera-interface").element.value).toBe("192.168.1.4");
 });
 
 it("keeps desktop sharing alive but waits for the refreshed LAN binding before resuming cameras",async()=>{
@@ -128,7 +180,7 @@ it("keeps desktop sharing alive but waits for the refreshed LAN binding before r
   expect(calls("camera_stop")).toHaveLength(2);
   let done;
   responses.lan_sharing_status = () => new Promise(resolve=>{done=resolve;});
-  await press(lan);
+  await jump();
   expect(calls("camera_open")).toHaveLength(2);
   done({...status,address:"192.168.1.5:5700"});
   await flushPromises();
@@ -142,15 +194,15 @@ it("never resumes unrelated vault entries and consumes the return request if no 
   await jump();
   await press("网盘");
   saved = {...saved,streams:cameras};
-  await press(lan);
+  await jump();
   expect(calls("camera_open").map(item=>item.address)).toEqual([cameras[0].address,cameras[0].address]);
   await press("网盘");
   const original = saved;
   saved = null;
-  await press(lan);
+  await jump();
   await press("网盘");
   saved = original;
-  await press(lan);
+  await jump();
   expect(calls("camera_open")).toHaveLength(2);
 });
 
@@ -171,10 +223,10 @@ it("cancels late replies from intermediate tabs without losing the last active g
   let finish;
   const load = responses.camera_memory;
   responses.camera_memory = () => new Promise(resolve=>{finish=resolve;});
-  await press(lan);
+  await jump();
   await press("网盘");
   responses.camera_memory = load;
-  await press(lan);
+  await jump();
   expect(calls("camera_open")).toHaveLength(4);
   finish(saved);
   await flushPromises();
@@ -190,11 +242,92 @@ it("does not replace manual input during a slow network refresh on return",async
   const network = responses.lan_sharing_status;
   let done;
   responses.lan_sharing_status = () => new Promise(resolve=>{done=resolve;});
-  await press(lan);
+  await jump();
   const target = "rtsp://192.168.1.23/live";
   await panel().get("input[type=url]").setValue(target);
   done(network);
   await flushPromises();
   expect(calls("camera_open")).toHaveLength(2);
   expect(panel().get("input[type=url]").element.value).toBe(target);
+});
+
+it("discards old camera replies when peer sharing is still bound to the previous Wi-Fi", async () => {
+  vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
+  const state = responses.lan_sharing_status = {...responses.lan_sharing_status,enabled:true,address:"192.168.1.1:1234"};
+  saved = null;
+  await enter();
+  await jump();
+  const previous = invoke.getMockImplementation();
+  const devices = [{name:"旧网络摄像头", address:"http://192.168.1.23/onvif/device_service"}];
+  let finish;
+  let attempts = 0;
+  invoke.mockClear().mockImplementation(async (cmd, args) => {
+    if (cmd !== "camera_discover") return previous(cmd, args);
+    attempts++;
+    if (attempts === 2) return new Promise(resolve => {finish=resolve;});
+    return attempts === 1 ? devices : [{name:"新网络摄像头",address:"http://192.168.2.6/onvif/device_service"}];
+  });
+  const current = panel();
+  const search = async () => {
+    await current.findAll("button").find(button=>button.text().includes("搜索摄像头")).trigger("click");
+    await flushPromises();
+  };
+  await search();
+  expect(current.text()).toContain("旧网络摄像头");
+  await search();
+  state.network_changed = true;
+  state.interfaces = [{name:"wlan0",ip:"192.168.2.30"}];
+  await vi.advanceTimersByTimeAsync(1800);
+  await flushPromises();
+  finish(devices);
+  await flushPromises();
+  expect(current.text()).not.toContain("旧网络摄像头");
+  await search();
+  expect(invoke).toHaveBeenCalledWith("camera_discover",{localIp:"192.168.2.30"});
+  expect(current.text()).not.toContain("本次未响应");
+  expect(current.text()).toContain("新网络摄像头");
+  state.network_changed = false;
+  state.address = "192.168.2.30:5700";
+  await vi.advanceTimersByTimeAsync(1800);
+  await flushPromises();
+  expect(current.text()).toContain("新网络摄像头");
+});
+
+it("switches camera providers without leaving LAN streams running or mounting both",async()=>{
+  saved = {...saved,layout:"list"};
+  await enter();
+  await jump();
+  const selected = () => panel().get("[aria-label=摄像头来源] [aria-pressed=true]").text();
+  expect(selected()).toBe("局域网");
+  await press("360 摄像机",panel());
+  expect(selected()).toBe("360 摄像机");
+  expect(app.findComponent({name:"LanCamera"}).exists()).toBe(false);
+  expect(app.findComponent(Camera360).exists()).toBe(true);
+  expect(calls("camera360_account")).toEqual([{action:"status"}]);
+  expect(panel().text()).toContain("网盘录像");
+  expect(calls("camera_stop")).toHaveLength(2);
+  await press("网盘");
+  await jump();
+  expect(selected()).toBe("360 摄像机");
+  expect(calls("camera_open")).toHaveLength(2);
+  await press("局域网",panel());
+  expect(app.findComponent(Camera360).exists()).toBe(false);
+  expect(calls("camera_open")).toHaveLength(4);
+});
+
+it("does not reuse the old return group on an explicitly different network interface", async()=>{
+  responses.lan_sharing_status.interfaces = [{name:"en0",ip:"192.168.1.4"},{name:"en1",ip:"192.168.2.4"}];
+  saved = {...saved,layout:"list"};
+  await enter();
+  await app.get("#lan-interface").setValue("192.168.1.4");
+  await jump();
+  expect(calls("camera_open")).toHaveLength(2);
+  await press(lan);
+  await app.get("#lan-interface").setValue("192.168.2.4");
+  await jump();
+  expect(calls("camera_open")).toHaveLength(2);
+  const search = panel().findAll("button").find(item=>item.text()==="搜索摄像头");
+  search.element.focus();
+  await flushPromises();
+  expect(calls("camera_open")).toHaveLength(2);
 });

@@ -133,6 +133,7 @@ class BrowserArgs {
 class PermissionsPlugin(private val host: Activity) : Plugin(host) {
 
     private var driveVideo: DriveVideoDialog? = null
+    private var cameraLogin: Camera360Login? = null
 
     private val tvRecovery = TvRecovery(host) {
         browserMenu?.let { interrupted ->
@@ -1000,6 +1001,30 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
             try {
                 invoke.resolve(CloudTargets.manage(host.applicationContext, org.json.JSONObject(requireNotNull(value))))
             } catch (_: Exception) { invoke.reject("无法访问云盘凭据") }
+        }
+    }
+
+    @Command
+    fun camera360Login(invoke: Invoke) {
+        val agent = runCatching { invoke.getArgs().optString("desktopUserAgent") }.getOrNull()
+        host.runOnUiThread {
+            if (invoke.isContextual || agent.isNullOrBlank()) {
+                invoke.reject("无法打开 360 登录页", "unavailable")
+                return@runOnUiThread
+            }
+            if (cameraLogin != null) {
+                invoke.reject("已有 360 登录窗口", "busy")
+                return@runOnUiThread
+            }
+            val login = Camera360Login(host, { cookie ->
+                cameraLogin = null
+                invoke.resolve(JSObject().apply { put("cookie", cookie) })
+            }, { code ->
+                cameraLogin = null
+                invoke.reject("360 登录未完成", code)
+            })
+            cameraLogin = login
+            login.show(agent)
         }
     }
 

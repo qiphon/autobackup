@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>360 摄像机直播</title>
+  <style>
+    html, body, #player { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+    #player { position: relative; }
+    #player .qhww-controlbar, #player .qhww-status-loading, #player .qhww-poster { display: none !important; }
+  </style>
+</head>
+<body>
+<div id="player"></div>
+<script id="config" type="application/json">__CONFIG__</script>
+<script>
+(() => {
+  'use strict'
+  const send = type => parent.postMessage({ type }, '*')
+  const maxBytes = 24 * 1024 * 1024
+  const script = document.createElement('script')
+  const node = document.getElementById('config')
+  let player, surface, recording, pending, ping
+  let started = false, closed = false, videoPosition = -1
+
+  // Watching paint calls keeps the grid off the recording path. This frame
+  // contains only one player. Never inspect pixels, textures or stream data.
+  const painted = new WeakMap()
+  const restore = []
+  function watchPaint(context, methods) {
+    const proto = context?.prototype
+    if (!proto) return
+    for (const name of methods) {
+      const original = proto[name]
+      if (typeof original !== 'function') continue
+      try {
+        proto[name] = function () {
+          const result = Reflect.apply(original, this, arguments)
+          if (this.canvas) painted.set(this.canvas, true)
+          return result
+        }
+        restore.push(() => { proto[name] = original })
+      } catch { /* Some WebViews expose read-only rendering methods. */ }
+    }
+  }
+  watchPaint(window.CanvasRenderingContext2D, ['drawImage', 'putImageData', 'fillRect'])
+  watchPaint(window.ImageBitmapRenderingContext, ['transferFromImageBitmap'])
+  for (const gl of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    watchPaint(gl, ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced'])
+  }
+
+  function checkFrames() {
+    if (!started || closed) return
+    const area = el => el.tagName === 'VIDEO' ? el.videoWidth * el.videoHeight : el.width * el.height
+    const next = Array.from(document.querySelectorAll('#player canvas, #player video'))
+      .filter(el => area(el)).sort((a, b) => area(b) - area(a))[0]
+    const changed = next !== surface
+    surface = next
+    if (!surface) return
+    if (pending) startRecording()
+    if (surface.tagName === 'VIDEO') {
+      const position = surface.getVideoPlaybackQuality?.().totalVideoFrames ||
+        surface.webkitDecodedFrameCount || surface.currentTime
+      if (!changed && position !== videoPosition && !surface.paused && !surface.ended) send('playing')
+      videoPosition = position
+    } else {
+      // Worker-rendered surfaces and read-only prototypes provide no draw
+      // signals. In that case rely on the player's own error/stop events.
+      if (!changed && painted.get(surface) !== false) send('playing')
+      if (painted.has(surface)) painted.set(surface, false)
+    }
+  }
+
+  async function upload(job, blob, start) {
+    if (job !== recording) return
+    const timer = setTimeout(() => job.abort.abort(), 15000)
+    try {
+      const response = await fetch(location.href + '/' + job.ticket + '?start=' + start, {
+        method: 'POST', body: await blob.arrayBuffer(), credentials: 'omit',
+        signal: job.abort.signal, redirect: 'error'
+      })
+      if (!response.ok) throw new Error()
+    } finally { clearTimeout(timer) }
+  }
+
+  function release(job, error) {
+    if (job !== recording) return
+    recording = null
+    clearTimeout(job.timer)
+    job.abort.abort()
+    if (job.recorder?.state === 'recording') job.recorder.stop()
+    job.stream?.getTracks().forEach(track => track.stop())
+    if (error) send(error)
+    if (job.ack) send('flushed')
+  }
+
+  function stopPart(job) {
+    clearTimeout(job.timer)
+    job.timer = setTimeout(() => release(job, 'recordError'), 4000)
+    if (job.recorder.state === 'recording') job.recorder.stop()
+  }
+
+  // Timeslices alone are not independent files. Finalize and restart the
+  // recorder each minute while the previous file uploads in order.
+  function nextPart(job) {
+    const start = Math.floor(Date.now() / 1000)
+    const chunks = []
+    let size = 0
+    try {
+      const recorder = new MediaRecorder(job.stream, {
+        mimeType: job.mime, videoBitsPerSecond: 2200000
+      })
+      job.recorder = recorder
+      recorder.ondataavailable = ({ data }) => {
+        if (job !== recording || !data.size) return
+        size += data.size
+        if (size > maxBytes) return release(job, 'recordError')
+        chunks.push(data)
+        if (size >= 18 * 1024 * 1024 && recorder.state === "recording") stopPart(job)
+      }
+      recorder.onerror = () => release(job, 'recordError')
+      recorder.onstop = () => {
+        if (job !== recording) return
+        clearTimeout(job.timer)
+        if (!size) return release(job, 'recordError')
+        const blob = new Blob(chunks, { type: recorder.mimeType })
+        job.uploads = job.uploads.then(() => upload(job, blob, start))
+          .catch(() => release(job, 'recordError'))
+        if (job.ending) job.uploads.then(() => release(job))
+        else nextPart(job)
+      }
+      recorder.start(1000)
+      job.timer = setTimeout(() => stopPart(job), 60000)
+    } catch { release(job, 'recordError') }
+  }
+
+  function startRecording() {
+    const ticket = pending
+    pending = null
+    if (!window.MediaRecorder?.isTypeSupported || !surface.captureStream) return send('unsupported')
+    const mime = [
+      'video/mp4;codecs=avc1.42E01E', 'video/mp4', 'video/webm;codecs=vp8', 'video/webm'
+    ].find(type => MediaRecorder.isTypeSupported(type))
+    if (!mime) return send('unsupported')
+    const job = recording = { ticket, mime, abort: new AbortController(), uploads: Promise.resolve() }
+    try {
+      job.stream = surface.tagName === 'VIDEO' ? surface.captureStream() : surface.captureStream(20)
+      for (const track of job.stream.getAudioTracks()) {
+        job.stream.removeTrack(track)
+        track.stop()
+      }
+      const track = job.stream.getVideoTracks()[0]
+      if (!track) return release(job, 'unsupported')
+      track.onended = () => { if (!job.ending) release(job, 'recordError') }
+      nextPart(job)
+    } catch { release(job, 'unsupported') }
+  }
+
+  function finish(ack) {
+    pending = null
+    if (!recording) {
+      if (ack) send('flushed')
+      return
+    }
+    if (ack) recording.ack = true
+    if (!recording.ending) {
+      recording.ending = true
+      stopPart(recording)
+    }
+  }
+
+  addEventListener('message', event => {
+    if (event.source !== parent || parent === window) return
+    const data = event.data
+    if (data?.type === 'flush') return finish(true)
+    if (closed || recording || pending || data?.type !== 'record') return
+    if (typeof data.ticket !== 'string' || data.ticket === 'ping' || !/^[A-Za-z0-9_-]{1,128}$/.test(data.ticket)) return
+    pending = data.ticket
+    if (surface) startRecording()
+  })
+
+  document.addEventListener('webglcontextlost', event => {
+    if (event.target === surface) fail()
+  }, true)
+  const frames = setInterval(checkFrames, 3000)
+  const heartbeat = setInterval(async () => {
+    if (ping) return
+    ping = new AbortController()
+    const timer = setTimeout(() => ping.abort(), 8000)
+    try {
+      const response = await fetch(location.href + '/ping', {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal: ping.signal
+      })
+      if (response.status === 403 || response.status === 410) fail()
+    } catch { /* Playback is monitored independently. */ }
+    finally { clearTimeout(timer); ping = null }
+  }, 15000)
+
+  function close() {
+    closed = true
+    clearInterval(frames)
+    clearInterval(heartbeat)
+    ping?.abort()
+    for (const reset of restore.splice(0)) reset()
+    try { player?.destroy() } catch {}
+    player = null
+    surface = null
+  }
+
+  function fail() {
+    if (closed) return
+    finish(false)
+    close()
+    send('error')
+  }
+
+  addEventListener('pagehide', () => {
+    if (recording) release(recording)
+    close()
+  })
+
+  script.referrerPolicy = 'no-referrer'
+  script.onerror = fail
+  script.onload = () => {
+    if (closed) return
+    try {
+      const { src, key } = JSON.parse(node.textContent)
+      node.remove()
+      player = new window.QhwwPlayer({
+        container: '#player', src, key, keyType: 0, autoplay: true, controls: false,
+        isLive: true, volume: 0, logLevel: 0, minDecoderBufferSize: 1,
+        waitingPcmDur: 50, waitingYuvNum: 1, delayTimeLimit: 1000
+      })
+      player.on({
+        playing() {
+          if (started || closed) return
+          started = true
+          send('playing')
+          checkFrames()
+        },
+        stop: fail, error: fail
+      })
+    } catch { fail() }
+  }
+  script.src = 'https://s4.ssl.qhres2.com/static/878ef34244c2b1d0.js'
+  document.head.append(script)
+})()
+</script>
+</body>
+</html>

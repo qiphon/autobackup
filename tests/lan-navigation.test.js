@@ -31,9 +31,9 @@ afterEach(() => {
 
 it("offers only available sections while discovery is off and tracks manual scrolling", async () => {
   await render(false);
-  expect(labels()).toEqual(["共享设置","局域网摄像头","接收文件","发送文件","传输记录"]);
+  expect(labels()).toEqual(["共享设置","接收文件","发送文件","传输记录"]);
   view.findAll("[data-lan-section]").forEach((el,i) => {
-    vi.spyOn(el.element,"getBoundingClientRect").mockReturnValue({top:[-320,-120,10,10,350][i]});
+    vi.spyOn(el.element,"getBoundingClientRect").mockReturnValue({top:[-320,10,10,350][i]});
   });
   window.dispatchEvent(new Event("scroll"));
   await vi.waitFor(() => expect(view.get("nav [aria-current]").text()).toBe("接收文件"));
@@ -132,102 +132,4 @@ it.each(["android", "ios"])("does not advertise unavailable desktop commands on 
   expect(panel.text()).not.toContain("开启跨屏");
   expect(panel.text()).not.toContain("仅共享键盘");
   expect(panel.text()).not.toContain("双向同步文字剪贴板");
-});
-
-it("waits for LAN status and restores only an explicitly selected TV camera destination", async () => {
-  const {enableTvNavigation, disableTvNavigation} = await import("../src/tvNavigation");
-  enableTvNavigation();
-  let finish;
-  const firstNetwork = new Promise(resolve => { finish = resolve; });
-  const address = "rtsp://192.168.1.21:554/main";
-  const saved = {streams:[{address,name:"前门"}],layout:"list",page:0,featured:[]};
-  invoke.mockReset().mockImplementation(async (cmd, args) => {
-    if (cmd === "lan_sharing_status") return firstNetwork;
-    if (cmd === "camera_memory" && args.action === "load") return saved;
-    if (cmd === "camera_open") return new Promise(() => {});
-    if (cmd === "lan_history") return [];
-    return null;
-  });
-  vi.stubGlobal("VideoDecoder", class {});
-  HTMLElement.prototype.scrollIntoView = vi.fn();
-  try {
-    view = mount(LanTransfer, {attachTo:document.body});
-    await flushPromises();
-    await jump("接收文件");
-    expect(invoke.mock.calls.some(([name]) => name === "camera_memory")).toBe(false);
-    await jump("局域网摄像头");
-    expect(invoke.mock.calls.some(([name]) => name === "camera_open")).toBe(false);
-    finish({enabled:true, devices:[], connections:[], address:"192.168.1.3:4433"});
-    await flushPromises();
-    expect(invoke).toHaveBeenCalledWith("camera_memory", {action:"load",localIp:"192.168.1.3"});
-    expect(invoke).toHaveBeenCalledWith("camera_open", {address, resume:true, localIp:"192.168.1.3", username:"",password:""});
-    await jump("局域网摄像头");
-    expect(invoke.mock.calls.filter(([name]) => name === "camera_open")).toHaveLength(1);
-  } finally {
-    delete HTMLElement.prototype.scrollIntoView;
-    vi.unstubAllGlobals();
-    disableTvNavigation();
-  }
-});
-
-it("cancels a pending camera restore when another LAN destination is selected", async () => {
-  await render(false);
-  let finish;
-  const delayed = new Promise(resolve => { finish = resolve; });
-  const previous = invoke.getMockImplementation();
-  invoke.mockClear().mockImplementation((cmd, args) => cmd === "camera_memory" ? delayed : previous(cmd, args));
-  vi.stubGlobal("VideoDecoder", class {});
-  HTMLElement.prototype.scrollIntoView = vi.fn();
-  try {
-    await jump("局域网摄像头");
-    expect(invoke).toHaveBeenCalledWith("camera_memory", {action:"load",localIp:"192.168.1.1"});
-    await jump("接收文件");
-    finish({streams:[{name:"前门", address:"rtsp://192.168.1.5/live"}],layout:"list",page:0,featured:[]});
-    await flushPromises();
-    expect(invoke.mock.calls.some(([name]) => name === "camera_open")).toBe(false);
-  } finally {
-    delete HTMLElement.prototype.scrollIntoView;
-    vi.unstubAllGlobals();
-  }
-});
-
-it("discards old camera replies when peer sharing is still bound to the previous Wi-Fi", async () => {
-  vi.useFakeTimers({toFake:["setInterval","clearInterval"]});
-  const state = await render(true,"android");
-  const previous = invoke.getMockImplementation();
-  const devices = [{name:"旧网络摄像头", address:"http://192.168.1.23/onvif/device_service"}];
-  let finish;
-  let attempts = 0;
-  invoke.mockClear().mockImplementation(async (cmd, args) => {
-    if (cmd !== "camera_discover") return previous(cmd, args);
-    attempts++;
-    if (attempts === 2) return new Promise(resolve => {finish=resolve;});
-    return attempts === 1 ? devices : [{name:"新网络摄像头",address:"http://192.168.2.6/onvif/device_service"}];
-  });
-  const panel = view.get('[data-lan-section="局域网摄像头"]');
-  panel.element.scrollIntoView = vi.fn();
-  const search = async () => {
-    await panel.findAll("button").find(button=>button.text().includes("搜索摄像头")).trigger("click");
-    await flushPromises();
-  };
-  await jump("局域网摄像头");
-  await search();
-  expect(panel.text()).toContain("旧网络摄像头");
-  await search();
-  state.network_changed = true;
-  state.interfaces = [{name:"wlan0",ip:"192.168.2.30"}];
-  await vi.advanceTimersByTimeAsync(1800);
-  await flushPromises();
-  finish(devices);
-  await flushPromises();
-  expect(panel.text()).not.toContain("旧网络摄像头");
-  await search();
-  expect(invoke).toHaveBeenCalledWith("camera_discover",{localIp:"192.168.2.30"});
-  expect(panel.text()).not.toContain("本次未响应");
-  expect(panel.text()).toContain("新网络摄像头");
-  state.network_changed = false;
-  state.address = "192.168.2.30:5700";
-  await vi.advanceTimersByTimeAsync(1800);
-  await flushPromises();
-  expect(panel.text()).toContain("新网络摄像头");
 });

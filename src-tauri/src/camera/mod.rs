@@ -6,6 +6,7 @@ mod fixture;
 pub(crate) mod memory;
 mod mp4;
 mod onvif;
+pub(crate) mod qihoo;
 pub(crate) mod recording;
 mod store;
 
