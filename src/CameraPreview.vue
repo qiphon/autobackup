@@ -2,9 +2,10 @@
 import { Maximize, RefreshCw, Square } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import CameraAccount from "./CameraAccount.vue";
-import type { Login } from "./cameraMemory";
+import { waitForPlaybackSave, type Login } from "./cameraMemory";
+import { cameraFailure, retrySeconds } from "./cameraRecovery";
 import TvFullscreen from "./TvFullscreen.vue";
-import { invoke } from "./diagnostics";
+import { invoke, record } from "./diagnostics";
 import { television } from "./tvNavigation";
 import { enterTvFullscreen, exitTvFullscreen } from "./tvMedia";
 
@@ -17,6 +18,14 @@ const emit = defineEmits<{ started: []; playing: [login: Login]; stop: []; promo
 const username = ref(props.username ?? "");
 const password = ref(props.password ?? "");
 const error = ref("");
+const delay = ref(0);
+let reconnect: ReturnType<typeof setTimeout> | undefined;
+let watchdog: ReturnType<typeof setTimeout> | undefined;
+let attempts = 0;
+let confirmed = false;
+let started = 0;
+let firstFrame: number | undefined;
+const stallMs = 15_000;
 const fullscreenError = ref("");
 const ready = ref(false);
 const canvas = ref<HTMLCanvasElement>();
@@ -45,9 +54,10 @@ const recordingNow = computed(() => decodedId.value && props.recording?.includes
 defineExpose({startOnTv, recordable});
 const tile = ref<HTMLButtonElement>();
 const promote = computed(() => props.layout === "featured" && !props.main);
-const action = computed(() => error.value ? "返回列表重试" : promote.value ? "设为主画面" : "全屏");
+const action = computed(() => delay.value ? "立即重连" : error.value ? "返回列表重试" : promote.value ? "设为主画面" : "全屏");
 function select() {
-  if (error.value) emit("manage");
+  if (delay.value) retry();
+  else if (error.value) emit("manage");
   else if (promote.value) emit("promote");
   else if (ready.value && canvas.value && tile.value) enterTvFullscreen(canvas.value, tile.value);
 }
@@ -61,6 +71,9 @@ function close(id: string) {
   void invoke("camera_stop", { id }).catch(() => {});
 }
 function release() {
+  clearTimeout(reconnect);
+  clearTimeout(watchdog);
+  delay.value = 0;
   expandOnFrame = undefined;
   if (tile.value) exitTvFullscreen(tile.value);
   ++revision;
@@ -71,16 +84,42 @@ function release() {
   ready.value = false;
   password.value = "";
 }
-function fail(message: string) {
+function fail(message: string, fault = cameraFailure(message)) {
+  const live = firstFrame !== undefined;
+  const elapsedMs = Math.round(performance.now() - (firstFrame ?? started));
+  // Brief flashes of video must not reset the backoff for a flapping camera.
+  if (live && elapsedMs >= 30_000) attempts = 0;
+  const again = fault.retry && !document.hidden && !username.value && !password.value &&
+    (props.resume || confirmed);
+  const expand = expandOnFrame;
   release();
   error.value = message;
+  if (again) {
+    expandOnFrame = expand;
+    delay.value = retrySeconds(++attempts);
+    reconnect = setTimeout(() => {
+      if (!document.hidden) void play();
+    }, delay.value * 1000);
+  }
+  record("camera_playback", again ? "retry" : "error", {
+    channel:props.channel, attempt:attempts, elapsedMs, reason:fault.reason,
+    step:live ? "cameraLive" : "cameraConnect",
+  });
 }
 
 async function play() {
+  clearTimeout(reconnect);
+  delay.value = 0;
   const request = ++revision;
+  started = performance.now();
+  firstFrame = undefined;
   error.value = fullscreenError.value = "";
   try {
-    const resume = props.resume && !username.value.trim() && !password.value;
+    const resume = (props.resume || confirmed) && !username.value.trim() && !password.value;
+    if (resume && confirmed) {
+      await waitForPlaybackSave();
+      if (request !== revision) return;
+    }
     let login: Login | undefined = resume ? undefined : {username: username.value.trim(), password: password.value};
     const opening = invoke<string>("camera_open", {
       address: props.address, ...(login ?? {username:"", password:"", resume:true, localIp:props.localIp || null}),
@@ -95,13 +134,33 @@ async function play() {
     const context = screen.getContext("2d");
     if (!context) return fail(decodeError);
 
+    // A WebView decoder can silently stop producing frames while RTSP is
+    // still delivering packets. Arm once per stream, not once per packet.
+    let lastOutput: number | undefined;
+    function checkOutput() {
+      if (request !== revision || lastOutput === undefined) return;
+      const remaining = stallMs - (performance.now() - lastOutput);
+      if (remaining > 0) watchdog = setTimeout(checkOutput, remaining);
+      else fail("画面解码超时，请检查摄像头或切换至 H.264 子码流。", {reason:"decode",retry:true});
+    }
+    function decoderFailed() {
+      if (request === revision) fail(decodeError, {reason:"decode",retry:confirmed});
+    }
     decoder = new VideoDecoder({
       output(frame) {
         try {
           // Keep the reference frames for instant page changes, but skip hidden canvas uploads.
           if (request !== revision) return;
           // camera_open only allocates a session. A decoded frame confirms the login.
-          decodedId.value ??= id;
+          lastOutput = performance.now();
+          if (firstFrame === undefined) {
+            firstFrame = lastOutput;
+            confirmed = true;
+            decodedId.value = id;
+            record("camera_playback", attempts ? "recovered" : "ok", {
+              channel:props.channel, attempt:attempts, step:"cameraFirst", elapsedMs:Math.round(firstFrame-started),
+            });
+          }
           if (login) {
             username.value = "";
             emit("playing", login);
@@ -112,11 +171,13 @@ async function play() {
           if (screen.height !== frame.displayHeight) screen.height = frame.displayHeight;
           context.drawImage(frame, 0, 0);
           ready.value = true;
+        } catch {
+          decoderFailed();
         } finally {
           frame.close();
         }
       },
-      error() { if (request === revision) fail(decodeError); },
+      error: decoderFailed,
     });
 
     let codec = "";
@@ -139,13 +200,19 @@ async function play() {
         }
       }
       if (!codec) continue;
+      if (lastOutput === undefined) {
+        lastOutput = performance.now();
+        watchdog = setTimeout(checkOutput, stallMs);
+      }
       const timestamp = Number(new DataView(bytes.buffer).getBigInt64(1, true));
       decoder.decode(new EncodedVideoChunk({
         timestamp, type: size ? "key" : "delta", data: bytes.subarray(9 + size),
       }));
     }
   } catch (reason) {
-    if (request === revision) fail(typeof reason === "string" ? reason : decodeError);
+    if (request !== revision) return;
+    if (typeof reason === "string") fail(reason);
+    else fail(decodeError, {reason:"decode",retry:confirmed});
   }
 }
 
@@ -167,7 +234,11 @@ onBeforeUnmount(release);
 <template>
   <section v-show="!offPage" data-camera :class="{ compact: layout }" :data-main="main ? '' : undefined" :aria-label="name + ' ' + host">
     <header v-if="!layout"><strong class="file-name" :title="name">{{ name }}</strong><small v-if="recordingNow" class="recording">录像中</small><small>{{ host }}</small></header>
-    <form v-if="error && !layout" autocomplete="off" @submit.prevent="retry">
+    <div v-if="delay && !layout" class="reconnecting">
+      <p role="status">{{ error }} {{ delay }} 秒后自动重连。</p>
+      <button type="button" class="retry" @click="retry"><RefreshCw :size="16" aria-hidden="true" />立即重连</button>
+    </div>
+    <form v-else-if="error && !layout" autocomplete="off" @submit.prevent="retry">
       <p role="alert" class="error">{{ error }}</p>
       <CameraAccount v-model:username="username" v-model:password="password" />
       <button type="submit" class="retry"><RefreshCw :size="16" aria-hidden="true" />重试</button>
@@ -178,7 +249,8 @@ onBeforeUnmount(release);
     </div>
     <button v-if="layout" ref="tile" type="button" class="tile" :aria-label="name + ' ' + host + ' ' + action" @click="select">
       <span v-if="recordingNow" class="recording">录像中</span>
-      <span v-if="error" class="failed">无法播放 · 返回列表重试</span>
+      <span v-if="delay" class="failed">{{ delay }} 秒后自动重连 · 立即重连</span>
+      <span v-else-if="error" class="failed">无法播放 · 返回列表重试</span>
       <span class="caption">
         <span v-if="main" class="badge">主画面</span>
         <span class="file-name">{{ channel }} · {{ name }}</span>
@@ -198,7 +270,7 @@ onBeforeUnmount(release);
 </template>
 
 <style scoped>
-section, form { display: grid; min-width: 0; gap: 10px; align-content: start; }
+section, form, .reconnecting { display: grid; min-width: 0; gap: 10px; align-content: start; }
 header, .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 header strong { flex: 1 1 7em; }
 .actions, .retry { justify-self: start; }

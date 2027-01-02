@@ -1,3 +1,4 @@
+import type { InjectionKey } from "vue";
 import { invoke } from "./diagnostics";
 
 export const pageSize = 9;
@@ -5,6 +6,12 @@ export type Camera = { name: string; address: string };
 export type Login = { username: string; password: string };
 export type CameraView = { layout: "list" | "nine" | "featured"; page: number; featured: string[] };
 export type Playback = CameraView & { streams: Camera[] };
+
+// The LAN component may be destroyed on tab changes. Keep the return
+// intent in this App instance only, never in web storage or a global.
+export const cameraTabKey: InjectionKey<{
+  watched?: { addresses: Set<string>; selection: string };
+}> = Symbol("cameraTab");
 
 export function listView(): CameraView {
   return { layout: "list", page: 0, featured: [] };
@@ -27,8 +34,11 @@ export function cameraView(view: CameraView, cameras: Camera[]): CameraView {
 // Serialize updates across unmount/remount. A fast return must see the last
 // layout change or stop, even if the platform key store was still busy.
 let pending = Promise.resolve();
-export async function loadPlayback(localIp: string | undefined) {
+export async function waitForPlaybackSave() {
   await pending;
+}
+export async function loadPlayback(localIp: string | undefined) {
+  await waitForPlaybackSave();
   return invoke<Playback | null>("camera_memory", {action:"load", localIp:localIp || null});
 }
 

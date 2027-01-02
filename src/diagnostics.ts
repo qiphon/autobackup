@@ -57,14 +57,15 @@ function resultError(command: string, step: Step | undefined, result: unknown): 
 export function invoke<T>(command: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
   const call = () => options !== undefined ? native<T>(command, args, options)
     : args === undefined ? native<T>(command) : native<T>(command, args);
-  if (!("__TAURI_INTERNALS__" in window) ||
+  // The player tracks each channel through decode and reconnect. A healthy
+  // tile must never mark a different camera's frame failure as recovered.
+  if (command === "camera_frame" || !("__TAURI_INTERNALS__" in window) ||
       !(owns(catalog.commands, command) || owns(catalog.monitors, command))) return call();
 
   const step = stepFor(command, args);
   const quiet = owns(catalog.monitors, command) || step === "status" || step === "list";
   const finish = quiet ? undefined : beginTrace(command, step);
   function failed(error: unknown) {
-    if (command === "camera_frame" && error === "播放已停止。") return;
     if (command === "screen_read" && error === "等待对方向本机投屏…") return;
     const reason = reasonFor(error);
     if (finish) finish(reason === "cancel" ? "cancel" : "error", step, reason);

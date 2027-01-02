@@ -18,6 +18,8 @@ static LABELS: LazyLock<Option<Value>> =
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Details {
+    channel: Option<u16>,
+    attempt: Option<u32>,
     trace: Option<u32>,
     elapsed_ms: Option<u32>,
     step: Option<String>,
@@ -148,6 +150,13 @@ fn format_entry(event: &str, state: &str, details: &Details) -> Option<String> {
         _ => "操作",
     };
     let mut parts = vec![format!("[{level}] {name}")];
+    if event == "camera_playback" {
+        let channel = details.channel.filter(|n| (1..=256).contains(n))?;
+        parts.push(format!("画面 {channel}"));
+        if let Some(attempt) = details.attempt.filter(|n| *n > 0) {
+            parts.push(format!("第 {attempt} 次重连"));
+        }
+    }
     if let Some(step) = &details.step {
         let group = if event == "browser_cleanup" {
             "browserCleanup"
@@ -609,6 +618,25 @@ mod tests {
         assert!(lines.contains("上传文件 · 失败"));
         assert!(lines.contains("刷新令牌 · 失败"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn camera_logs_identify_a_channel_without_retaining_endpoints() {
+        let mut details = Details {
+            channel: Some(2),
+            attempt: Some(3),
+            step: Some("cameraLive".into()),
+            reason: Some("rtspRead".into()),
+            elapsed_ms: Some(5010),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_entry("camera_playback", "retry", &details).unwrap(),
+            "[警告] 摄像头播放 · 画面 2 · 第 3 次重连 · 持续播放 · 等待重试 · RTSP 传输异常 · 5010 ms [camera_playback]"
+        );
+        details.channel = Some(257);
+        assert!(format_entry("camera_playback", "ok", &details).is_none());
+        assert!(serde_json::from_str::<Details>(r#"{"channel":"rtsp://camera"}"#).is_err());
     }
 
     #[test]

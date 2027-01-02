@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import LanPhoto from "./LanPhoto.vue";
 import { useSentPhotos } from "./lanPhoto";
 import LanCamera from "./LanCamera.vue";
+import { cameraTabKey } from "./cameraMemory";
 import { Cctv, Network, History, Globe, QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import InlineDetails from "./InlineDetails.vue";
@@ -18,7 +19,7 @@ import LanLibrary from "./LanLibrary.vue";
 import { copyLanText } from "./lanClipboard";
 import { invoke } from "./diagnostics";
 import { record } from "./operationLog";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Known = { name: string; ip: string };
 type Device = { name: string; ip: string; port: number };
@@ -51,24 +52,45 @@ function published(id: string, file: File) {
   void refresh().catch(() => {});
 }
 const name = ref("");
-const localIp = ref("");
+const cameraTab = inject(cameraTabKey, {});
+const localIp = ref(cameraTab.watched?.selection ?? "");
+const cameraPanel = ref<InstanceType<typeof FeaturePanel>>();
+const cameraVisible = computed(() => props.visible && !props.settingsOpen);
 const camera = ref<InstanceType<typeof LanCamera>>();
 let initialNetwork: Promise<void>;
 let destination = 0;
+function suspendCameras() {
+  // Copy only confirmed endpoints, never form inputs or a recording session.
+  const addresses = camera.value?.watched();
+  if (addresses?.size) cameraTab.watched = {addresses,selection:localIp.value};
+  destination++;
+  camera.value?.cancelRestore();
+}
+function resumeCameras() {
+  if (cameraVisible.value && cameraTab.watched) cameraPanel.value?.reveal();
+}
 function cancelCameraEntry() {
+  cameraTab.watched = undefined;
   destination++;
   camera.value?.cancelRestore();
 }
 // TV panels are always expanded. Only selecting this destination or entering
 // its controls should start the wall, never an unrelated LAN transfer.
 async function enterCamera(signal?: AbortSignal) {
-  const entry = destination;
+  const entry = ++destination;
   // A TV may resume before the next poll notices that DHCP changed the
   // address bound to an existing sharing session.
   if (signal && snapshot.value?.enabled) await pollStatus();
   else await initialNetwork;
   await nextTick();
-  if (entry === destination && !signal?.aborted) await camera.value?.activate(signal);
+  if (entry !== destination || signal?.aborted) return;
+  const previous = signal ? undefined : cameraTab.watched;
+  try {
+    if (previous && (snapshot.value?.network_changed || previous.selection !== localIp.value)) return;
+    await camera.value?.activate(signal, previous?.addresses);
+  } finally {
+    if (entry === destination) cameraTab.watched = undefined;
+  }
 }
 defineExpose({ enterCamera });
 const device = ref<Device | null>(null);
@@ -396,9 +418,14 @@ async function copyReceived() {
 }
 
 watch(() => props.visible, visible => {
-  if (visible && !busy.value) void refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
+  if (visible && !busy.value) initialNetwork = refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
   if (!visible) qrVisible.value = false;
 });
+watch(cameraVisible, visible => visible ? resumeCameras() : suspendCameras());
+watch(() => cameraPanel.value?.expanded, expanded => {
+  if (expanded === false) cancelCameraEntry();
+});
+onBeforeUnmount(suspendCameras);
 let stopChat: Promise<() => void> | undefined;
 let polling: Promise<void> | undefined;
 function pollStatus() {
@@ -413,6 +440,7 @@ onMounted(() => {
     stopChat = listen("lan-chat-changed", pollStatus).catch(() => () => {});
   document.addEventListener("reveal-panel", cancelCameraEntry, true);
   initialNetwork = refresh().catch(() => { problem.value = "暂时无法读取共享设置。"; });
+  resumeCameras();
   timer = setInterval(() => {
     // A trusted desktop may reconnect after startup while the app is
     // minimized. Reconcile both new sessions and revoked grants in that case.
@@ -455,9 +483,9 @@ onUnmounted(() => {
       </form>
     </FeaturePanel>
 
-    <FeaturePanel name="lan-camera" data-lan-section="局域网摄像头" label="局域网摄像头" :icon="Cctv"
+    <FeaturePanel ref="cameraPanel" name="lan-camera" data-lan-section="局域网摄像头" label="局域网摄像头" :icon="Cctv"
       hint="搜索 ONVIF 设备或播放 RTSP 视频流" collapsed v-slot="{ expanded }" @activate="enterCamera">
-      <LanCamera v-if="expanded && visible && !settingsOpen" ref="camera" passive :android="android"
+      <LanCamera v-if="expanded && cameraVisible" ref="camera" passive :android="android"
         :local-ip="snapshot?.network_changed ? undefined : snapshot?.address?.split(':')[0] || localIp"
         :default-ip="snapshot?.interfaces?.[0]?.ip" />
     </FeaturePanel>

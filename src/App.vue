@@ -15,6 +15,7 @@ import { readTvSettings, type TvSettings } from "./tvSettings";
 import WindowsAdmin from "./WindowsAdmin.vue";
 import Drive from "./Drive.vue";
 import { cameraCloudKey, clearCameraFolder } from "./cameraCloud";
+import { cameraTabKey } from "./cameraMemory";
 import { clearDriveFavorites } from "./driveFavorites";
 import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
@@ -291,6 +292,7 @@ const folderStorageKey = "autobackup.baidu-app-folder";
 const backupFolder = ref(localStorage.getItem(folderStorageKey) ?? "AutoBackup");
 const savedBackupFolder = ref(backupFolder.value);
 const replayFolder = ref<string>();
+provide(cameraTabKey, {});
 provide(cameraCloudKey, {
   connected: computed(() => status.value === "connected"),
   backupFolder: savedBackupFolder,

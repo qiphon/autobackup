@@ -66,8 +66,10 @@ function changeView(next: CameraView) {
   view.value = cameraView(next, streams.value);
   if (remembered.size) persist();
 }
-async function activate(launch?: AbortSignal) {
-  if (document.hidden || searching.value || launch?.aborted) return;
+async function activate(launch?: AbortSignal, returning?: Set<string>) {
+  // The user may already be editing a camera while the returning LAN tab
+  // waits for the current interface. Never replace that new interaction.
+  if (document.hidden || searching.value || launch?.aborted || (returning && entered)) return;
   if (loading) {
     // The foreground visibility callback can race an authenticated wake request.
     if (!launch) return;
@@ -84,12 +86,15 @@ async function activate(launch?: AbortSignal) {
     const saved = await loadPlayback(props.localIp);
     if (request !== revision || document.hidden || launch?.aborted) return;
     memoryError.value = "";
-    if (!saved?.streams?.length) {
+    // A slow or failed vault update must not revive a previously stopped
+    // channel or a different group when returning from another tab.
+    const restored = returning ? saved?.streams.filter(item => returning.has(item.address)) : saved?.streams;
+    if (!saved || !restored?.length) {
       if (launch) error.value = "当前网络没有可恢复的摄像头，请先选择摄像头并播放。";
       return;
     }
-    view.value = cameraView(saved, saved.streams);
-    play(saved.streams, true, launch);
+    view.value = cameraView(saved, restored);
+    play(restored, true, launch);
   } catch {
     if (request === revision) memoryError.value = "无法读取上次播放，可手动连接摄像头。";
   } finally {
@@ -102,7 +107,7 @@ async function activate(launch?: AbortSignal) {
     }
   }
 }
-defineExpose({ activate, cancelRestore });
+defineExpose({ activate, cancelRestore, watched: () => new Set(remembered) });
 function manual() {
   entered = true;
   cancelRestore();

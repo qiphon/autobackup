@@ -411,7 +411,14 @@ impl Recorder {
         Ok(batch.status())
     }
 
-    pub(super) fn capture(&self, id: &str, frame: VideoFrame, params: &VideoParameters, pts: i64) {
+    pub(super) fn capture(
+        &self,
+        id: &str,
+        frame: VideoFrame,
+        params: &VideoParameters,
+        pts: i64,
+        interrupted: bool,
+    ) {
         let Some(batch) = self.current() else { return };
         let mut p = batch.progress.lock().unwrap();
         let Some(tx) = p.active.get(id) else { return };
@@ -427,7 +434,7 @@ impl Recorder {
         } else {
             None
         };
-        let discontinuity = frame.loss() > 0 || (frame.has_new_parameters() && entry.is_none());
+        let discontinuity = interrupted || (frame.has_new_parameters() && entry.is_none());
         let bytes = frame.data().len() + entry.as_ref().map_or(0, Vec::len);
         if let Ok(permit) = batch.memory.clone().try_acquire_many_owned(bytes as u32)
             && tx

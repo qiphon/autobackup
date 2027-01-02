@@ -1,10 +1,10 @@
 import { invoke } from "./diagnostics";
 
-export async function copyLanText(text: string) {
+export async function copyLanText(text: string, call = invoke) {
   if ("__TAURI_INTERNALS__" in window &&
       (document.documentElement.classList.contains("tv") || /Android/i.test(navigator.userAgent))) {
     try {
-      await invoke("copy_lan_text", { text });
+      await call("copy_lan_text", { text });
       return;
     } catch { /* Some TV firmware disables the native clipboard. */ }
   }

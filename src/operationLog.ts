@@ -3,7 +3,7 @@ import catalog from "./diagnosticEvents.json";
 
 export type Step = keyof typeof catalog.steps;
 export type Reason = keyof typeof catalog.reasons;
-type Details = { trace?: number; elapsedMs?: number; step?: Step; reason?: Reason; line?: number; column?: number };
+type Details = { channel?: number; attempt?: number; trace?: number; elapsedMs?: number; step?: Step; reason?: Reason; line?: number; column?: number };
 export const owns = (group: object, key: string) => Object.prototype.hasOwnProperty.call(group, key);
 
 // Match known error classes locally. Never forward the original exception,
@@ -53,7 +53,7 @@ export function record(event: string, state = "ok", details?: Details) {
     const data: Details = {};
     if (details?.step && owns(catalog.steps, details.step)) data.step = details.step;
     if (details?.reason && owns(catalog.reasons, details.reason)) data.reason = details.reason;
-    for (const key of ["trace", "elapsedMs", "line", "column"] as const) {
+    for (const key of ["trace", "elapsedMs", "line", "column", "channel", "attempt"] as const) {
       const n = details?.[key];
       if (typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 0xffffffff) data[key] = n;
     }

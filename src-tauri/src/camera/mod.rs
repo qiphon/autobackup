@@ -11,7 +11,10 @@ mod store;
 
 use futures_util::StreamExt;
 use retina::{
-    client::{Credentials, Demuxed, Session, SessionOptions, SetupOptions, TeardownPolicy},
+    client::{
+        Credentials, Demuxed, InitialSequenceNumberPolicy, PlayOptions, ReceiverReportPolicy,
+        Session, SessionOptions, SetupOptions, TeardownPolicy, Transport,
+    },
     codec::{CodecItem, FrameFormat, ParametersRef, VideoParametersCodec},
 };
 use roxmltree::{Document, ParsingOptions};
@@ -24,17 +27,20 @@ use std::{
 use tauri::{Manager, State, WebviewWindow, ipc::Response};
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use url::Url;
 use uuid::Uuid;
 
 const ADDRESS: &str = "请输入内网 IPv4 地址的 ONVIF 或 RTSP 链接，账号密码请分开填写。";
 const OFFLINE: &str = "视频流已断开，请检查摄像头和网络后重试。";
+const TRANSPORT: &str = "视频流传输异常，请检查摄像头和网络后重试。";
 const STOPPED: &str = "播放已停止。";
 // Match the maximum number of replies processed in one discovery pass.
 const MAX_PREVIEWS: usize = 256;
 const READER_TIMEOUT: Duration = Duration::from_secs(4);
+const PREVIEW_GRACE: Duration = Duration::from_millis(100);
+const PREVIEW_STALL_LIMIT: Duration = Duration::from_secs(15);
 
 fn main_only(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
@@ -90,16 +96,45 @@ fn endpoint(value: &str, expected: Option<Ipv4Addr>) -> Result<(Url, Ipv4Addr), 
     Ok((url, ip))
 }
 
+// Retina errors can include response headers, packet data and the RTSP URL.
+// Only expose this fixed vocabulary to the UI and its diagnostic events.
+fn rtsp_error(error: retina::Error, fallback: &'static str) -> &'static str {
+    match error.status_code() {
+        Some(401 | 403) => "摄像头拒绝访问，请核对 RTSP 账号和密码。",
+        Some(404 | 410) => "摄像头视频流地址无效，请检查 RTSP 路径。",
+        Some(453 | 503) => "RTSP 会话资源不足，请稍后重试。",
+        Some(454 | 455) => "RTSP 会话已失效，请重新连接。",
+        Some(461) => "摄像头不支持 RTSP over TCP，请检查设备传输设置。",
+        _ => fallback,
+    }
+}
+
 async fn connect(url: Url, creds: Option<Credentials>) -> Result<Demuxed, String> {
-    let options = SessionOptions::default()
-        // End interleaved media by closing the socket. Do not reconnect to
-        // a server-provided Content-Base URL for background teardown.
-        .teardown(TeardownPolicy::Never)
-        .creds(creds)
-        .max_message_size(512 * 1024);
-    let mut session = Session::describe(url, options)
+    let describe = |teardown| {
+        let options = SessionOptions::default()
+            .teardown(teardown)
+            .receiver_reports(ReceiverReportPolicy::Always)
+            .creds(creds.clone())
+            .max_message_size(512 * 1024);
+        Session::describe(url.clone(), options)
+    };
+    let describe_error = |e| rtsp_error(e, "无法打开 RTSP，请检查视频流地址和网络。");
+    let mut session = describe(TeardownPolicy::Auto)
         .await
-        .map_err(|_| "无法打开 RTSP，请检查视频流地址、账号和密码。")?;
+        .map_err(describe_error)?;
+    // In Retina 0.4.23, TCP Auto sends TEARDOWN only on the original
+    // connection, *except* for old live555. In that case it may reconnect
+    // to an untrusted Content-Base. Discard the uninitialized descriptor
+    // before SETUP and describe the original URL with teardown disabled.
+    if session
+        .tool()
+        .is_some_and(|tool| tool.has_live555_tcp_bug())
+    {
+        drop(session);
+        session = describe(TeardownPolicy::Never)
+            .await
+            .map_err(describe_error)?;
+    }
     let index = session
         .streams()
         .iter()
@@ -110,16 +145,20 @@ async fn connect(url: Url, creds: Option<Credentials>) -> Result<Demuxed, String
     session
         .setup(
             index,
-            SetupOptions::default().frame_format(FrameFormat::MP4),
+            SetupOptions::default()
+                .transport(Transport::Tcp(Default::default()))
+                .frame_format(FrameFormat::MP4),
         )
         .await
-        .map_err(|_| "无法建立 RTSP 播放会话，请确认摄像头支持 TCP 传输。")?;
+        .map_err(|e| rtsp_error(e, "无法建立 RTSP 播放会话，请确认摄像头支持 TCP 传输。"))?;
     session
-        .play(Default::default())
+        // Some cameras reuse the last session's sequence in RTP-Info.
+        // Start from the packets actually received on this TCP connection.
+        .play(PlayOptions::default().initial_seq(InitialSequenceNumberPolicy::Ignore))
         .await
-        .map_err(|_| OFFLINE)?
+        .map_err(|e| rtsp_error(e, "无法启动 RTSP 播放，请稍后重试。"))?
         .demuxed()
-        .map_err(|_| OFFLINE.into())
+        .map_err(|_| "没有可播放的视频轨道，请尝试 H.264 子码流。".into())
 }
 
 fn append_nals(packet: &mut Vec<u8>, mut data: &[u8]) -> Result<(), String> {
@@ -141,12 +180,36 @@ async fn next_frame(
     recorder: &recording::Recorder,
     id: &str,
 ) -> Result<Vec<u8>, String> {
+    let mut interrupted = false;
+    let mut bad_packets = 0;
     while let Some(item) = stream.next().await {
-        let CodecItem::VideoFrame(frame) = item.map_err(|_| OFFLINE)? else {
-            continue;
+        let frame = match item {
+            Ok(CodecItem::VideoFrame(frame)) => frame,
+            Ok(_) => continue,
+            Err(error) => {
+                // Retina only exposes a typed status for RTSP responses. These
+                // specific validation errors consume a packet before it reaches
+                // the depacketizer. Never continue after a socket or codec error.
+                let description = error.to_string();
+                if bad_packets >= 8
+                    || ![
+                        "Out-of-order packet or large loss;",
+                        "corrupt RTP header while expecting seq=",
+                        "wrong ssrc after ",
+                    ]
+                    .iter()
+                    .any(|p| description.starts_with(p))
+                {
+                    return Err(rtsp_error(error, TRANSPORT).into());
+                }
+                bad_packets += 1;
+                interrupted = true;
+                continue;
+            }
         };
         let key = frame.is_random_access_point();
-        if first && !key {
+        interrupted |= frame.loss() > 0;
+        if (first || interrupted) && !key {
             continue;
         }
         let params = match stream.streams()[frame.stream_id()].parameters() {
@@ -183,7 +246,7 @@ async fn next_frame(
             }
         }
         append_nals(&mut packet, frame.data())?;
-        recorder.capture(id, frame, params, micros);
+        recorder.capture(id, frame, params, micros, interrupted);
         return Ok(packet);
     }
     Err(OFFLINE.into())
@@ -210,6 +273,7 @@ async fn play(
     .await
     .map_err(|_| "连接摄像头超时，请检查地址和网络。")??;
     let mut first = true;
+    let mut stalled: Option<Instant> = None;
     loop {
         let packet = timeout(
             Duration::from_secs(12),
@@ -218,13 +282,24 @@ async fn play(
         .await
         .map_err(|_| "等待画面超时，请检查摄像头的视频流配置。")??;
         first = false;
-        // A suspended/reloaded webview cannot accumulate unbounded frames
-        // or leave the camera connected indefinitely.
-        if !matches!(
-            timeout(READER_TIMEOUT, tx.send(Ok(packet))).await,
-            Ok(Ok(()))
-        ) {
-            return Ok(());
+        // A slow WebView must not block RTSP keepalives, receiver reports
+        // or recording. Only discard preview frames, then resume at a key.
+        if let Some(since) = stalled {
+            if since.elapsed() >= PREVIEW_STALL_LIMIT {
+                if tx.capacity() == 0 {
+                    // An abandoned page must not keep the camera alive indefinitely.
+                    return Ok(());
+                }
+                return Err("等待画面超时，请缩短摄像头关键帧间隔。".into());
+            }
+            if tx.capacity() == 0 || packet[0] == 0 {
+                continue;
+            }
+        }
+        match timeout(PREVIEW_GRACE, tx.send(Ok(packet))).await {
+            Ok(Ok(())) => stalled = None,
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => stalled = Some(Instant::now()),
         }
     }
 }
