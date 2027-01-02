@@ -188,8 +188,21 @@ final class PermissionsPlugin: Plugin {
 
     private struct CameraKeyArgs: Decodable { let clear: Bool }
     private let cameraService = ".camera-playback-key-v1"
+    private let camera360Service = ".camera360-session-key-v1"
 
     @objc func cameraKey(_ invoke: Invoke) {
+        readCameraKey(invoke, service: cameraService)
+    }
+
+    @objc func camera360Key(_ invoke: Invoke) {
+        readCameraKey(invoke, service: camera360Service)
+    }
+
+    private func readCameraKey(_ invoke: Invoke, service: String) {
+        guard !invoke.isContextual else {
+            invoke.reject("无法访问摄像头密钥")
+            return
+        }
         do {
             let args = try invoke.parseArgs(CameraKeyArgs.self)
             let files = FileManager.default
@@ -201,14 +214,12 @@ final class PermissionsPlugin: Plugin {
             attributes.isExcludedFromBackup = true
             try directory.setResourceValues(attributes)
             if args.clear {
-                let status = SecItemDelete(keychainQuery(cameraService) as CFDictionary)
-                guard status == errSecSuccess || status == errSecItemNotFound else {
-                    invoke.reject("无法清除摄像头密钥")
-                    return
-                }
-                invoke.resolve(["directory": directory.path])
+                let status = SecItemDelete(keychainQuery(service) as CFDictionary)
+                // Let Rust delete the ciphertext even if Keychain is locked.
+                invoke.resolve(["directory": directory.path,
+                                "clearFailed": status != errSecSuccess && status != errSecItemNotFound])
             } else {
-                readCredential(invoke, service: cameraService, directory: directory.path)
+                readCredential(invoke, service: service, directory: directory.path)
             }
         } catch {
             invoke.reject("无法访问摄像头密钥")
@@ -216,7 +227,13 @@ final class PermissionsPlugin: Plugin {
     }
 
     @objc func writeCameraKey(_ invoke: Invoke) {
+        guard !invoke.isContextual else { invoke.reject("无法保存摄像头密钥"); return }
         writeCredential(invoke, service: cameraService)
+    }
+
+    @objc func writeCamera360Key(_ invoke: Invoke) {
+        guard !invoke.isContextual else { invoke.reject("无法保存摄像头密钥"); return }
+        writeCredential(invoke, service: camera360Service)
     }
 
     private func readCredential(_ invoke: Invoke, service: String, directory: String? = nil) {

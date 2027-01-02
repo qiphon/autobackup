@@ -210,3 +210,80 @@ it("单路不支持录制只停止该路录像，保留直播",async()=>{
   expect(frames()[0]).toBe(item);
   expect(calls("camera360_stop")).toHaveLength(0);
 });
+
+it("冷启动仅调用原生状态恢复，验证完成前不闪现登录入口，也不自动打开摄像头", async()=>{
+  let finish;
+  account=new Promise(resolve=>{finish=resolve;});
+  const write=vi.spyOn(Storage.prototype,"setItem");
+  await open();
+  expect(view.get('[role="status"]').text()).toContain("恢复 360 登录");
+  expect(view.text()).not.toContain("登录 360 账号");
+  finish({connected:true,remembered:true,devices,authorized:false});
+  await flushPromises();
+  expect(view.text()).toContain("已在本机加密保存");
+  expect(view.text()).toContain("D816");
+  expect(calls("camera360_account")).toEqual([{action:"status"}]);
+  expect(calls("camera360_open")).toHaveLength(0);
+  expect(write).not.toHaveBeenCalled();
+  await click("退出登录");
+  view.unmount();
+  await open();
+  expect(view.text()).toContain("登录 360 账号");
+  expect(view.text()).not.toContain("已在本机加密保存");
+  expect(view.text()).not.toContain("登录只在本次应用运行期间有效");
+});
+
+it("恢复时临时断网可以重试、重新登录或退出，恢复后保持键盘焦点",async()=>{
+  account={connected:false,restorePending:true,sessionNotice:"网络暂不可用，请重试。",devices:[]};
+  await open();
+  expect(view.text()).toContain(account.sessionNotice);
+  expect(view.text()).toContain("重新登录");
+  expect(view.text()).toContain("退出登录");
+  const retry=view.findAll("button").find(b=>b.text().includes("重试恢复"));
+  retry.element.focus();
+  account={connected:true,remembered:true,devices};
+  await click("重试恢复");
+  expect(calls("camera360_account")).toEqual([{action:"status"},{action:"status"}]);
+  expect(view.text()).toContain("D816");
+  expect(document.activeElement).toBe(view.findAll("button").find(b=>b.text().includes("刷新设备")).element);
+  expect(view.text()).not.toContain("网络暂不可用");
+});
+
+it("退出时清除失败只能重试清除，避免触发旧登录恢复",async()=>{
+  await open();
+  const blocked={connected:false,restorePending:true,clearPending:true,sessionNotice:"本机登录信息未清除，请重试。",devices:[]};
+  invoke.mockResolvedValueOnce(blocked);
+  await click("退出登录");
+  expect(view.text()).toContain(blocked.sessionNotice);
+  expect(view.text()).not.toContain("重试恢复");
+  expect(view.text()).not.toContain("D816");
+  await click("重试清除");
+  expect(calls("camera360_account").map(a=>a.action)).toEqual(["status","logout","logout"]);
+  expect(view.text()).toContain("登录 360 账号");
+});
+
+it("账号过期后提示重新登录，清除上个账号的选择和云台输入",async()=>{
+  await open();
+  await click("配置云台");
+  await view.get("form input[type=password]").setValue("fixture");
+  tab.cloudSelection=["qh-a"];
+  account={connected:false,devices:[],sessionNotice:"360 登录已过期，请重新登录。"};
+  await click("刷新设备");
+  expect(view.text()).toContain(account.sessionNotice);
+  expect(tab.cloudSelection).toEqual([]);
+  expect(view.find("form").exists()).toBe(false);
+  expect(view.text()).not.toContain("重试恢复");
+  await click("登录 360 账号");
+  await click("配置云台");
+  expect(view.get("form input[type=password]").element.value).toBe("");
+  expect(calls("camera360_open")).toHaveLength(0);
+});
+
+it("本机安全存储不可用仍能在本次运行使用，显示原生提示",async()=>{
+  account={connected:true,remembered:false,sessionNotice:"本机无法安全保存登录，仅本次运行有效。",devices};
+  await open();
+  expect(view.text()).toContain(account.sessionNotice);
+  expect(view.text()).not.toContain("已在本机加密保存");
+  await click("前门");
+  expect(frames()).toHaveLength(1);
+});

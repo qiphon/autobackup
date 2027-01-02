@@ -103,3 +103,17 @@ it("分别标识等待首帧超时、重连恢复、直播中断以及已播放�
     ["retry","cameraLive","sdkDecode",3],
   ]);
 });
+
+it("360 明确要求重新登录后停止自动重连，保留手动操作", async () => {
+  const original=invoke.getMockImplementation();
+  invoke.mockImplementation(async (cmd,args)=>{
+    if (cmd==="camera360_open") throw "360 登录已过期，请重新登录。";
+    return original(cmd,args);
+  });
+  await message("error","sdkSocket");
+  await vi.advanceTimersByTimeAsync(60000);
+  expect(playback().map(({state,details})=>[state,details.reason])).toEqual([["retry","sdkSocket"],["error","auth"]]);
+  expect(view.text()).toContain("请重新登录");
+  expect(view.text()).not.toContain("秒后重连");
+  expect(view.text()).toContain("立即重连");
+});

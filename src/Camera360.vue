@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Grid2x2, Move, LogIn, LogOut, RefreshCw, Square } from "@lucide/vue";
-import { computed, inject, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, inject, nextTick, onBeforeMount, onBeforeUnmount, onMounted, ref } from "vue";
 import Camera360Tile from "./Camera360Tile.vue";
 import CameraRecorder from "./CameraRecorder.vue";
 import { cameraTabKey, pageSize } from "./cameraMemory";
@@ -8,9 +8,14 @@ import { recordingLabels } from "./cameraCloud";
 import { invoke } from "./diagnostics";
 
 type Device = { id: string; name: string; model: string; offline: boolean; ptz: boolean };
-type Account = { connected: boolean; authorized: boolean; devices: Device[]; controlNotice: string };
+type Account = {
+  connected: boolean; authorized: boolean; devices: Device[]; controlNotice: string;
+  remembered?: boolean; restorePending?: boolean; clearPending?: boolean; sessionNotice?: string;
+};
 const tab = inject(cameraTabKey, {});
 const account = ref<Account>();
+const panel = ref<HTMLElement>();
+const canRetry = computed(() => !account.value || account.value.restorePending);
 const busy = ref("");
 const error = ref("");
 const editing = ref(false);
@@ -54,6 +59,7 @@ async function stopAll() {
 }
 async function update(action: "status" | "login" | "refresh" | "logout" | "authorize" | "revoke") {
   if (busy.value) return;
+  const restoreFocus = panel.value?.contains(document.activeElement);
   busy.value = action;
   error.value = "";
   try {
@@ -63,12 +69,17 @@ async function update(action: "status" | "login" | "refresh" | "logout" | "autho
     const result = await invoke<Account>("camera360_account", args);
     if (gone) return;
     account.value = result;
-    if (action === "status" && result?.connected)
+    if (!result?.connected) choose([]);
+    else if (action === "status")
       choose((tab.cloudSelection ?? []).filter(id => devices.value.some(d => d.id === id)));
   } catch (e) {
     if (!gone) error.value = typeof e === "string" ? e : "360 账号操作失败，请稍后再试。";
   } finally {
     busy.value = "";
+    if (restoreFocus) void nextTick(() => {
+      if (!gone && document.activeElement === document.body)
+        panel.value?.querySelector<HTMLButtonElement>("button:enabled")?.focus();
+    });
   }
 }
 function finish() {
@@ -79,10 +90,8 @@ async function visibility() {
   if (document.hidden) await finish();
   visible.value = !document.hidden;
 }
-onMounted(() => {
-  document.addEventListener("visibilitychange",visibility);
-  void update("status");
-});
+onBeforeMount(() => { void update("status"); });
+onMounted(() => { document.addEventListener("visibilitychange",visibility); });
 onBeforeUnmount(() => {
   gone = true;
   document.removeEventListener("visibilitychange",visibility);
@@ -90,15 +99,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="cloud-camera" aria-label="360 摄像机">
-    <template v-if="!account?.connected">
-      <p>登录绑定摄像机的 360 账号，查看 D816 等支持网页直播的设备，无需局域网搜索。</p>
+  <section ref="panel" class="cloud-camera" aria-label="360 摄像机">
+    <p v-if="!busy && account?.sessionNotice" class="notice" role="alert">{{ account.sessionNotice }}</p>
+    <p v-if="busy === 'status'" role="status">正在恢复 360 登录并验证设备…</p>
+    <div v-else-if="account?.clearPending" class="actions">
+      <button type="button" :disabled="!!busy" @click="update('logout')">
+        <LogOut :size="17" aria-hidden="true" />重试清除
+      </button>
+    </div>
+    <template v-else-if="!account?.connected">
+      <p v-if="!canRetry">登录绑定摄像机的 360 账号，查看 D816 等支持网页直播的设备，无需局域网搜索。</p>
       <div class="actions">
-        <button type="button" class="primary" :disabled="!!busy" @click="update('login')">
-          <LogIn :size="17" aria-hidden="true" />登录 360 账号
+        <button v-if="canRetry" type="button" class="primary" :disabled="!!busy" @click="update('status')">
+          <RefreshCw :size="17" aria-hidden="true" />重试恢复
         </button>
-        <small>请在 360 官方页面完成验证。登录只在本次应用运行期间有效。</small>
+        <button type="button" :class="{primary:!canRetry}" :disabled="!!busy" @click="update('login')">
+          <LogIn :size="17" aria-hidden="true" />{{ canRetry ? "重新登录" : "登录 360 账号" }}
+        </button>
+        <button v-if="canRetry" type="button" :disabled="!!busy" @click="update('logout')">
+          <LogOut :size="17" aria-hidden="true" />退出登录
+        </button>
       </div>
+      <small>请在 360 官方页面完成验证。登录状态会加密保存在本机，退出登录后清除。</small>
     </template>
     <template v-else>
       <div class="actions">
@@ -116,6 +138,8 @@ onBeforeUnmount(() => {
           <LogOut :size="16" aria-hidden="true" />退出登录
         </button>
       </div>
+      <small v-if="account.remembered">登录状态已在本机加密保存，退出登录后清除。</small>
+      <small v-else-if="!account.sessionNotice">登录仅在本次运行期间有效。</small>
       <form v-if="editing" autocomplete="off" @submit.prevent="update('authorize')">
         <small>云台步进需要 360 IoT 应用的设备列表和 PTZActionControlV2 权限。仅填写自己的应用授权，退出登录或关闭应用后清除。直播和录像无需配置。</small>
         <label>App Key<input type="text" v-model="appKey" autocomplete="off" autocapitalize="off" spellcheck="false" required /></label>
@@ -147,7 +171,9 @@ onBeforeUnmount(() => {
         <small>{{ playing.length }} / {{ pageSize }} 路 · 点设备切换播放，点画面全屏</small>
       </div>
     </template>
-    <p v-if="busy" role="status">{{ busy === "login" ? "正在等待 360 登录和设备验证…" : "正在更新 360 设备…" }}</p>
+    <p v-if="busy && busy !== 'status'" role="status">
+      {{ busy === "login" ? "正在等待 360 登录和设备验证…" : busy === "logout" ? "正在清除本机登录信息…" : "正在更新 360 设备…" }}
+    </p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <div v-if="visible && playing.length" class="wall" :class="{many:playing.length > 4, single:playing.length === 1}">
       <Camera360Tile v-for="(d,i) in playing" ref="tiles" :channel="i + 1" :key="d.id" :device="d.id" :name="d.name" :ptz="d.ptz"

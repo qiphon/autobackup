@@ -7,13 +7,14 @@ use std::{collections::HashSet, time::Duration};
 use url::Url;
 use uuid::Uuid;
 
+const SESSION_LIMIT: usize = 16 * 1024;
 const LIST: &str = "https://my.jia.360.cn/web/myList";
 const NETWORK: &str = "无法连接 360 摄像机服务，请检查网络。";
 const LOGIN: &str = "无法获取 360 设备列表，请在官网完成验证后重新登录。";
 const PLAY: &str = "360 未提供可用的网页直播，请检查设备在线状态、固件和播放权限。";
 
 pub(super) fn session(input: &str) -> Result<String, String> {
-    if input.len() > 16384 || input.chars().any(char::is_control) {
+    if input.len() > SESSION_LIMIT || input.chars().any(char::is_control) {
         return Err(LOGIN.into());
     }
     let mut fields = std::collections::BTreeMap::new();
@@ -32,11 +33,16 @@ pub(super) fn session(input: &str) -> Result<String, String> {
     if let Some(&sid) = fields.get("jia_web_sid") {
         fields.entry("sid").or_insert(sid);
     }
-    Ok(fields
+    let normalized = fields
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
-        .join("; "))
+        .join("; ");
+    // Adding the sid alias must never produce an unreadable saved login.
+    if normalized.len() > SESSION_LIMIT {
+        return Err(LOGIN.into());
+    }
+    Ok(normalized)
 }
 
 fn client() -> Result<Client, String> {
@@ -49,26 +55,72 @@ fn client() -> Result<Client, String> {
         .map_err(|_| NETWORK.into())
 }
 
-async fn send(request: RequestBuilder, cookie: &str, error: &str) -> Result<String, String> {
-    let mut auth = header::HeaderValue::from_str(cookie).map_err(|_| LOGIN)?;
+/// An unparsable page (maintenance, rate limiting, or a site change) is
+/// not proof of logout. Only an explicit challenge invalidates the vault.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ListError {
+    Expired,
+    Network,
+    Invalid,
+}
+
+impl ListError {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Expired => "360 登录已过期，请重新登录。",
+            Self::Network => NETWORK,
+            Self::Invalid => LOGIN,
+        }
+    }
+}
+
+fn response_status(status: reqwest::StatusCode, location: Option<&str>) -> Result<(), ListError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || (status.is_redirection()
+            && location.is_some_and(|target| {
+                Url::parse(LIST)
+                    .and_then(|base| base.join(target))
+                    .is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.port().is_none()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && matches!(url.host_str(), Some("login.360.cn" | "passport.360.cn"))
+                    })
+            }))
+    {
+        return Err(ListError::Expired);
+    }
+    Err(ListError::Network)
+}
+
+async fn send(request: RequestBuilder, cookie: &str) -> Result<String, ListError> {
+    let mut auth = header::HeaderValue::from_str(cookie).map_err(|_| ListError::Invalid)?;
     auth.set_sensitive(true);
     let mut response = request
         .header(header::COOKIE, auth)
         .header(header::REFERER, LIST)
         .send()
         .await
-        .map_err(|_| NETWORK)?;
-    if !response.status().is_success() {
-        return Err(error.into());
-    }
+        .map_err(|_| ListError::Network)?;
+    response_status(
+        response.status(),
+        response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|h| h.to_str().ok()),
+    )?;
     let mut body = Vec::new();
-    while let Some(bytes) = response.chunk().await.map_err(|_| NETWORK)? {
+    while let Some(bytes) = response.chunk().await.map_err(|_| ListError::Network)? {
         if body.len() + bytes.len() > 4 * 1024 * 1024 {
-            return Err(error.into());
+            return Err(ListError::Invalid);
         }
         body.extend_from_slice(&bytes);
     }
-    String::from_utf8(body).map_err(|_| error.into())
+    String::from_utf8(body).map_err(|_| ListError::Invalid)
 }
 
 fn field<'a>(row: &'a Value, keys: &[&str]) -> &'a str {
@@ -140,8 +192,9 @@ fn parse_list(body: &str) -> Result<Vec<Device>, String> {
     Ok(devices)
 }
 
-pub(super) async fn devices(cookie: &str) -> Result<Vec<Device>, String> {
-    parse_list(&send(client()?.get(LIST), cookie, LOGIN).await?)
+pub(super) async fn devices(cookie: &str) -> Result<Vec<Device>, ListError> {
+    let request = client().map_err(|_| ListError::Network)?.get(LIST);
+    parse_list(&send(request, cookie).await?).map_err(|_| ListError::Invalid)
 }
 
 #[derive(serde::Serialize)]
@@ -195,8 +248,7 @@ pub(super) fn play_info(response: &str) -> Result<Play, String> {
 
 pub(super) async fn play(cookie: &str, sn: &str) -> Result<Play, String> {
     let client = client()?;
-    let mut last = String::from(PLAY);
-    for host in ["q5.jia.360.cn", "my.jia.360.cn"] {
+    play_from(|host| {
         let task = format!("task_{}", chrono::Utc::now().timestamp_millis());
         let query = [
             ("sn", sn),
@@ -209,20 +261,92 @@ pub(super) async fn play(cookie: &str, sn: &str) -> Result<Play, String> {
             .post(format!("https://{host}/app/playV2"))
             .query(&query)
             .body("");
-        match send(request, cookie, PLAY)
+        send(request, cookie)
+    })
+    .await
+}
+
+async fn play_from<F: Future<Output = Result<String, ListError>>>(
+    mut request: impl FnMut(&'static str) -> F,
+) -> Result<Play, String> {
+    let mut last = ListError::Invalid;
+    for host in ["q5.jia.360.cn", "my.jia.360.cn"] {
+        match request(host)
             .await
-            .and_then(|body| play_info(&body))
+            .and_then(|body| play_info(&body).map_err(|_| ListError::Invalid))
         {
             Ok(play) => return Ok(play),
+            // A failed fallback must not hide a login challenge and trigger endless retries.
+            Err(_) if last == ListError::Expired => (),
             Err(error) => last = error,
         }
     }
-    Err(last)
+    Err(match last {
+        ListError::Invalid => PLAY,
+        other => other.message(),
+    }
+    .into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_login_challenge_survives_a_failed_fallback_but_allows_a_working_stream() {
+        let valid = || Ok(r#"{"errorCode":0,"relayStream":"stream_1"}"#.to_owned());
+        for fallback in [Err(ListError::Network), Ok("invalid".to_owned()), valid()] {
+            let works = fallback == valid();
+            let mut replies = [Err(ListError::Expired), fallback].into_iter();
+            let result = play_from(|_| std::future::ready(replies.next().unwrap())).await;
+            if works {
+                assert!(result.unwrap().src.ends_with("/stream_1.flv"));
+            } else {
+                assert_eq!(result.err().unwrap(), ListError::Expired.message());
+            }
+        }
+    }
+
+    #[test]
+    fn only_round_trippable_session_fields_are_accepted() {
+        let cookie = session("Q=ok; jia_web_sid=test==; ignored=value").unwrap();
+        assert_eq!(session(&cookie).unwrap(), cookie);
+        let long = format!("Q=ok; jia_web_sid={}", "x".repeat(SESSION_LIMIT / 2));
+        assert!(session(&long).is_err());
+    }
+
+    #[test]
+    fn only_an_explicit_sign_in_challenge_invalidates_a_saved_session() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            response_status(StatusCode::UNAUTHORIZED, None),
+            Err(ListError::Expired)
+        );
+        for target in ["https://login.360.cn/login", "//passport.360.cn/auth"] {
+            assert_eq!(
+                response_status(StatusCode::FOUND, Some(target)),
+                Err(ListError::Expired)
+            );
+        }
+        for target in [
+            "https://login.360.cn.invalid/login",
+            "http://login.360.cn/",
+            "https://passport.360.cn@other.invalid/",
+            "/maintenance",
+        ] {
+            assert_eq!(
+                response_status(StatusCode::FOUND, Some(target)),
+                Err(ListError::Network)
+            );
+        }
+        for code in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert_eq!(response_status(code, None), Err(ListError::Network));
+        }
+    }
 
     #[test]
     fn d816_aliases_and_status_are_not_credentials_or_offline_flags() {

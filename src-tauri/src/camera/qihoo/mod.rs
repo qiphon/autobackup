@@ -3,6 +3,7 @@
 mod iot;
 mod login;
 mod player;
+mod session;
 mod web;
 
 use super::{Preview, STOPPED, main_only, recording::Recorder};
@@ -31,6 +32,10 @@ struct Device {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
     connected: bool,
+    remembered: bool,
+    restore_pending: bool,
+    clear_pending: bool,
+    session_notice: String,
     devices: Vec<Device>,
     control_notice: String,
     authorized: bool,
@@ -106,83 +111,15 @@ pub(crate) async fn camera360_account(
     app_secret: Option<String>,
 ) -> Result<Summary, String> {
     main_only(&window)?;
-    if action == "status" {
-        let _guard = account.operations.lock().await;
-        return Ok(account.current.lock().map_err(|_| STOPPED)?.summary.clone());
-    }
-    let _guard = account
-        .operations
-        .try_lock()
-        .map_err(|_| "请先完成当前 360 账号或云台操作。")?;
-    if action == "logout" {
-        account
-            .current
-            .lock()
-            .map_err(|_| STOPPED)?
-            .clear(&preview.1);
-        return Ok(Summary::default());
-    }
-    let (cookie, mut iot, mut summary) = match action.as_str() {
-        "login" => (
-            web::session(&login::login(window.app_handle()).await?)?,
-            None,
-            Summary::default(),
-        ),
-        "refresh" | "authorize" | "revoke" => {
-            let user = account.current.lock().map_err(|_| STOPPED)?;
-            if !user.summary.connected {
-                return Err("请先登录 360 账号。".into());
-            }
-            (user.cookie.clone(), user.iot.clone(), user.summary.clone())
-        }
-        _ => return Err("未知的 360 账号操作。".into()),
-    };
-    let reload = match action.as_str() {
-        "authorize" => {
-            iot = Some(Arc::new(iot::App::new(
-                app_key.unwrap_or_default(),
-                app_secret.unwrap_or_default(),
-            )?));
-            false
-        }
-        "revoke" => {
-            iot = None;
-            false
-        }
-        _ => {
-            summary.devices = web::devices(&cookie).await?;
-            true
-        }
-    };
-    summary.connected = true;
-    summary.authorized = iot.is_some();
-    summary.control_notice.clear();
-    let mut products = HashMap::new();
-    if let Some(app) = &iot {
-        match app.products(&cookie).await {
-            Ok(map) => products = map,
-            Err(message) if action == "authorize" => return Err(message),
-            Err(message) => summary.control_notice = message,
-        }
-    }
-    for d in &mut summary.devices {
-        d.product = products.remove(&d.sn);
-        d.ptz = d.product.is_some();
-    }
-    if summary.authorized
-        && summary.control_notice.is_empty()
-        && !summary.devices.iter().any(|d| d.ptz)
-    {
-        summary.control_notice = "此应用授权下没有匹配的云台设备。".into();
-    }
-    let mut user = account.current.lock().map_err(|_| STOPPED)?;
-    if reload {
-        user.clear(&preview.1);
-    }
-    user.summary = summary.clone();
-    user.cookie = cookie;
-    user.iot = iot;
-    Ok(summary)
+    account
+        .update(
+            window.app_handle(),
+            &preview.1,
+            &action,
+            app_key,
+            app_secret,
+        )
+        .await
 }
 
 #[derive(serde::Serialize)]

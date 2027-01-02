@@ -1028,30 +1028,48 @@ class PermissionsPlugin(private val host: Activity) : Plugin(host) {
         }
     }
 
-    // Keep camera keys separate from account recovery and cloud backup.
+    // Neither key participates in account recovery or cloud backup. Only
+    // native Rust callers choose the store, independently of WebView input.
     private val cameraKeyStore by lazy { BaiduAuthStore(host.applicationContext, "camera-playback-key-v1") }
+    private val camera360KeyStore by lazy { BaiduAuthStore(host.applicationContext, "camera360-session-key-v1") }
 
     @Command
-    fun cameraKey(invoke: Invoke) {
+    fun cameraKey(invoke: Invoke) = readCameraKey(invoke, cameraKeyStore)
+
+    @Command
+    fun camera360Key(invoke: Invoke) = readCameraKey(invoke, camera360KeyStore)
+
+    private fun readCameraKey(invoke: Invoke, store: BaiduAuthStore) {
+        if (invoke.isContextual) return invoke.reject("无法访问摄像头密钥")
         val clear = invoke.parseArgs(CameraKeyArgs::class.java).clear
         authWorker.execute {
             try {
-                if (clear) cameraKeyStore.write(null)
-                val key = if (clear) null else cameraKeyStore.read()
-                invoke.resolve(JSObject().apply {
+                val result = JSObject().apply {
                     put("directory", host.applicationContext.noBackupFilesDir.absolutePath)
-                    if (key != null) put("value", key)
-                })
+                }
+                if (clear) {
+                    // Let Rust delete the ciphertext even if AndroidKeyStore is locked.
+                    try { store.write(null) } catch (_: Exception) { result.put("clearFailed", true) }
+                } else {
+                    store.read()?.let { result.put("value", it) }
+                }
+                invoke.resolve(result)
             } catch (_: Exception) { invoke.reject("无法访问摄像头密钥") }
         }
     }
 
     @Command
-    fun writeCameraKey(invoke: Invoke) {
+    fun writeCameraKey(invoke: Invoke) = saveCameraKey(invoke, cameraKeyStore)
+
+    @Command
+    fun writeCamera360Key(invoke: Invoke) = saveCameraKey(invoke, camera360KeyStore)
+
+    private fun saveCameraKey(invoke: Invoke, store: BaiduAuthStore) {
+        if (invoke.isContextual) return invoke.reject("无法保存摄像头密钥")
         val key = invoke.parseArgs(BaiduAuthArgs::class.java).value
         authWorker.execute {
             try {
-                cameraKeyStore.write(requireNotNull(key))
+                store.write(requireNotNull(key))
                 invoke.resolve(JSObject())
             } catch (_: Exception) { invoke.reject("无法保存摄像头密钥") }
         }

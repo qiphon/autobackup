@@ -86,8 +86,11 @@ async function disconnect(message: string, reason = reasonFor(message)) {
   if (problem.value) return;
   clearTimeout(watchdog);
   const current = ++revision;
-  const delay = retrySeconds(++attempts);
-  record("camera_playback","retry",{channel:props.channel,attempt:attempts,reason,
+  // A provider sign-in challenge needs user action. A single stream
+  // rejection must not erase the saved login for the whole account.
+  const again = reason !== "auth";
+  const delay = again ? retrySeconds(++attempts) : 0;
+  record("camera_playback",again ? "retry" : "error",{channel:props.channel,attempt:attempts,reason,
     step,elapsedMs:Math.round(performance.now()-started)});
   ready.value = false;
   problem.value = message;
@@ -100,6 +103,11 @@ async function disconnect(message: string, reason = reasonFor(message)) {
     else stop(frame.value.lease);
   }
   frame.value = undefined;
+  if (!again) {
+    if (heldLease) stop(heldLease);
+    heldLease = "";
+    return;
+  }
   problem.value = message + " " + delay + " 秒后重连。";
   retry = setTimeout(connect, delay * 1000);
 }
