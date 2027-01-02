@@ -13,6 +13,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -25,6 +27,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.webkit.Profile
@@ -83,27 +86,83 @@ internal class Camera360Login(
     private var dialog: Dialog? = null
     private var web: WebView? = null
     private var profile: Profile? = null
+    private var launcher: Camera360Launcher? = null
+    private var cookies: CookieManager? = null
     private var finished = false
     private var listed = false
 
     override fun onDestroy(owner: LifecycleOwner) = finish("cancelled")
 
-    @SuppressLint("SetJavaScriptEnabled")
     fun show(desktopAgent: String) {
         if (host.isFinishing || host.isDestroyed) return finish("cancelled")
-        val owner = host as? LifecycleOwner ?: return finish("unavailable")
-        try {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return finish("unsupported")
-            owner.lifecycle.addObserver(this)
+        val owner = host as? ComponentActivity ?: return finish("unavailable")
+        owner.lifecycle.addObserver(this)
+        handler.postDelayed({ finish("timeout") }, TIMEOUT_MS)
+        if (host is Camera360LoginActivity) {
+            // Only this non-exported activity has initialized its own WebView
+            // directory. Never touch the default cookie store on the main host.
+            return showInPrivateProcess(host, desktopAgent)
+        }
+        val view = profiledView()
+        if (view == null) {
+            val fallback = Camera360Launcher(owner) { cookie, error ->
+                if (SystemClock.elapsedRealtime() >= deadline) finish("timeout")
+                else finish(error ?: "unavailable", cookie)
+            }
+            launcher = fallback
+            fallback.launch(desktopAgent)
+        } else load(view, desktopAgent)
+    }
+
+    private fun profiledView(): WebView? {
+        var candidate: WebView? = null
+        var name: String? = null
+        return try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
             val store = ProfileStore.getInstance()
             // A provider can defer deleting a loaded profile until the next process.
             store.allProfileNames.filter { it.startsWith(PROFILE_PREFIX) }
                 .forEach { runCatching { store.deleteProfile(it) } }
             val view = WebView(host)
-            web = view
-            val name = PROFILE_PREFIX + UUID.randomUUID()
+            candidate = view
+            name = PROFILE_PREFIX + UUID.randomUUID()
             WebViewCompat.setProfile(view, name)
-            profile = WebViewCompat.getProfile(view).also { check(it.name == name) }
+            val isolated = WebViewCompat.getProfile(view).also { check(it.name == name) }
+            cookies = isolated.cookieManager
+            profile = isolated
+            view
+        } catch (_: Exception) {
+            // Some vendor providers advertise profiles but reject creation.
+            runCatching { candidate?.destroy() }
+            name?.let { runCatching { ProfileStore.getInstance().deleteProfile(it) } }
+            null
+        }
+    }
+
+    private fun showInPrivateProcess(activity: Camera360LoginActivity, desktopAgent: String) {
+        try {
+            val manager = activity.privateCookies()
+            cookies = manager
+            val view = WebView(activity)
+            web = view
+            view.clearCache(true)
+            WebStorage.getInstance().deleteAllData()
+            // Wait even on a fresh launch: a force-stop can leave the previous
+            // login on disk. A false callback just means the jar was empty.
+            manager.removeAllCookies {
+                if (finished) return@removeAllCookies
+                if (activity.isFinishing || activity.isDestroyed) finish("cancelled")
+                else load(view, desktopAgent)
+            }
+        } catch (_: Exception) {
+            finish("unavailable")
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun load(view: WebView, desktopAgent: String) {
+        web = view
+        try {
             view.settings.apply {
                 allowFileAccess = false
                 allowContentAccess = false
@@ -123,10 +182,9 @@ internal class Camera360Login(
             }
             view.webViewClient = LoginClient()
             showDialog(view)
-            handler.postDelayed({ finish("timeout") }, TIMEOUT_MS)
             view.loadUrl(LOGIN)
         } catch (_: Exception) {
-            finish(if (profile == null) "unsupported" else "unavailable")
+            finish("unavailable")
         }
     }
 
@@ -168,8 +226,7 @@ internal class Camera360Login(
         if (finished) return
         if (SystemClock.elapsedRealtime() >= deadline) return finish("timeout")
         val cookie = if (!listed) null else try {
-            val isolated = checkNotNull(profile)
-            camera360Session(view.url) { isolated.cookieManager.getCookie(it) }
+            camera360Session(view.url) { checkNotNull(cookies).getCookie(it) }
         } catch (_: Exception) {
             return finish("unavailable")
         }
@@ -219,8 +276,11 @@ internal class Camera360Login(
         finished = true
         handler.removeCallbacksAndMessages(null)
         (host as? LifecycleOwner)?.lifecycle?.removeObserver(this)
+        launcher?.close()
         runCatching { dialog?.dismiss() }
         web?.let { view ->
+            runCatching { view.stopLoading() }
+            if (host is Camera360LoginActivity) runCatching { view.clearCache(true) }
             runCatching { (view.parent as? ViewGroup)?.removeView(view) }
             runCatching { view.destroy() }
         }
@@ -228,6 +288,13 @@ internal class Camera360Login(
             runCatching { isolated.cookieManager.removeAllCookies(null) }
             runCatching { isolated.webStorage.deleteAllData() }
             runCatching { ProfileStore.getInstance().deleteProfile(isolated.name) }
+        }
+        if (host is Camera360LoginActivity && cookies != null) {
+            runCatching { WebStorage.getInstance().deleteAllData() }
+            runCatching {
+                val manager = checkNotNull(cookies)
+                manager.removeAllCookies { runCatching { manager.flush() } }
+            }
         }
         if (cookie == null) failure(error) else success(cookie)
     }

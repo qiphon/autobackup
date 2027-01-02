@@ -30,7 +30,7 @@ pub(super) async fn login(app: &AppHandle) -> Result<String, String> {
             match reason.code.as_deref() {
                 #[cfg(target_os = "android")]
                 Some("unsupported") => {
-                    "当前系统不支持隔离登录，请更新 Android System WebView 或在桌面端登录。"
+                    "此设备的两种隔离登录方式均不可用，请更新 Android System WebView 后重试。"
                 }
                 Some("busy") => BUSY,
                 Some("cancelled") => CANCELLED,
