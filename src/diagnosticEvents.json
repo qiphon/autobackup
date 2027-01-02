@@ -1,6 +1,6 @@
 {
   "commands": {
-    "camera360_account": "360 摄像机账号", "camera360_open": "连接 360 摄像机",
+    "camera360_account": "360 摄像机账号", "camera360_open": "创建 360 预览会话",
     "camera360_stop": "停止 360 预览", "camera360_ptz": "360 云台步进",
     "camera_record_start": "开始网盘录像", "camera_record_stop": "停止网盘录像",
     "camera_record_retry": "重试上传录像", "camera_record_discard": "清除未上传录像",
@@ -91,6 +91,8 @@
   },
   "steps": {
     "cameraFirst": "解码首帧", "cameraLive": "持续播放", "cameraConnect": "连接视频流",
+    "camera360Wait": "等待 360 首帧", "camera360Load": "加载 360 播放器脚本",
+    "camera360Init": "初始化 360 播放器", "camera360Ready": "360 播放器就绪，等待首帧",
     "backup": "文件备份", "drive": "网盘", "camera": "摄像头", "lan": "局域网互传", "browser": "浏览器", "settings": "设置",
     "foreground": "进入前台", "background": "进入后台", "exit": "退出", "window": "窗口脚本", "promise": "异步任务",
     "vue": "组件运行", "release": "Release 通道", "actions": "Actions 通道",
@@ -115,6 +117,11 @@
     "renew": "更新其他云盘授权", "plan": "检查其他云盘文件", "peer": "已配对设备", "web": "网页设备"
   },
   "reasons": {
+    "sdkLoad": "360 播放器脚本加载失败", "sdkInit": "360 播放器初始化失败",
+    "sdkBlocked": "安全策略阻止了 360 播放器加载资源", "sdkStop": "360 播放器已停止",
+    "sdkError": "360 播放器异常", "sdkWorker": "360 解码组件加载失败",
+    "sdkSocket": "360 视频流连接失败", "sdkDecode": "360 视频解码失败",
+    "sdkWebGL": "360 画面渲染失败（WebGL）", "leaseExpired": "360 预览会话已失效",
     "rtspSetup": "RTSP 建立会话失败", "rtspRead": "RTSP 传输异常", "onvif": "ONVIF 服务不可用",
     "unknown": "未分类错误", "timeout": "超时", "network": "网络连接异常", "offline": "设备离线或连接中断",
     "remoteControl": "对端未授权控制或版本不兼容", "denied": "权限不足", "auth": "授权或登录失效", "refused": "对端拒绝", "pair": "配对验证失败",

@@ -19,10 +19,29 @@
   'use strict'
   const send = type => parent.postMessage({ type }, '*')
   const maxBytes = 24 * 1024 * 1024
-  const script = document.createElement('script')
   const node = document.getElementById('config')
-  let player, surface, recording, pending, ping
+  let player, surface, recording, pending, ping, bootTimer, stopTimer
   let started = false, closed = false, videoPosition = -1
+
+  // The sandbox has an opaque origin. Accessing even an empty browser
+  // store throws SecurityError. Give the SDK per-frame preferences only.
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try { void window[name] } catch {
+      const items = new Map()
+      const store = {
+        get length() { return items.size },
+        key: index => Array.from(items.keys())[index] ?? null,
+        getItem: key => items.get(String(key)) ?? null,
+        setItem: (key, value) => { items.set(String(key), String(value)) },
+        removeItem: key => { items.delete(String(key)) },
+        clear: () => items.clear()
+      }
+      try { Object.defineProperty(window, name, { value: store }) } catch {}
+    }
+  }
+  try { void document.cookie } catch {
+    try { Object.defineProperty(document, 'cookie', { get: () => '', set() {} }) } catch {}
+  }
 
   // Watching paint calls keeps the grid off the recording path. This frame
   // contains only one player. Never inspect pixels, textures or stream data.
@@ -181,7 +200,7 @@
   })
 
   document.addEventListener('webglcontextlost', event => {
-    if (event.target === surface) fail()
+    if (event.target === surface) fail('sdkWebGL')
   }, true)
   const frames = setInterval(checkFrames, 3000)
   const heartbeat = setInterval(async () => {
@@ -192,13 +211,15 @@
       const response = await fetch(location.href + '/ping', {
         method: 'POST', credentials: 'omit', redirect: 'error', signal: ping.signal
       })
-      if (response.status === 403 || response.status === 410) fail()
+      if (response.status === 403 || response.status === 410) fail('leaseExpired')
     } catch { /* Playback is monitored independently. */ }
     finally { clearTimeout(timer); ping = null }
   }, 15000)
 
   function close() {
     closed = true
+    clearTimeout(bootTimer)
+    clearTimeout(stopTimer)
     clearInterval(frames)
     clearInterval(heartbeat)
     ping?.abort()
@@ -208,11 +229,11 @@
     surface = null
   }
 
-  function fail() {
+  function fail(reason) {
     if (closed) return
     finish(false)
     close()
-    send('error')
+    parent.postMessage({ type: 'error', reason }, '*')
   }
 
   addEventListener('pagehide', () => {
@@ -220,31 +241,87 @@
     close()
   })
 
-  script.referrerPolicy = 'no-referrer'
-  script.onerror = fail
-  script.onload = () => {
-    if (closed) return
+  // Never forward SDK messages, URLs, response bodies or stack traces.
+  function failure(error, fallback) {
+    try {
+      const text = typeof error === 'string' ? error :
+        [error?.name, error?.message, error?.msg, error?.info]
+          .filter(value => typeof value === 'string').join(' ')
+      if (/securityerror|content security policy|blocked by|unsafe-eval/i.test(text)) return 'sdkBlocked'
+      if (/webgl|graphics context/i.test(text)) return 'sdkWebGL'
+      if (/worker|wasm|webassembly|importscripts|libffmpeg/i.test(text)) return 'sdkWorker'
+      if (/fetch|websocket|network|connection|http error|网络|连接失败/i.test(text)) return 'sdkSocket'
+      if (/decode|codec|解码/i.test(text)) return 'sdkDecode'
+    } catch {}
+    return fallback
+  }
+
+  function loading(stage) {
+    if (!closed && !started) parent.postMessage({ type: 'loading', stage }, '*')
+  }
+
+  function boot(tries = 0) {
+    if (closed || player) return
+    // Some WebViews finish the script request before the SDK is exported.
+    if (typeof window.QhwwPlayer !== 'function') {
+      if (tries >= 40) return fail('sdkInit')
+      bootTimer = setTimeout(() => boot(tries + 1), 250)
+      return
+    }
     try {
       const { src, key } = JSON.parse(node.textContent)
       node.remove()
       player = new window.QhwwPlayer({
         container: '#player', src, key, keyType: 0, autoplay: true, controls: false,
         isLive: true, volume: 0, logLevel: 0, minDecoderBufferSize: 1,
-        waitingPcmDur: 50, waitingYuvNum: 1, delayTimeLimit: 1000
+        waitingPcmDur: 50, waitingYuvNum: 1, delayTimeLimit: 1000,
+        lowpassFrequencyVal: 2000, resample: 1
       })
       player.on({
+        ready() {
+          // A new decoder can be ready well before the first keyframe.
+          clearTimeout(stopTimer)
+          stopTimer = undefined
+          loading('sdkReady')
+        },
         playing() {
           if (started || closed) return
+          clearTimeout(stopTimer)
           started = true
           send('playing')
           checkFrames()
         },
-        stop: fail, error: fail
+        stop() {
+          if (closed) return
+          if (started) return fail('sdkStop')
+          // Let a pending first frame or a more specific error win over
+          // a stop during startup. Never extend the deadline on repeats.
+          if (stopTimer === undefined) stopTimer = setTimeout(() => fail('sdkStop'), 1500)
+        },
+        error(error) { fail(failure(error, 'sdkError')) }
       })
-    } catch { fail() }
+    } catch (error) { fail(failure(error, 'sdkInit')) }
   }
-  script.src = 'https://s4.ssl.qhres2.com/static/878ef34244c2b1d0.js'
-  document.head.append(script)
+
+  function loadScript(retry) {
+    if (closed) return
+    const script = document.createElement('script')
+    script.referrerPolicy = 'no-referrer'
+    script.onerror = () => {
+      if (closed) return
+      if (retry) return fail('sdkLoad')
+      script.remove()
+      bootTimer = setTimeout(() => loadScript(true), 500)
+    }
+    script.onload = () => {
+      loading('sdkInit')
+      boot()
+    }
+    script.src = 'https://s4.ssl.qhres2.com/static/878ef34244c2b1d0.js'
+    document.head.append(script)
+  }
+  loading('sdkLoad')
+  loadScript(false)
 })()
 </script>
 </body>

@@ -2,7 +2,8 @@
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Maximize, RefreshCw, Square } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "./diagnostics";
-import { record, reasonFor } from "./operationLog";
+import { record, reasonFor, type Reason, type Step } from "./operationLog";
+import catalog from "./diagnosticEvents.json";
 import { retrySeconds } from "./cameraRecovery";
 import { enterTvFullscreen, exitTvFullscreen } from "./tvMedia";
 
@@ -17,6 +18,12 @@ const ready = ref(false);
 const problem = ref("");
 const note = ref("");
 const moving = ref(false);
+// Only these codes may cross the sandbox boundary. Never display or log
+// exception details, playback URLs or arbitrary labels from the player.
+const playerErrors: readonly Reason[] = [
+  "sdkLoad", "sdkInit", "sdkBlocked", "sdkStop", "sdkError", "sdkWorker",
+  "sdkSocket", "sdkDecode", "sdkWebGL", "leaseExpired",
+];
 const controls = [
   { label:"上", direction:0, icon:ArrowUp }, { label:"左", direction:6, icon:ArrowLeft },
   { label:"右", direction:2, icon:ArrowRight }, { label:"下", direction:4, icon:ArrowDown },
@@ -25,6 +32,7 @@ let retry: ReturnType<typeof setTimeout> | undefined;
 let watchdog: ReturnType<typeof setTimeout> | undefined;
 let attempts = 0;
 let started = 0;
+let step: Step = "cameraConnect";
 let revision = 0;
 let waiting: Promise<void> | undefined;
 let acknowledge: (() => void) | undefined;
@@ -70,15 +78,17 @@ defineExpose({device:props.device, lease:computed(() => frame.value?.lease), rea
 
 function arm(ms: number) {
   clearTimeout(watchdog);
-  watchdog = setTimeout(() => disconnect("等待 360 画面超时。"),ms);
+  watchdog = setTimeout(() => disconnect(
+    ready.value ? "360 直播画面更新超时。" : catalog.steps[step] + "超时。", "timeout"
+  ),ms);
 }
-async function disconnect(message: string) {
+async function disconnect(message: string, reason = reasonFor(message)) {
   if (problem.value) return;
   clearTimeout(watchdog);
   const current = ++revision;
   const delay = retrySeconds(++attempts);
-  record("camera_playback","retry",{channel:props.channel,attempt:attempts,reason:reasonFor(message),
-    step:ready.value ? "cameraLive" : "cameraConnect",elapsedMs:Math.round(performance.now()-started)});
+  record("camera_playback","retry",{channel:props.channel,attempt:attempts,reason,
+    step,elapsedMs:Math.round(performance.now()-started)});
   ready.value = false;
   problem.value = message;
   await flush();
@@ -97,12 +107,14 @@ async function connect() {
   clearTimeout(retry);
   const current = ++revision;
   started = performance.now();
+  step = "cameraConnect";
   problem.value = "";
   try {
     const opened = await invoke<Frame>("camera360_open", {device:props.device});
     if (current !== revision) return stop(opened.lease);
     heldLease = "";
     frame.value = opened;
+    step = "camera360Wait";
     arm(25000);
   } catch (e) {
     if (current === revision) void disconnect(typeof e === "string" ? e : "无法打开 360 直播。");
@@ -111,19 +123,34 @@ async function connect() {
 function receive(event: MessageEvent) {
   if (!frame.value || !event.source || event.source !== player.value?.contentWindow || event.origin !== "null") return;
   switch (event.data?.type) {
+    case "loading":
+      // Progress only annotates the deadline. Never let a stalled player
+      // postpone a retry or reclassify an already live stream.
+      if (problem.value || ready.value) return;
+      switch (event.data.stage) {
+        case "sdkLoad": step = "camera360Load"; break;
+        case "sdkInit": step = "camera360Init"; break;
+        case "sdkReady": step = "camera360Ready"; break;
+      }
+      break;
     case "playing":
       if (problem.value) return;
       if (!ready.value) {
         record("camera_playback",attempts ? "recovered" : "ok",{channel:props.channel,attempt:attempts,
           step:"cameraFirst",elapsedMs:Math.round(performance.now()-started)});
         ready.value = true;
+        step = "cameraLive";
         startRecording();
       } else {
         attempts = 0;
       }
       arm(15000);
       break;
-    case "error": void disconnect("360 直播已中断。"); break;
+    case "error": {
+      const reason = playerErrors.find(code => code === event.data.reason) ?? "sdkError";
+      void disconnect(catalog.reasons[reason] + "。", reason);
+      break;
+    }
     case "flushed": acknowledge?.(); break;
     case "unsupported":
     case "recordError":
@@ -172,7 +199,7 @@ onBeforeUnmount(() => {
       <button type="button" :aria-label="'停止播放 ' + name" @click="$emit('stop')"><Square :size="15" /></button>
     </div>
     <div class="screen" ref="screen">
-      <iframe v-if="frame" :key="frame.lease" ref="player" :src="frame.url" sandbox="allow-scripts"
+      <iframe v-if="frame" :key="frame.lease" ref="player" :src="frame.url" sandbox="allow-scripts" allow="autoplay"
         tabindex="-1" referrerpolicy="no-referrer" :title="name + ' 直播'" />
       <button type="button" ref="expand" :aria-label="name + ' 全屏'" :aria-disabled="!ready" @click="fullscreen">
         <span v-if="!ready" role="status">{{ problem ? "已断开" : "正在连接…" }}</span>

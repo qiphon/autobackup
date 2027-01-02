@@ -65,8 +65,10 @@ async fn frame(State(channel): State<Arc<Channel>>, headers: HeaderMap) -> Respo
     let Some(page) = channel.page.lock().unwrap().take() else {
         return StatusCode::GONE.into_response();
     };
+    // Decoder workers fetch in-memory blobs and embedded WASM bytes.
+    // Only this disposable frame gets these connect sources.
     let policy = format!(
-        "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: https://s4.ssl.qhres2.com; worker-src blob:; style-src 'unsafe-inline'; img-src data: blob:; media-src blob: https://*.jia.360.cn; connect-src http://{} https://*.jia.360.cn https://*.qhres2.com",
+        "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: https://s4.ssl.qhres2.com; worker-src blob:; style-src 'unsafe-inline'; img-src data: blob:; media-src blob: https://*.jia.360.cn; connect-src blob: data: http://{} https://*.jia.360.cn https://*.qhres2.com",
         channel.host
     );
     (
@@ -196,12 +198,13 @@ mod tests {
         let page = client.get(&url).send().await.unwrap();
         assert_eq!(page.status(), 200);
         assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(
-            page.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
-                .unwrap()
-                .contains("default-src 'none'")
-        );
+        let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("default-src 'none'"));
+        assert!(policy.contains("connect-src blob: data: http://127.0.0.1:"));
+        assert!(policy.contains("worker-src blob:;"));
+        assert!(!policy.contains("'unsafe-eval'"));
         let html = page.text().await.unwrap();
         assert!(!html.contains("</script><script>bad()"));
         assert!(html.contains("stream.flv"));
