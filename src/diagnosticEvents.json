@@ -118,7 +118,8 @@
   },
   "reasons": {
     "sdkLoad": "360 播放器脚本加载失败", "sdkInit": "360 播放器初始化失败",
-    "sdkBlocked": "安全策略阻止了 360 播放器加载资源", "sdkStop": "360 播放器已停止",
+    "sdkExecute": "360 播放器脚本执行失败", "sdkExport": "360 播放器脚本未提供播放入口",
+    "sdkBlocked": "安全策略阻止了 360 播放器运行", "sdkStop": "360 播放器已停止",
     "sdkError": "360 播放器异常", "sdkWorker": "360 解码组件加载失败",
     "sdkSocket": "360 视频流连接失败", "sdkDecode": "360 视频解码失败",
     "sdkWebGL": "360 画面渲染失败（WebGL）", "leaseExpired": "360 预览会话已失效",

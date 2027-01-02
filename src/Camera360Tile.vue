@@ -21,7 +21,7 @@ const moving = ref(false);
 // Only these codes may cross the sandbox boundary. Never display or log
 // exception details, playback URLs or arbitrary labels from the player.
 const playerErrors: readonly Reason[] = [
-  "sdkLoad", "sdkInit", "sdkBlocked", "sdkStop", "sdkError", "sdkWorker",
+  "sdkLoad", "sdkExecute", "sdkExport", "sdkInit", "sdkBlocked", "sdkStop", "sdkError", "sdkWorker",
   "sdkSocket", "sdkDecode", "sdkWebGL", "leaseExpired",
 ];
 const controls = [

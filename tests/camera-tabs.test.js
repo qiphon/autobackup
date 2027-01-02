@@ -172,6 +172,7 @@ it("uses the selected LAN interface and lets the camera tab choose a separate ad
 });
 
 it("keeps desktop sharing alive but waits for the refreshed LAN binding before resuming cameras",async()=>{
+  vi.useFakeTimers({toFake:["setInterval", "clearInterval"]});
   const status = {...responses.lan_sharing_status,enabled:true,address:"192.168.1.3:5700"};
   responses.lan_sharing_status = status;
   await enter("windows");
@@ -179,8 +180,13 @@ it("keeps desktop sharing alive but waits for the refreshed LAN binding before r
   await press("网盘");
   expect(calls("camera_stop")).toHaveLength(2);
   let done;
-  responses.lan_sharing_status = () => new Promise(resolve=>{done=resolve;});
+  // The background LAN poll and the camera tab both wait for the same
+  // network change. A later poll must not replace the first resolver.
+  const refreshed = new Promise(resolve=>{done=resolve;});
+  responses.lan_sharing_status = () => refreshed;
   await jump();
+  expect(calls("camera_open")).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(1800);
   expect(calls("camera_open")).toHaveLength(2);
   done({...status,address:"192.168.1.5:5700"});
   await flushPromises();

@@ -59,6 +59,7 @@ it.each([
 });
 
 it.each([
+  ["sdkExecute","脚本执行失败"], ["sdkExport","未提供播放入口"],
   ["sdkLoad","脚本加载失败"], ["sdkInit","初始化失败"], ["sdkBlocked","安全策略"],
   ["sdkWorker","解码组件加载失败"], ["sdkSocket","视频流连接失败"], ["sdkDecode","解码失败"],
   ["sdkWebGL","WebGL"], ["sdkStop","播放器已停止"], ["sdkError","播放器异常"],

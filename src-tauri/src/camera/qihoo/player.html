@@ -15,6 +15,11 @@
 <div id="player"></div>
 <script id="config" type="application/json">__CONFIG__</script>
 <script>
+// QhwwPlayer assigns its bundled runtime in strict mode. This must be a
+// global binding before the SDK executes, otherwise its Function() fallback
+// is rejected by CSP and the script loads without exporting a player.
+// A declaration without an initializer preserves an existing runtime.
+var regeneratorRuntime;
 (() => {
   'use strict'
   const send = type => parent.postMessage({ type }, '*')
@@ -260,11 +265,23 @@
     if (!closed && !started) parent.postMessage({ type: 'loading', stage }, '*')
   }
 
+  // A cross-origin script can throw and still fire onload. Keep only the
+  // failure category, and let a successful export win over incidental errors.
+  let scriptFailure
+  addEventListener('error', event => {
+    if (!player && event.target === window && !scriptFailure) scriptFailure = 'sdkExecute'
+  })
+  addEventListener('securitypolicyviolation', event => {
+    if (!player && event.effectiveDirective === 'script-src' && event.blockedURI === 'eval')
+      scriptFailure = 'sdkBlocked'
+  })
+
   function boot(tries = 0) {
     if (closed || player) return
     // Some WebViews finish the script request before the SDK is exported.
     if (typeof window.QhwwPlayer !== 'function') {
-      if (tries >= 40) return fail('sdkInit')
+      if (tries >= 2 && scriptFailure) return fail(scriptFailure)
+      if (tries >= 40) return fail('sdkExport')
       bootTimer = setTimeout(() => boot(tries + 1), 250)
       return
     }
@@ -273,7 +290,8 @@
       node.remove()
       player = new window.QhwwPlayer({
         container: '#player', src, key, keyType: 0, autoplay: true, controls: false,
-        isLive: true, volume: 0, logLevel: 0, minDecoderBufferSize: 1,
+        // Muting alone still makes the SDK wait for an audio track.
+        isLive: true, renderType: 'yuv', volume: 0, logLevel: 0, minDecoderBufferSize: 1,
         waitingPcmDur: 50, waitingYuvNum: 1, delayTimeLimit: 1000,
         lowpassFrequencyVal: 2000, resample: 1
       })
