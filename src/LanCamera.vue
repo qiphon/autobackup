@@ -6,6 +6,7 @@ import CameraRecorder from "./CameraRecorder.vue";
 import { cameraCloudKey } from "./cameraCloud";
 import CameraWall, { type CameraStream } from "./CameraWall.vue";
 import { invoke } from "./diagnostics";
+import { reasonFor } from "./operationLog";
 import { television } from "./tvNavigation";
 import { cameraView, listView, loadPlayback, createPlaybackSaver, type Camera, type CameraView, type Login } from "./cameraMemory";
 
@@ -22,7 +23,14 @@ let loading = false;
 const searchIp = computed(() => props.localIp || props.defaultIp);
 const devices = ref<Camera[]>();
 const missed = ref<Camera[]>([]);
+const discovered = computed(() => new Map([...(devices.value ?? []), ...missed.value].map(item => [item.address, item])));
 const streams = ref<CameraStream[]>([]);
+// Each feed keeps the interface where it was discovered. An explicit choice
+// also applies to existing previews on their next retry, even when the IP
+// shown for automatic selection did not change.
+const routedStreams = computed(() => props.localIp
+  ? streams.value.map(camera => ({...camera, localIp:props.localIp}))
+  : streams.value);
 const playing = computed(() => new Set(streams.value.map(camera => camera.address)));
 const remaining = computed(() => devices.value?.filter(camera => !playing.value.has(camera.address)) ?? []);
 const mobileGrid = computed(() => props.android && !television.value && streams.value.length + remaining.value.length > 1);
@@ -31,8 +39,10 @@ const adding = ref(false);
 const address = ref("");
 const username = ref("");
 const password = ref("");
+const editing = computed(() => !streams.value.length && !!(address.value || username.value || password.value));
 const error = ref("");
 const wall = ref<InstanceType<typeof CameraWall>>();
+const reconnecting = computed(() => wall.value?.failedAddresses.has(address.value.trim()));
 const cloud = inject(cameraCloudKey, null);
 const recorder = ref<InstanceType<typeof CameraRecorder>>();
 const searchButton = ref<HTMLButtonElement>();
@@ -69,7 +79,7 @@ function changeView(next: CameraView) {
 async function activate(launch?: AbortSignal, returning?: Set<string>) {
   // The user may already be editing a camera while the camera tab
   // waits for the current interface. Never replace that new interaction.
-  if (document.hidden || searching.value || launch?.aborted || (returning && entered)) return;
+  if (document.hidden || searching.value || launch?.aborted || (returning && entered) || (!launch && editing.value)) return;
   if (loading) {
     // The foreground visibility callback can race an authenticated wake request.
     if (!launch) return;
@@ -82,9 +92,21 @@ async function activate(launch?: AbortSignal, returning?: Set<string>) {
   entered = true;
   loading = true;
   const request = ++revision;
+  const cancelled = () => request !== revision || document.hidden || launch?.aborted;
   try {
-    const saved = await loadPlayback(props.localIp);
-    if (request !== revision || document.hidden || launch?.aborted) return;
+    // A TV or phone can wake before it has a LAN address. No preview
+    // exists yet to handle that delay. Only retry the missing adapter.
+    let saved;
+    for (let attempt = 0; !cancelled(); attempt++) {
+      try {
+        saved = await loadPlayback(props.localIp);
+        break;
+      } catch (reason) {
+        if (reasonFor(reason) !== "cameraInterface" || attempt === 3) throw reason;
+        await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+      }
+    }
+    if (cancelled()) return;
     memoryError.value = "";
     // A slow or failed vault update must not revive a previously stopped
     // channel or a different group when returning from another tab.
@@ -95,8 +117,13 @@ async function activate(launch?: AbortSignal, returning?: Set<string>) {
     }
     view.value = cameraView(saved, restored);
     play(restored, true, launch);
-  } catch {
-    if (request === revision) memoryError.value = "无法读取上次播放，可手动连接摄像头。";
+  } catch (reason) {
+    if (cancelled()) return;
+    if (reasonFor(reason) === "cameraInterface") {
+      memoryError.value = "本机局域网还未就绪，请联网后重新进入摄像头页。";
+      return "offline";
+    }
+    memoryError.value = "无法读取上次播放，可手动连接摄像头。";
   } finally {
     if (request === revision) {
       loading = false;
@@ -186,7 +213,8 @@ function play(targets: Camera[], resume = false, launch?: AbortSignal) {
     }
     const account = resume ? {resume:true}
       : camera.address === selected ? {username:username.value, password:password.value} : {};
-    streams.value.push({ name:camera.name, address:camera.address, host, localIp:props.localIp, ...account });
+    const localIp = !resume && discovered.value.has(camera.address) ? searchIp.value : undefined;
+    streams.value.push({ name:camera.name, address:camera.address, host, localIp, ...account });
   }
   clearAccount();
   adding.value = false;
@@ -203,9 +231,25 @@ function playAll() {
 }
 function playOne() {
   const target = address.value.trim();
-  if (!target || playing.value.has(target)) return;
-  play([devices.value?.find(camera => camera.address === target)
-    ?? missed.value.find(camera => camera.address === target) ?? {name:"手动摄像头 " + ++manualNumber, address:target}]);
+  if (!target || searching.value) return;
+  const device = discovered.value.get(target);
+  const index = streams.value.findIndex(camera => camera.address === target);
+  if (index >= 0) {
+    if (!reconnecting.value) return;
+    // Only an explicit single-camera submission may replace a failed feed.
+    // A fresh instance drops the previous login and cancels its retry timer.
+    // Keep its slot and vault entry intact until the first decoded frame.
+    manual();
+    streams.value[index] = {
+      ...streams.value[index], key:Symbol(), localIp:device ? searchIp.value : undefined, resume:false,
+      username:username.value, password:password.value,
+    };
+    clearAccount();
+    adding.value = false;
+    focusCamera(index);
+    return;
+  }
+  play([device ?? {name:"手动摄像头 " + ++manualNumber, address:target}]);
 }
 function stop(index: number) {
   const [removed] = streams.value.splice(index, 1);
@@ -254,8 +298,10 @@ function visibility() {
   }
 }
 watch([searchIp, () => props.localIp], ([ip, selected], [previousIp, previousSelection]) => {
-  // Rebinding peer sharing to the current Wi-Fi doesn't change the camera network.
+  // routedStreams handles selection changes on the same interface in place.
   if (ip === previousIp) return;
+  // Initial interface enumeration may finish after the user starts typing.
+  if (!previousIp && editing.value && !devices.value && !searching.value) return;
   if (selected || previousSelection) {
     resumeOnShow = entered = false;
     release();
@@ -279,7 +325,7 @@ onBeforeUnmount(() => {
 <template>
   <CameraRecorder v-if="cloud" ref="recorder" :streams="wall?.recordable ?? []" />
   <template v-if="streams.length">
-    <CameraWall ref="wall" :android="android" :streams="streams" :view="view" @started="streams[$event].password = ''"
+    <CameraWall ref="wall" :android="android" :streams="routedStreams" :view="view" @started="streams[$event].password = ''"
       :recording="recorder?.active" @record="recorder?.reveal()" @stop-recording="recorder?.stop()"
       @playing="confirmed" @change="changeView" @stop="stop" @stop-all="stopAll" />
     <div class="actions">
@@ -307,11 +353,12 @@ onBeforeUnmount(() => {
     <small v-if="!searching && devices && !devices.length">请确认摄像头已开启 ONVIF。跨网段时，可手动输入能直连的内网地址。</small>
     <div v-if="devices && (devices.length || missed.length)" class="devices" :aria-busy="searching">
       <button v-for="(item, index) in [...devices, ...missed]" :key="item.address" type="button"
-        :disabled="searching || playing.has(item.address)"
+        :disabled="searching || (playing.has(item.address) && !wall?.failedAddresses.has(item.address))"
         :aria-pressed="address === item.address" @click="choose(item.address)">
         <Cctv :size="20" aria-hidden="true" />
         <span>{{ item.name }}<small>{{ item.address.split('/')[2] }}</small>
           <small v-if="index >= devices.length">本次未响应</small>
+          <small v-if="wall?.failedAddresses.has(item.address)">可重新连接</small>
         </span>
       </button>
     </div>
@@ -322,10 +369,11 @@ onBeforeUnmount(() => {
           placeholder="rtsp://192.168.1.20:554/stream" @input="clearAccount" />
       </label>
       <CameraAccount v-model:username="username" v-model:password="password" />
-      <small v-if="devices && devices.length > 1">账号和密码仅用于所选地址。全部播放后，可为需要登录的摄像头分别填写并重试。</small>
+      <small v-if="reconnecting">仅重新连接该画面。留空将尝试匿名播放，看到画面后才会更新保存的登录信息。</small>
+      <small v-else-if="devices && devices.length > 1 && remaining.length">账号和密码仅用于所选地址。全部播放后，可为需要登录的摄像头分别填写并重试。</small>
       <div class="actions">
-        <button type="submit" class="primary" :disabled="searching || !address.trim() || playing.has(address.trim())">
-          <Play :size="16" aria-hidden="true" />播放
+        <button type="submit" class="primary" :disabled="searching || !address.trim() || (playing.has(address.trim()) && !reconnecting)">
+          <Play :size="16" aria-hidden="true" />{{ reconnecting ? "重新连接" : "播放" }}
         </button>
         <small>请核对设备 IP，仅在可信网络查看已获授权的画面。RTSP 视频未加密。</small>
       </div>

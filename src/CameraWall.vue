@@ -7,7 +7,7 @@ import { pageSize, type Camera, type CameraView, type Login } from "./cameraMemo
 import { exitTvFullscreen } from "./tvMedia";
 import { television, tvKeyName } from "./tvNavigation";
 
-export type CameraStream = Camera & Partial<Login> & { host: string; resume?: boolean; localIp?: string };
+export type CameraStream = Camera & Partial<Login> & { host: string; resume?: boolean; localIp?: string; key?: symbol };
 type Layout = "nine" | "featured";
 const props = defineProps<{ streams: CameraStream[]; view: CameraView; android?: boolean; recording?: string[] }>();
 const emit = defineEmits<{
@@ -76,7 +76,8 @@ function record() {
   leave();
   void nextTick(() => emit("record"));
 }
-defineExpose({ focusCamera, restore, openGrid, recordable });
+const failedAddresses = computed(() => new Set(previews.value.map(item => item.failedAddress)));
+defineExpose({ focusCamera, restore, openGrid, recordable, failedAddresses });
 
 function show(mode: Layout, remember = true) {
   if (!layout.value) {
@@ -175,7 +176,7 @@ watch(supportsWall, enabled => { if (!enabled) leave(); });
         </button>
       </div>
       <div ref="grid" class="streams" :class="[layout, {quad: !layout && streams.length === 4, automaticGrid}]" :data-count="count">
-        <CameraPreview ref="previews" v-for="(camera, index) in streams" :key="camera.address" v-bind="camera"
+        <CameraPreview ref="previews" v-for="(camera, index) in streams" :key="camera.key ?? camera.address" v-bind="camera"
           :recording="recording" :channel="index + 1" :off-page="!!layout && (index < first || index >= first + count)"
           :layout="layout" :main="layout === 'featured' && index === main"
           @playing="emit('playing', index, $event)" @promote="promote(index)" @manage="leave(index)"

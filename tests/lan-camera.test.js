@@ -20,6 +20,7 @@ afterEach(() => {
   view?.unmount();
   view = undefined;
   disableTvNavigation();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   invoke.mockReset();
@@ -94,7 +95,7 @@ it("renders the binary keyframe and closes the decoder and session when stopped"
   await view.get("input[type=password]").setValue("p1");
   await view.get("form").trigger("submit");
   await flushPromises();
-  expect(invoke).toHaveBeenCalledWith("camera_open",{address:rtsp,username:"viewer",password:"p1"});
+  expect(invoke).toHaveBeenCalledWith("camera_open",{address:rtsp,username:"viewer",password:"p1",localIp:null});
   expect(configure).toHaveBeenCalledWith({codec:"avc1.42c00a",optimizeForLatency:true});
   expect(drawImage).toHaveBeenCalledWith(frame,0,0);
   expect(frame.close).toHaveBeenCalledOnce();
@@ -133,7 +134,7 @@ async function press(text, root = view) {
 }
 
 const localIp = "192.168.1.5";
-const cameraPanel = () => mount(LanCamera, {attachTo:document.body, props:{localIp}});
+const cameraPanel = (props = {localIp}) => mount(LanCamera, {attachTo:document.body, props});
 const saves = () => calls("camera_memory").filter(call => call.action === "save").map(call => call.snapshot);
 const clears = () => calls("camera_memory").filter(call => call.action === "clear");
 
@@ -157,7 +158,7 @@ async function revisit() {
   await flushPromises();
 }
 
-function mountCameras(open = args => args.address === address ? "front" : "garage", failFrame = "", devices = cameras, remember = memory()) {
+function mountCameras(open = args => args.address === address ? "front" : "garage", failFrame = "", devices = cameras, remember = memory(), props) {
   const closed = vi.fn();
   const seen = new Set();
   vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({drawImage:vi.fn()});
@@ -180,7 +181,7 @@ function mountCameras(open = args => args.address === address ? "front" : "garag
     seen.add(args.id);
     return keyframe(args.id === "front" ? 64 : 96);
   });
-  view = cameraPanel();
+  view = cameraPanel(props);
   return closed;
 }
 
@@ -201,8 +202,8 @@ it("opens all cameras concurrently, keeps credentials on the selected address an
   await press("全部播放");
   expect(calls("camera_open")).toHaveLength(2);
   expect(calls("camera_open")).toEqual(expect.arrayContaining([
-    {address,username:"viewer",password:"front-only"},
-    {address:second,username:"",password:""},
+    {address,username:"viewer",password:"front-only",localIp},
+    {address:second,username:"",password:"",localIp},
   ]));
   expect(tile("车库").get("canvas").element.width).toBe(96);
   expect(view.findAll("input[type=password]").every(input => !input.element.value)).toBe(true);
@@ -231,7 +232,7 @@ it("keeps the healthy camera playing while retrying only the failed one with its
   await garage.get("input[type=password]").setValue("garage-only");
   await press("重试", garage);
   expect(calls("camera_open")).toHaveLength(3);
-  expect(calls("camera_open").at(-1)).toEqual({address:second,username:"guest",password:"garage-only"});
+  expect(calls("camera_open").at(-1)).toEqual({address:second,username:"guest",password:"garage-only",localIp});
   expect(tile("车库").get("canvas").element.width).toBe(96);
   expect(tile("前门").get("canvas").element).toBe(front);
   expect(stops()).toEqual(["denied"]);
@@ -277,8 +278,8 @@ it("adds only the remaining devices when playing all from an existing preview", 
   expect(front.width).toBe(64);
   await press("全部播放");
   expect(calls("camera_open")).toEqual([
-    {address,username:"viewer",password:"front-only"},
-    {address:second,username:"",password:""},
+    {address,username:"viewer",password:"front-only",localIp},
+    {address:second,username:"",password:"",localIp},
   ]);
   expect(tile("前门").get("canvas").element).toBe(front);
   expect(tile("车库").get("canvas").element.width).toBe(96);
@@ -301,8 +302,8 @@ it("adds a second manual RTSP feed without discovery or reusing the previous log
   await flushPromises();
   expect(calls("camera_discover")).toEqual([]);
   expect(calls("camera_open")).toEqual([
-    {address:rtsp,username:"viewer",password:"front-only"},
-    {address:other,username:"",password:""},
+    {address:rtsp,username:"viewer",password:"front-only",localIp},
+    {address:other,username:"",password:"",localIp},
   ]);
   expect(view.findAll("canvas").map(c => c.element.width)).toEqual([64,96]);
   expect(view.get("canvas").element).toBe(front);
@@ -511,11 +512,130 @@ it("keeps the last login when a camera fails and updates only after a successful
   expect(clears()).toEqual([]);
   await front.get("input[type=password]").setValue("new-login");
   await press("重试", front);
-  expect(calls("camera_open").at(-1)).toEqual({address,username:"viewer",password:"new-login"});
+  expect(calls("camera_open").at(-1)).toEqual({address,username:"viewer",password:"new-login",localIp});
   expect(saves()).toContainEqual(expect.objectContaining({
     streams:[expect.objectContaining({address,username:"viewer",password:"new-login"})],
   }));
   expect(JSON.stringify(saves())).not.toContain("wrong-login");
+});
+
+it("pins discovered cameras to the search interface without pinning an unrelated manual RTSP URL", async () => {
+  mountCameras(args => args.address, "", cameras, memory(), {defaultIp:localIp});
+  await press("搜索摄像头");
+  expect(calls("camera_discover")).toEqual([{localIp}]);
+  await press("全部播放");
+  expect(calls("camera_open").map(item => item.localIp)).toEqual([localIp,localIp]);
+  await press("添加摄像头");
+  await view.get('input[type="url"]').setValue(rtsp);
+  await view.get(".camera form").trigger("submit");
+  await flushPromises();
+  expect(calls("camera_open").at(-1)).toEqual({address:rtsp,localIp:null,username:"",password:""});
+});
+
+it("uses the current adapter choice for retries when automatic and explicit selection show the same IP", async () => {
+  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  const saved = {streams:[cameras[0]],layout:"list",page:0,featured:[]};
+  mountCameras(() => { throw "网络已断开"; }, "", cameras, memory(saved), {defaultIp:localIp});
+  await flushPromises();
+  expect(calls("camera_open")[0].localIp).toBeNull();
+  await view.setProps({localIp});
+  await vi.advanceTimersByTimeAsync(1000);
+  await flushPromises();
+  expect(calls("camera_open")[1]).toMatchObject({localIp,resume:true});
+  await view.setProps({localIp:undefined});
+  await press("立即重连");
+  expect(calls("camera_open")[2]).toMatchObject({localIp:null,resume:true});
+});
+
+it("keeps freshly typed input while the initial network and restore requests arrive", async () => {
+  mountCameras(undefined, "", cameras, memory({streams:cameras,layout:"list",page:0,featured:[]}), {passive:true});
+  await view.get('input[type="url"]').setValue(rtsp);
+  await view.get(".account input").setValue("viewer");
+  await view.get('input[type="password"]').setValue("new-login");
+  await view.setProps({defaultIp:localIp});
+  await view.vm.activate();
+  await flushPromises();
+  expect(calls("camera_open")).toEqual([]);
+  expect(view.findAll("input").map(input=>input.element.value)).toEqual([rtsp,"viewer","new-login"]);
+});
+
+it("keeps failed addresses and their new login out of batch playback", async () => {
+  const extra = {name:"庭院",address:"http://192.168.1.22:8000/onvif/device_service"};
+  const saved = {streams:cameras,layout:"list",page:0,featured:[]};
+  mountCameras(args => {
+    if (args.resume) throw "摄像头所在网络与播放记录不符，请切回原网络或重新选择摄像头。";
+    return "new";
+  }, "", [...cameras,extra], memory(saved));
+  await flushPromises();
+  await press("添加摄像头");
+  await press("搜索摄像头");
+  await press("车库",view.get(".devices"));
+  await view.get(".camera .account input").setValue("garage");
+  await view.get('.camera input[type="password"]').setValue("garage-only");
+  await press("全部播放");
+  expect(calls("camera_open").slice(2)).toEqual([{address:extra.address,localIp,username:"",password:""}]);
+  expect(JSON.stringify(saves())).not.toContain("garage-only");
+  expect(view.findAll("[data-camera]")).toHaveLength(3);
+});
+
+it.each(["搜索", "手动输入"])("allows %s to reconnect a failed saved address without moving its tile or replacing an active feed", async mode => {
+  enableTvNavigation();
+  const saved = {streams:cameras,layout:"featured",page:0,featured:[second]};
+  mountCameras(args => {
+    if (args.address === address) return "front";
+    if (args.resume) throw "摄像头流量未走所选局域网，请检查本机网络或 VPN 的局域网设置。";
+    return "garage";
+  }, "", cameras, memory(saved), {defaultIp:localIp});
+  await flushPromises();
+  expect(mainFeed()[0].text()).toContain("车库");
+  await press("返回列表重试", tile("车库"));
+  const front = tile("前门").get("canvas").element;
+  await press("重试", tile("车库"));
+  expect(calls("camera_open").at(-1)).toEqual({address:second,username:"",password:"",resume:true,localIp:null});
+  await press("添加摄像头");
+  const form = view.get(".camera form");
+  const submit = form.get('button[type="submit"]');
+  if (mode === "搜索") {
+    await press("搜索摄像头");
+    const [healthy, failed] = view.findAll(".devices button");
+    expect(healthy.element.disabled).toBe(true);
+    expect(failed.element.disabled).toBe(false);
+    expect(view.findAll("button").some(item => item.text().includes("全部播放"))).toBe(false);
+    await failed.trigger("click");
+    expect(form.get("input[type=url]").element.value).toBe(second);
+  } else {
+    await form.get("input[type=url]").setValue(address);
+    expect(submit.element.disabled).toBe(true);
+    await form.get("input[type=url]").setValue(second);
+    await form.get(".account input").setValue("new-viewer");
+    await form.get("input[type=password]").setValue("new-login");
+  }
+  expect(submit.element.disabled).toBe(false);
+  expect(submit.text()).toContain("重新连接");
+  expect(calls("camera_open")).toHaveLength(3);
+  let output;
+  vi.stubGlobal("VideoDecoder", class {
+    constructor(options) { output = options.output; }
+    configure() {}
+    decode() {}
+    close() {}
+  });
+  await form.trigger("submit");
+  await flushPromises();
+  const login = mode === "搜索" ? {username:"",password:""} : {username:"new-viewer",password:"new-login"};
+  expect(calls("camera_open")).toHaveLength(4);
+  expect(calls("camera_open").at(-1)).toEqual({address:second,localIp:mode === "搜索" ? localIp : null,...login});
+  expect(saves()).toEqual([]);
+  expect(clears()).toEqual([]);
+  output({displayWidth:96,displayHeight:48,close() {}});
+  await flushPromises();
+  expect(saves()).toEqual([{...saved,streams:[cameras[0],{...cameras[1],...login}]}]);
+  expect(stops()).toEqual([]);
+  expect(tile("前门").get("canvas").element).toBe(front);
+  expect(tile("车库").get("canvas").element.width).toBe(96);
+  await press("一大多小");
+  expect(mainFeed()[0].text()).toContain("车库");
+  expect(calls("camera_open")).toHaveLength(4);
 });
 
 it("reopens the TV wall at the last page with a separate featured camera per page after exiting to the list", async () => {
@@ -648,4 +768,27 @@ it("does not clear a previous recording when dismissing a failed manual preview"
   await press("停止播放");
   expect(clears()).toEqual([]);
   expect(saves()).toEqual([]);
+});
+
+it.each(["恢复播放","手动输入","离开页面"])("waits for Wi-Fi before loading history after Android wake: %s",async action=>{
+  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  let tries = 0;
+  const saved = {streams:cameras,layout:"list",page:0,featured:[]};
+  mountCameras(undefined,"",cameras,()=>{
+    if (++tries < 3) throw "摄像头没有可用的局域网接口，请连接 Wi-Fi 或有线网络。";
+    return saved;
+  },{android:true});
+  await flushPromises();
+  expect(tries).toBe(1);
+  if (action==="手动输入") await view.get("input[type=url]").setValue(rtsp);
+  if (action==="离开页面") {
+    view.unmount();
+    view = undefined;
+  }
+  await vi.advanceTimersByTimeAsync(2999);
+  expect(calls("camera_open")).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  await flushPromises();
+  expect(tries).toBe(action==="恢复播放" ? 3 : 1);
+  expect(calls("camera_open")).toHaveLength(action==="恢复播放" ? 2 : 0);
 });

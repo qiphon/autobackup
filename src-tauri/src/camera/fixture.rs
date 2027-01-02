@@ -1,4 +1,4 @@
-//! Exercise RTSP over loopback only. The SPS, PPS and IDR are an original
+//! Exercise RTSP and ONVIF over loopback only. The SPS, PPS and IDR are an original
 //! 64x48 solid colour frame encoded with x264 (baseline profile).
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -6,6 +6,13 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
+
+// Linux routes the entire 127/8 subnet over loopback. A non-default source
+// makes dropping the adapter choice observable from the mock camera.
+#[cfg(target_os = "linux")]
+pub(super) const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+#[cfg(not(target_os = "linux"))]
+pub(super) const CLIENT_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 async fn describe(socket: TcpStream, tool: &str, extra: &str) -> BufReader<TcpStream> {
     let mut socket = BufReader::new(socket);
@@ -87,7 +94,8 @@ pub(super) async fn rtsp_camera(timestamps: &'static [u32]) -> (Url, tokio::task
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
     let camera = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer.ip(), CLIENT_IP);
         let mut socket = handshake(socket, "", "").await;
         // Deliberately disagree with the RTP-Info sequence in PLAY.
         for (index, timestamp) in timestamps.iter().enumerate() {
@@ -104,7 +112,7 @@ pub(super) async fn rtsp_camera(timestamps: &'static [u32]) -> (Url, tokio::task
 async fn rtsp_tcp_produces_a_self_contained_avc_keyframe() {
     let (url, camera) = rtsp_camera(&[9000]).await;
     let packet = timeout(Duration::from_secs(4), async {
-        let mut stream = connect(url, None).await.unwrap();
+        let mut stream = connect(url, CLIENT_IP, None).await.unwrap();
         next_frame(&mut stream, true, &recording::Recorder::default(), "test")
             .await
             .unwrap()
@@ -134,7 +142,8 @@ async fn onvif_authenticates_but_does_not_follow_a_different_media_host() {
     .unwrap();
     let camera = tokio::spawn(async move {
         for challenge in [true, false] {
-            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), CLIENT_IP);
             let mut socket = BufReader::new(socket);
             let mut request = String::new();
             while !request.ends_with("\r\n\r\n") {
@@ -171,12 +180,13 @@ async fn onvif_authenticates_but_does_not_follow_a_different_media_host() {
         username: "viewer".into(),
         password: "viewer-secret".into(),
     };
-    let result = timeout(
-        Duration::from_secs(4),
-        onvif::resolve(device, Ipv4Addr::LOCALHOST, Some(&creds)),
-    )
-    .await
-    .unwrap();
+    let preview = Preview::default();
+    let id = preview
+        .open(device, Ipv4Addr::LOCALHOST, CLIENT_IP, Some(creds))
+        .unwrap();
+    let result = timeout(Duration::from_secs(4), preview.frame(&id))
+        .await
+        .unwrap();
     assert_eq!(result.unwrap_err(), ADDRESS);
     camera.await.unwrap();
 }
@@ -187,8 +197,11 @@ async fn previews_run_concurrently_and_stop_only_the_requested_camera() {
         let preview = Preview::default();
         let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = Url::parse(&format!("rtsp://{}/live", silent.local_addr().unwrap())).unwrap();
-        let waiting = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
-        let (_socket, _) = silent.accept().await.unwrap();
+        let waiting = preview
+            .open(url, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, None)
+            .unwrap();
+        let (_socket, peer) = silent.accept().await.unwrap();
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
         let wait = preview.frame(&waiting);
         tokio::pin!(wait);
         assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
@@ -196,8 +209,12 @@ async fn previews_run_concurrently_and_stop_only_the_requested_camera() {
         // A pending read must not block other streams or be cancelled by opening them.
         let (url_a, camera_a) = rtsp_camera(&[9000]).await;
         let (url_b, camera_b) = rtsp_camera(&[9000]).await;
-        let a = preview.open(url_a, Ipv4Addr::LOCALHOST, None).unwrap();
-        let b = preview.open(url_b, Ipv4Addr::LOCALHOST, None).unwrap();
+        let a = preview
+            .open(url_a, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
+        let b = preview
+            .open(url_b, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
         assert_ne!(a, b);
         let first = preview.frame(&a).await.unwrap();
         assert!(!first.is_empty());
@@ -222,7 +239,9 @@ async fn an_early_stream_failure_is_delivered_and_then_reclaimed() {
         let preview = Preview::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
-        let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        let id = preview
+            .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
         drop(listener.accept().await.unwrap());
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(preview.frame(&id).await.unwrap_err().contains("RTSP"));
@@ -240,7 +259,9 @@ async fn an_early_stream_failure_is_delivered_and_then_reclaimed() {
 async fn abandoned_preview_releases_queued_frames_without_a_stop_request() {
     let preview = Preview::default();
     let (url, camera) = rtsp_camera(&[9000]).await;
-    let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+    let id = preview
+        .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+        .unwrap();
     timeout(READER_TIMEOUT + Duration::from_secs(5), async {
         camera.await.unwrap();
         while !preview.0.lock().unwrap().is_empty() {
@@ -257,7 +278,7 @@ async fn full_registry_does_not_evict_live_streams_and_stop_frees_a_slot() {
     let preview = Preview::default();
     // A current-thread runtime will not start these tasks until the first await.
     let url = Url::parse("rtsp://127.0.0.1/live").unwrap();
-    let open = || preview.open(url.clone(), Ipv4Addr::LOCALHOST, None);
+    let open = || preview.open(url.clone(), Ipv4Addr::LOCALHOST, CLIENT_IP, None);
     let ids = (0..MAX_PREVIEWS)
         .map(|_| open().unwrap())
         .collect::<Vec<_>>();
@@ -278,7 +299,7 @@ async fn stop_releases_camera_slot_on_original_socket_before_next_playback() {
         let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
         for _ in 0..2 {
             let id = preview
-                .open(url.clone(), Ipv4Addr::LOCALHOST, None)
+                .open(url.clone(), Ipv4Addr::LOCALHOST, CLIENT_IP, None)
                 .unwrap();
             let mut socket = handshake(listener.accept().await.unwrap().0, "", "").await;
             socket.write_all(&key_packet(617, 9000)).await.unwrap();
@@ -306,7 +327,9 @@ async fn saturated_preview_still_reports_reception_and_resyncs_on_a_keyframe() {
         let preview = Preview::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
-        let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        let id = preview
+            .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
         let mut socket = handshake(listener.accept().await.unwrap().0, "", "").await;
         // The third packet stalls behind two already queued frames.
         for i in 0..4 {
@@ -343,7 +366,9 @@ async fn a_duplicate_or_bad_rtp_header_does_not_permanently_end_a_live_feed() {
         let preview = Preview::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
-        let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        let id = preview
+            .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
         let mut socket = handshake(listener.accept().await.unwrap().0, "", "").await;
         socket.write_all(&key_packet(617, 9000)).await.unwrap();
         preview.frame(&id).await.unwrap();
@@ -376,7 +401,9 @@ async fn terminal_rtsp_failures_are_not_reported_as_transport_errors() {
             listener.local_addr().unwrap()
         ))
         .unwrap();
-        let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        let id = preview
+            .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
         let mut socket = listener.accept().await.unwrap().0;
         socket.readable().await.unwrap();
         socket
@@ -396,15 +423,19 @@ async fn old_live555_cannot_redirect_teardown_to_another_endpoint() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let other = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = Url::parse(&format!("rtsp://{}/live", listener.local_addr().unwrap())).unwrap();
-        let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+        let id = preview
+            .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+            .unwrap();
         let extra = format!(
             "Content-Base: rtsp://{}/live\r\n",
             other.local_addr().unwrap()
         );
         let tool = "a=tool:LIVE555 Streaming Media v2016.04.07\r\n";
         let mut probe = describe(listener.accept().await.unwrap().0, tool, &extra).await;
+        assert_eq!(probe.get_ref().peer_addr().unwrap().ip(), CLIENT_IP);
         assert_eq!(probe.read(&mut [0u8; 1]).await.unwrap(), 0);
         let mut socket = handshake(listener.accept().await.unwrap().0, tool, &extra).await;
+        assert_eq!(socket.get_ref().peer_addr().unwrap().ip(), CLIENT_IP);
         socket.write_all(&key_packet(617, 9000)).await.unwrap();
         preview.frame(&id).await.unwrap();
         preview.stop(&id).unwrap();

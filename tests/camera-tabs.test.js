@@ -337,3 +337,33 @@ it("does not reuse the old return group on an explicitly different network inter
   await flushPromises();
   expect(calls("camera_open")).toHaveLength(2);
 });
+
+it("routes automatic camera playback separately from a transfer listener on another interface",async()=>{
+  responses.lan_sharing_status = {...responses.lan_sharing_status, enabled:true,
+    address:"192.168.2.30:5700",interfaces:[{name:"wlan0",ip:"192.168.1.5"},{name:"eth0",ip:"192.168.2.30"}]};
+  saved = {...saved,layout:"list"};
+  await enter();
+  await jump();
+  expect(calls("camera_memory")[0]).toEqual({action:"load",localIp:null});
+  expect(calls("camera_open")).toEqual(cameras.map(({address})=>({address,username:"",password:"",resume:true,localIp:null})));
+  await press("全部停止",panel());
+  await press("搜索摄像头",panel());
+  expect(calls("camera_discover")).toEqual([{localIp:"192.168.1.5"}]);
+});
+
+it("allows another tab entry after the Wi-Fi wait expired without starting a session",async()=>{
+  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  const read = responses.camera_memory;
+  responses.camera_memory = ()=>{throw "摄像头没有可用的局域网接口，请连接 Wi-Fi 或有线网络。";};
+  await enter();
+  await jump();
+  await vi.advanceTimersByTimeAsync(7100);
+  await flushPromises();
+  expect(calls("camera_memory")).toHaveLength(4);
+  expect(calls("camera_open")).toEqual([]);
+  expect(panel().text()).toContain("联网后重新进入摄像头页");
+  responses.camera_memory = read;
+  await press("网盘");
+  await jump();
+  expect(calls("camera_open")).toHaveLength(2);
+});

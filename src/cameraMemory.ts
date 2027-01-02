@@ -3,7 +3,9 @@ import { invoke } from "./diagnostics";
 
 export const pageSize = 9;
 export type Camera = { name: string; address: string };
-export type Login = { username: string; password: string };
+type Subnet = { network: string; prefix: number };
+export type CameraSession = { id: string; subnet: Subnet };
+export type Login = { username: string; password: string; subnet?: Subnet };
 export type CameraView = { layout: "list" | "nine" | "featured"; page: number; featured: string[] };
 export type Playback = CameraView & { streams: Camera[] };
 
@@ -67,6 +69,7 @@ export function createPlaybackSaver() {
         if (camera.username === undefined && old?.username !== undefined) {
           camera.username = old.username;
           camera.password = old.password;
+          camera.subnet = old.subnet;
         }
       }
       queued.snapshot = snapshot;

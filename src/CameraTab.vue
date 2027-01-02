@@ -13,7 +13,14 @@ const source = ref<"lan" | "360">(props.launch ? "lan" : tab.source ?? "lan");
 const camera = ref<InstanceType<typeof LanCamera>>();
 const network = shallowRef<CameraNetwork>();
 const selected = ref(tab.selection ?? tab.lanSelection ?? "");
-const bound = computed(() => network.value?.network_changed ? undefined : network.value?.address?.split(":")[0]);
+// The sharing listener may be on a different LAN. Let native code
+// choose the camera route when multiple interfaces are available.
+const bound = computed(() => {
+  const current = network.value;
+  if (!current || current.network_changed || (current.interfaces?.length ?? 0) > 1) return;
+  const ip = current.address?.split(":")[0];
+  if (!current.interfaces || current.interfaces.some(item => item.ip === ip)) return ip;
+});
 let interval: ReturnType<typeof setInterval>;
 let revision = 0;
 let pending = false;
@@ -53,8 +60,9 @@ async function enter(launch?: AbortSignal) {
     tab.watched = null;
     return;
   }
-  await camera.value?.activate(launch, previous?.addresses);
-  if (current === revision) tab.watched = null;
+  const result = await camera.value?.activate(launch, previous?.addresses);
+  // A failed adapter lookup did not consume the pending return group.
+  if (current === revision) tab.watched = result === "offline" ? previous : null;
 }
 
 function leave() {
@@ -110,7 +118,7 @@ onBeforeUnmount(() => {
       <label v-if="network?.interfaces && network.interfaces.length > 1" for="camera-interface">
         本机网络
         <select id="camera-interface" v-model="selected" @change="tab.selection = selected">
-          <option value="">自动选择 · {{ bound || network.interfaces[0].ip }}</option>
+          <option value="">自动选择 · 搜索使用 {{ network.interfaces[0].ip }}</option>
           <option v-for="item in network.interfaces" :key="item.ip" :value="item.ip">{{ item.name }} · {{ item.ip }}</option>
         </select>
       </label>

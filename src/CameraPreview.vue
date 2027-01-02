@@ -2,7 +2,7 @@
 import { Maximize, RefreshCw, Square } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import CameraAccount from "./CameraAccount.vue";
-import { waitForPlaybackSave, type Login } from "./cameraMemory";
+import { waitForPlaybackSave, type CameraSession, type Login } from "./cameraMemory";
 import { cameraFailure, retrySeconds } from "./cameraRecovery";
 import TvFullscreen from "./TvFullscreen.vue";
 import { invoke, record } from "./diagnostics";
@@ -51,7 +51,8 @@ const decodedId = ref<string>();
 const recordable = computed(() => decodedId.value ?
   {id: decodedId.value, channel:props.channel} : undefined);
 const recordingNow = computed(() => decodedId.value && props.recording?.includes(decodedId.value));
-defineExpose({startOnTv, recordable});
+const failedAddress = computed(() => error.value ? props.address : undefined);
+defineExpose({startOnTv, recordable, failedAddress});
 const tile = ref<HTMLButtonElement>();
 const promote = computed(() => props.layout === "featured" && !props.main);
 const action = computed(() => delay.value ? "立即重连" : error.value ? "返回列表重试" : promote.value ? "设为主画面" : "全屏");
@@ -86,10 +87,16 @@ function release() {
 }
 function fail(message: string, fault = cameraFailure(message)) {
   const live = firstFrame !== undefined;
+  const step = live ? "cameraLive" : session ? "cameraConnect" : "cameraOpen";
   const elapsedMs = Math.round(performance.now() - (firstFrame ?? started));
   // Brief flashes of video must not reset the backoff for a flapping camera.
   if (live && elapsedMs >= 30_000) attempts = 0;
-  const again = fault.retry && !document.hidden && !username.value && !password.value &&
+  // After Android wakes, Wi-Fi can be visible before its routes exist.
+  // Recheck a missing route briefly. A conflicting route, changed subnet
+  // or refusal must wait for the user, without opening another connection.
+  const waitingForLan = step === "cameraOpen" && attempts < 3 &&
+    (fault.reason === "cameraNoRoute" || fault.reason === "cameraInterface");
+  const again = (fault.retry || waitingForLan) && !document.hidden && !username.value && !password.value &&
     (props.resume || confirmed);
   const expand = expandOnFrame;
   release();
@@ -103,7 +110,7 @@ function fail(message: string, fault = cameraFailure(message)) {
   }
   record("camera_playback", again ? "retry" : "error", {
     channel:props.channel, attempt:attempts, elapsedMs, reason:fault.reason,
-    step:live ? "cameraLive" : "cameraConnect",
+    step,
   });
 }
 
@@ -121,11 +128,15 @@ async function play() {
       if (request !== revision) return;
     }
     let login: Login | undefined = resume ? undefined : {username: username.value.trim(), password: password.value};
-    const opening = invoke<string>("camera_open", {
-      address: props.address, ...(login ?? {username:"", password:"", resume:true, localIp:props.localIp || null}),
+    const opening = invoke<CameraSession | string>("camera_open", {
+      address: props.address, localIp:props.localIp || null, ...(login ?? {username:"", password:"", resume:true}),
     });
     password.value = "";
-    const id = await opening;
+    // Older native builds returned only the id. A new login must keep
+    // the opening subnet through asynchronous decode and vault writes.
+    const opened = await opening;
+    const id = typeof opened === "string" ? opened : opened.id;
+    if (login && typeof opened !== "string") login.subnet = opened.subnet;
     if (request !== revision) return close(id);
     session = id;
     await nextTick();
@@ -240,6 +251,7 @@ onBeforeUnmount(release);
     </div>
     <form v-else-if="error && !layout" autocomplete="off" @submit.prevent="retry">
       <p role="alert" class="error">{{ error }}</p>
+      <small v-if="resume || confirmed">留空重试会使用上次保存的登录信息。也可在“添加摄像头”中重新搜索或输入地址。</small>
       <CameraAccount v-model:username="username" v-model:password="password" />
       <button type="submit" class="retry"><RefreshCw :size="16" aria-hidden="true" />重试</button>
     </form>

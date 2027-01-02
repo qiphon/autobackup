@@ -149,10 +149,12 @@ fn profile(data: &str) -> Result<String, String> {
 pub(super) async fn resolve(
     device: Url,
     ip: Ipv4Addr,
+    local_ip: Ipv4Addr,
     creds: Option<&Credentials>,
 ) -> Result<Url, String> {
     let service = Service {
         client: Client::builder()
+            .local_address(std::net::IpAddr::V4(local_ip))
             .no_proxy()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(5))

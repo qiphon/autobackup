@@ -8,6 +8,7 @@ mod mp4;
 mod onvif;
 pub(crate) mod qihoo;
 pub(crate) mod recording;
+mod route;
 mod store;
 
 use futures_util::StreamExt;
@@ -110,9 +111,14 @@ fn rtsp_error(error: retina::Error, fallback: &'static str) -> &'static str {
     }
 }
 
-async fn connect(url: Url, creds: Option<Credentials>) -> Result<Demuxed, String> {
+async fn connect(
+    url: Url,
+    local_ip: Ipv4Addr,
+    creds: Option<Credentials>,
+) -> Result<Demuxed, String> {
     let describe = |teardown| {
         let options = SessionOptions::default()
+            .bind(Some(local_ip.into()))
             .teardown(teardown)
             .receiver_reports(ReceiverReportPolicy::Always)
             .creds(creds.clone())
@@ -258,6 +264,7 @@ type Packet = Result<Vec<u8>, String>;
 async fn play(
     url: Url,
     ip: Ipv4Addr,
+    local_ip: Ipv4Addr,
     creds: Option<Credentials>,
     tx: &mpsc::Sender<Packet>,
     recorder: &recording::Recorder,
@@ -267,9 +274,9 @@ async fn play(
         let stream = if url.scheme() == "rtsp" {
             url
         } else {
-            onvif::resolve(url, ip, creds.as_ref()).await?
+            onvif::resolve(url, ip, local_ip, creds.as_ref()).await?
         };
-        connect(stream, creds).await
+        connect(stream, local_ip, creds).await
     })
     .await
     .map_err(|_| "连接摄像头超时，请检查地址和网络。")??;
@@ -324,7 +331,13 @@ impl Drop for Preview {
 }
 
 impl Preview {
-    fn open(&self, url: Url, ip: Ipv4Addr, creds: Option<Credentials>) -> Result<String, String> {
+    fn open(
+        &self,
+        url: Url,
+        ip: Ipv4Addr,
+        local_ip: Ipv4Addr,
+        creds: Option<Credentials>,
+    ) -> Result<String, String> {
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = mpsc::channel(2);
         let (stop, cancelled) = oneshot::channel();
@@ -347,7 +360,7 @@ impl Preview {
         let recorder = self.1.clone();
         tokio::spawn(async move {
             let stream = async {
-                if let Err(error) = play(url, ip, creds, &tx, &recorder, &key).await {
+                if let Err(error) = play(url, ip, local_ip, creds, &tx, &recorder, &key).await {
                     // A connection can fail before the webview's first frame request.
                     // Wait for the queue to drain, but never retain it for an absent reader.
                     let _ = timeout(READER_TIMEOUT, async {
@@ -415,6 +428,12 @@ fn check_account(username: &str, password: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+pub struct CameraSession {
+    id: String,
+    subnet: memory::Subnet,
+}
+
 #[tauri::command]
 pub async fn camera_open(
     window: WebviewWindow,
@@ -424,13 +443,13 @@ pub async fn camera_open(
     password: String,
     resume: Option<bool>,
     local_ip: Option<Ipv4Addr>,
-) -> Result<String, String> {
+) -> Result<CameraSession, String> {
     main_only(&window)?;
     let (url, ip) = endpoint(&address, None)?;
     check_account(&username, &password)?;
     #[cfg(target_os = "android")]
     request_lan(&window).await?;
-    let creds = if resume == Some(true) {
+    let (nic, creds) = if resume == Some(true) {
         if !username.is_empty() {
             return Err("请重新填写摄像头账号和密码。".into());
         }
@@ -439,9 +458,16 @@ pub async fn camera_open(
             .resume(local_ip, &address, ip)
             .await?
     } else {
-        (!username.is_empty()).then_some(Credentials { username, password })
+        (
+            route::select(local_ip, ip, false)?,
+            (!username.is_empty()).then_some(Credentials { username, password }),
+        )
     };
-    state.open(url, ip, creds)
+    let id = state.open(url, ip, nic.ip, creds)?;
+    Ok(CameraSession {
+        id,
+        subnet: memory::Subnet::of(&nic),
+    })
 }
 
 #[tauri::command]

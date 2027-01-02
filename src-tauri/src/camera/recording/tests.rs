@@ -1,5 +1,5 @@
 use super::*;
-use crate::camera::fixture::rtsp_camera;
+use crate::camera::fixture::{CLIENT_IP, rtsp_camera};
 use std::{
     io::{Read, Seek},
     net::Ipv4Addr,
@@ -68,7 +68,9 @@ async fn one_rtsp_stream_previews_and_uploads_minute_and_tail_as_independent_mov
     let cache = tempfile::tempdir().unwrap();
     let preview = Preview::default();
     let (url, camera) = rtsp_camera(&[9000, 12600, 5409000, 5412600]).await;
-    let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+    let id = preview
+        .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+        .unwrap();
     let saved = Arc::new(Mutex::new(Vec::new()));
     let output = saved.clone();
     let sink = Target::Local(Arc::new(move |clip| {
@@ -118,7 +120,9 @@ async fn failed_upload_keeps_exact_clip_until_retry_and_blocks_session_replaceme
     let cache = tempfile::tempdir().unwrap();
     let preview = Preview::default();
     let (url, camera) = rtsp_camera(&[9000]).await;
-    let id = preview.open(url, Ipv4Addr::LOCALHOST, None).unwrap();
+    let id = preview
+        .open(url, Ipv4Addr::LOCALHOST, CLIENT_IP, None)
+        .unwrap();
     let saved = Arc::new(Mutex::new(Vec::new()));
     let output = saved.clone();
     let sink = Target::Local(Arc::new(move |clip| {

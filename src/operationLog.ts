@@ -17,6 +17,14 @@ export function reasonFor(error: unknown): Reason {
       error instanceof Error || error instanceof DOMException ? error.name + " " + error.message : "").slice(0, 1024);
     const http = /\bHTTP(?:\/\d(?:\.\d)?)?\s*[:：]?\s*([45]\d\d)\b/i.exec(text);
     if (http && owns(catalog.reasons, "http" + http[1])) return ("http" + http[1]) as Reason;
+    // Session setup errors precede any ONVIF or RTSP traffic. Classify
+    // their fixed native prefixes before the broader network/auth rules.
+    if (/^请允许局域网访问后再连接摄像头/.test(text)) return "cameraPermission";
+    if (/^摄像头(没有可用的局域网接口|所选网络已断开)/.test(text)) return "cameraInterface";
+    if (/^无法确定摄像头的网络出口/.test(text)) return "cameraNoRoute";
+    if (/^摄像头流量未走所选局域网/.test(text)) return "cameraRoute";
+    if (/^摄像头所在网络与播放记录不符/.test(text)) return "cameraSubnet";
+    if (/^找不到对应的摄像头播放记录/.test(text)) return "cameraHistory";
     if (/超时|timed?\s*out|ETIMEDOUT/i.test(text)) return "timeout";
     if (/取消|AbortError|cancelled/i.test(text)) return "cancel";
     if (/焦点|失焦|focus/i.test(text)) return "focus";

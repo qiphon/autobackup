@@ -57,6 +57,21 @@ afterEach(()=>{
   vi.restoreAllMocks();
 });
 
+it("distinguishes a rejected camera_open from a failure while waiting for the first frame", async()=>{
+  opening = Promise.reject("摄像头或本机网络已变更，请重新选择摄像头。");
+  view = mount(CameraPreview,{props});
+  await flushPromises();
+  expect(calls("camera_frame")).toEqual([]);
+  expect(logs()[0].details).toMatchObject({channel:2,step:"cameraOpen"});
+  opening = undefined;
+  silent = true;
+  await view.get("form").trigger("submit");
+  await flushPromises();
+  await disconnect("id-2");
+  expect(logs()[1].details).toMatchObject({channel:2,step:"cameraConnect"});
+  expect(JSON.stringify(calls("write_system_log"))).not.toMatch(/secret|192\.168|front/);
+});
+
 it("reopens only the dropped tile, with no old session or credentials, and traces the first decoded frame",async()=>{
   view = mount(CameraPreview,{props});
   await flushPromises();
@@ -152,4 +167,73 @@ it("detects stalled WebCodecs output even when transport has not reported an err
   }
   expect(calls("camera_stop")[0]).toEqual({id:"id-1"});
   expect(logs().find(item=>item.state==="retry")?.details.reason).toBe("decode");
+});
+
+it.each([
+  ["摄像头没有可用的局域网接口，请连接 Wi-Fi 或有线网络。","cameraInterface"],
+  ["摄像头所选网络已断开，请重新选择本机网络。","cameraInterface"],
+  ["无法确定摄像头的网络出口，请检查 Wi-Fi 或 VPN 的局域网设置。","cameraNoRoute"],
+  ["摄像头流量未走所选局域网，请检查本机网络或 VPN 的局域网设置。","cameraRoute"],
+  ["摄像头所在网络与播放记录不符，请切回原网络或重新选择摄像头。","cameraSubnet"],
+  ["找不到对应的摄像头播放记录，请重新选择摄像头。","cameraHistory"],
+  ["请允许局域网访问后再连接摄像头。","cameraPermission"],
+])("distinguishes a failed camera_open before asking for a single frame: %s",async(message,reason)=>{
+  opening = Promise.reject(message);
+  view = mount(CameraPreview,{props});
+  await flushPromises();
+  expect(calls("camera_frame")).toHaveLength(0);
+  const failures = calls("write_system_log").filter(item=>item.state==="error" || item.state==="retry");
+  expect(failures).toMatchObject([
+    {event:"camera_open",details:{step:"history",reason}},
+    {event:"camera_playback",details:{step:"cameraOpen",channel:2,reason}},
+  ]);
+  expect(JSON.stringify(failures)).not.toMatch(/secret|192\.168|front|rtsp:/);
+  opening = undefined;
+  if (["cameraNoRoute","cameraInterface"].includes(reason)) {
+    await advance(1000);
+  } else {
+    await advance(30000);
+    expect(calls("camera_open")).toHaveLength(1);
+    await view.get("form").trigger("submit");
+    await flushPromises();
+  }
+  expect(calls("camera_open").at(-1)).toEqual({address,localIp,username:"",password:"",resume:true});
+  expect(view.vm.recordable.id).toBe("id-2");
+});
+
+it("keeps the opening subnet with each first frame through coalesced login and layout writes",async()=>{
+  const subnet = {network:"192.168.1.0",prefix:24};
+  const second = "rtsp://192.168.2.24/live";
+  const other = {network:"192.168.2.0",prefix:24};
+  const persist = createPlaybackSaver();
+  opening = {id:"test-session",subnet};
+  const first = {address,name:"front"};
+  const back = {address:second,name:"back"};
+  const layout = {layout:"nine",page:0,featured:[]};
+  view = mount(CameraPreview,{props:{...props,resume:false,username:"viewer",password:"secret",
+    onPlaying(login) {
+      void persist(undefined,{...layout,streams:[{...first,...login}]});
+      void persist(undefined,{...layout,streams:[first,{...back,username:"",password:"",subnet:other}]});
+      void persist(undefined,{...layout,streams:[{address,name:"front"},back]});
+    }
+  }});
+  await flushPromises();
+  expect(calls("camera_frame")[0]).toEqual({id:"test-session"});
+  expect(calls("camera_memory")).toHaveLength(1);
+  expect(calls("camera_memory")[0].snapshot.streams).toMatchObject([
+    {subnet,username:"viewer",password:"secret"},{subnet:other,username:"",password:""},
+  ]);
+  expect(JSON.stringify(calls("write_system_log"))).not.toMatch(/secret|192\.168|test-session/);
+});
+
+it("stops checking a missing Wi-Fi route after three short delays without sending a fresh login",async()=>{
+  opening = Promise.reject("无法确定摄像头的网络出口，请检查 Wi-Fi 或 VPN 的局域网设置。");
+  view = mount(CameraPreview,{props});
+  await flushPromises();
+  await advance(60000);
+  expect(calls("camera_open")).toHaveLength(4);
+  expect(calls("camera_open").every(args=>args.resume && !args.username && !args.password)).toBe(true);
+  expect(calls("camera_frame")).toHaveLength(0);
+  expect(logs().map(row=>row.state)).toEqual(["retry","retry","retry","error"]);
+  expect(view.get("form").text()).toContain("重试");
 });
